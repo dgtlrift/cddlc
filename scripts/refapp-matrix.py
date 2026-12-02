@@ -30,9 +30,62 @@ import sys
 import tempfile
 from pathlib import Path
 
-import cbor2
+try:
+    import cbor2
+except ImportError:  # ensure_cbor2() says how to get it
+    cbor2 = None
 
 ROOT = Path(__file__).resolve().parent.parent
+
+_CBOR2_CHECK = "import cbor2; cbor2.loads(b'\\xa0', semantic_decoders={})"
+
+
+def ensure_cbor2(argv):
+    """cbor2 >= 6 (the Python backend's runtime), which these scripts use to
+    compare values. Without it here, the script runs again under CDDLC_PYTHON
+    if that Python has it; otherwise it says how to install it and exits 2."""
+    if cbor2 is not None:
+        try:
+            cbor2.loads(b"\xa0", semantic_decoders={})
+            return
+        except TypeError:  # cbor2 < 6: no semantic_decoders
+            pass
+    # Not resolved: a virtual environment's python is a link to the system's,
+    # with its own packages. The marker stops a second switch.
+    other = os.environ.get("CDDLC_PYTHON")
+    if other and shutil.which(other) and not os.environ.get("CDDLC_SCRIPT_SWITCHED"):
+        if subprocess.run([other, "-c", _CBOR2_CHECK], capture_output=True).returncode == 0:
+            os.environ["CDDLC_SCRIPT_SWITCHED"] = "1"
+            os.execv(shutil.which(other), [other] + argv)
+    have = "an older cbor2" if cbor2 is not None else "no cbor2"
+    print(f"""{Path(argv[0]).name}: needs the Python package cbor2>=6.0, and {sys.executable} has {have}.
+Install it, in a virtual environment for example:
+    python3 -m venv ~/.venvs/cddlc && ~/.venvs/cddlc/bin/pip install 'cbor2>=6.0' pytest
+    export CDDLC_PYTHON=~/.venvs/cddlc/bin/python
+then run the script again: with CDDLC_PYTHON set, it uses that Python.""", file=sys.stderr)
+    sys.exit(2)
+
+
+def ensure_tools(cddlc, langs, python):
+    """The languages whose toolchains are here. A missing one is reported with
+    the commands that install it (cddlc-toolchains, as interop.sh does) and
+    left out. Exits 2 if cddlc itself isn't built."""
+    if not Path(cddlc).is_file():
+        print(f"{Path(sys.argv[0]).name}: no cddlc at {cddlc}: build it with `cargo build`, or pass --cddlc PATH",
+              file=sys.stderr)
+        sys.exit(2)
+    checker = Path(cddlc).with_name("cddlc-toolchains")
+    if not checker.is_file():
+        return langs
+    here = []
+    for lang in langs:
+        r = subprocess.run([str(checker), "--check", lang], capture_output=True, text=True,
+                           env=dict(os.environ, CDDLC_PYTHON=python))
+        if r.returncode == 0:
+            here.append(lang)
+        else:
+            print(f"{lang}: skipped, toolchain missing\n{(r.stdout + r.stderr).rstrip()}\n", file=sys.stderr)
+    return here
 
 # Every tag as a plain CBORTag: cbor2 turns some into its own objects (tag 1
 # into a datetime), which fails for an epoch no datetime holds, and drops
@@ -137,9 +190,15 @@ def main():
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))
+    if len(sys.argv) == 1:
+        p.print_help()
+        return 2
     a = p.parse_args()
+    ensure_cbor2(sys.argv)
+    langs = ensure_tools(a.cddlc, [l for l in a.langs.split(",") if l], a.python)
+    if not langs:
+        return 2
     work = a.work or Path(tempfile.mkdtemp(prefix="refapp-matrix-"))
-    langs = [l for l in a.langs.split(",") if l]
     apps = {l: build(l, a.schema.resolve(), work, a.cddlc, a.python) for l in langs}
 
     known = None

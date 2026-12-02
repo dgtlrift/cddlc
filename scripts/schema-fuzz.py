@@ -53,9 +53,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-import cbor2
-
 ROOT = Path(__file__).resolve().parent.parent
+cbor2 = None  # refapp-matrix.py's, once ensure_cbor2() has it
 _spec = importlib.util.spec_from_file_location("refapp_matrix", ROOT / "scripts" / "refapp-matrix.py")
 rm = importlib.util.module_from_spec(_spec)
 sys.dont_write_bytecode = True
@@ -133,7 +132,13 @@ def main():
     p.add_argument("--redact", action="store_true")
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))
+    if len(sys.argv) == 1:
+        p.print_help()
+        return 2
     a = p.parse_args()
+    rm.ensure_cbor2(sys.argv)
+    global cbor2
+    cbor2 = rm.cbor2
 
     schema = a.cddl.resolve()
     if not schema.is_file():
@@ -146,7 +151,10 @@ def main():
         return 2
     work.mkdir(parents=True, exist_ok=True)
     seed = a.seed if a.seed is not None else random.randrange(1 << 32)
-    langs = [l for l in a.langs.split(",") if l]
+    langs = rm.ensure_tools(a.cddlc, [l for l in a.langs.split(",") if l], a.python)
+    if not langs:
+        print("schema-fuzz: no language's toolchain is here (install commands above)", file=sys.stderr)
+        return 2
     includes = [x for d in a.include_dir for x in ("--include-dir", str(d.resolve()))]
     print(f"schema-fuzz: {schema.name}, {', '.join(langs)}, seed {seed}, {a.count} values per type; work: {work}")
 
