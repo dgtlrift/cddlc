@@ -337,6 +337,22 @@ def _decode(cls: Any, data: bytes) -> Any:
         raise
 
 
+def _choice(v: Any, at: str, choice: str, *alts: Any) -> Any:
+    """An inline choice: the first alternative `v` decodes as, in order
+    (dgtlrift/cddlc#270); `alts` are (name, decode) pairs."""
+    attempts = []
+    for name, decode in alts:
+        try:
+            return decode(v)
+        except (ValueError, TypeError, KeyError) as e:
+            attempts.append(f"{name}: {e}")
+    raise DecodeError(at, f"one of {choice}", _diag(v), attempts=attempts)
+
+
+def _no_alternative(v: Any, choice: str) -> Any:
+    raise ValueError(f"{type(v).__name__} isn't one of {choice}")
+
+
 def _int(v: Any, at: str) -> int:
     if isinstance(v, bool) or not isinstance(v, int):
         raise DecodeError(at, "an integer", _diag(v))
@@ -1706,7 +1722,46 @@ fn py_to_raw(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> String {
             let t = or_null(cs).unwrap();
             format!("(None if {expr} is None else {})", py_to_raw(t, expr, opts))
         }
-        TypeRef::Choice(_) => expr.to_owned(),
+        // Any other choice: the alternative the value's Python type is, in
+        // order (dgtlrift/cddlc#270).
+        TypeRef::Choice(cs) => {
+            let mut out = String::from("(");
+            for t in cs {
+                out.push_str(&format!(
+                    "{} if {} else ",
+                    py_to_raw(t, expr, opts),
+                    py_alt_check(t, expr)
+                ));
+            }
+            out.push_str(&format!(
+                "_no_alternative({expr}, {:?}))",
+                cddlc_codegen::cddl_type_text(ty)
+            ));
+            out
+        }
+    }
+}
+
+/// Whether the value `v` (an expression) is of this choice alternative's
+/// Python type.
+fn py_alt_check(ty: &TypeRef, v: &str) -> String {
+    match ty {
+        TypeRef::Primitive(p) => match p {
+            Primitive::Uint | Primitive::Int => {
+                format!("isinstance({v}, int) and not isinstance({v}, bool)")
+            }
+            Primitive::Bool => format!("isinstance({v}, bool)"),
+            Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float => {
+                format!("isinstance({v}, (int, float)) and not isinstance({v}, bool)")
+            }
+            Primitive::Tstr => format!("isinstance({v}, str)"),
+            Primitive::Bstr => format!("isinstance({v}, bytes)"),
+            Primitive::Null | Primitive::Undefined => format!("{v} is None"),
+            Primitive::Any => "True".into(),
+        },
+        TypeRef::Named(n) => format!("isinstance({v}, {})", to_pascal_case(n)),
+        TypeRef::Tagged(_, inner) => py_alt_check(inner, v),
+        TypeRef::Choice(_) => "True".into(),
     }
 }
 
@@ -1774,7 +1829,25 @@ fn py_from_raw(ty: &TypeRef, expr: &str, at: &str, opts: &CodegenOptions) -> Str
                 py_from_raw(t, expr, at, opts)
             )
         }
-        TypeRef::Choice(_) => expr.to_owned(),
+        // Any other choice: each alternative in order, and an error with why
+        // each failed if none takes it (dgtlrift/cddlc#270).
+        TypeRef::Choice(cs) => {
+            let alts: Vec<String> = cs
+                .iter()
+                .map(|t| {
+                    format!(
+                        "({:?}, lambda _v: {})",
+                        cddlc_codegen::cddl_type_text(t),
+                        py_from_raw(t, "_v", at, opts)
+                    )
+                })
+                .collect();
+            format!(
+                "_choice({expr}, {at}, {:?}, {})",
+                cddlc_codegen::cddl_type_text(ty),
+                alts.join(", ")
+            )
+        }
     }
 }
 
