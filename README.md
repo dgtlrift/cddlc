@@ -132,7 +132,15 @@ for current validator limitations.
 cddlc sample --cddl my_schema.cddl --type sensor-reading                 # JSON
 cddlc sample --cddl my_schema.cddl --type sensor-reading --format diag   # CBOR diagnostic notation
 cddlc sample --cddl my_schema.cddl --format cbor -o reading.cbor         # binary CBOR
+cddlc sample --cddl my_schema.cddl --seed 7 --count 100 --format cbor -o random.cbor
+                                                    # 100 random values, as a CBOR sequence
 ```
+
+With `--seed`, the value is random: any alternative of a choice, optional members
+there or not, repeat counts past the minimum, and numbers and text at their edges
+(the largest and smallest of a width, empty and long text, non-ASCII). The same
+seed gives the same value, and `--count N` gives the values of seeds N, N+1, ...,
+for testing generated code with data no one chose (dgtlrift/cddlc#281).
 
 ```json
 {
@@ -228,6 +236,9 @@ Options:
       --format <FORMAT>      json, cbor (binary) or diag (CBOR diagnostic notation) [default: json]
   -o, --output <FILE>        Write to FILE instead of standard output
       --minimal              Leave out optional members; repeated ones get their minimum count
+      --seed <N>             A random value from this seed; the same seed gives the same value
+      --count <N>            How many values, from seeds N, N+1, ... (a CBOR sequence, or one
+                             per line for json and diag); a value that doesn't validate is left out
       --include-dir <DIR>    Additional search path for @import (repeatable)
       --debug-parse          Print rich parse diagnostics (also: CDDLC_TRACE=1)
   -v, --verbose              Verbose output

@@ -24,6 +24,11 @@ pub struct SampleOptions {
     /// Leave out optional members and give repeated ones their minimum count,
     /// at every depth (by default only past [`SHALLOW_DEPTH`]).
     pub minimal: bool,
+    /// A random value, from this seed (dgtlrift/cddlc#281): any alternative of
+    /// a choice, optional members there or not, repeat counts from the
+    /// minimum to a few past it, and numbers and strings at their edges or
+    /// anywhere in range. The same seed gives the same value.
+    pub seed: Option<u64>,
 }
 
 /// Past this depth, a sample is as small as the schema allows, so that a
@@ -51,6 +56,7 @@ pub fn sample(
         module,
         opts,
         heights,
+        rng: std::cell::Cell::new(opts.seed.unwrap_or(0)),
     }
     .named(name, 0)
 }
@@ -149,9 +155,79 @@ struct Sampler<'a> {
     module: &'a IrModule,
     opts: SampleOptions,
     heights: HashMap<String, usize>,
+    /// splitmix64's state, for a random sample.
+    rng: std::cell::Cell<u64>,
 }
 
+/// Text to draw from: ASCII, accented, CJK, an emoji, and characters JSON
+/// and CBOR must escape or encode with care.
+const TEXT_CHARS: &[char] = &[
+    'a', 'b', 'z', 'A', 'Z', '0', '9', ' ', '-', '_', '"', '\\', '/', '\n', '\t', 'é', 'ß', 'Ω',
+    '日', '本', '😀', '\u{0}', '\u{7f}',
+];
+
 impl Sampler<'_> {
+    fn random(&self) -> bool {
+        self.opts.seed.is_some()
+    }
+
+    /// The next random number (splitmix64).
+    fn next(&self) -> u64 {
+        let mut z = self.rng.get().wrapping_add(0x9e3779b97f4a7c15);
+        self.rng.set(z);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    /// A random number in `[0, n)`.
+    fn below(&self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A random integer in `[lo, hi]`: one of its edges and the usual
+    /// encoding boundaries half of the time, anywhere in it otherwise.
+    fn int_in(&self, lo: i128, hi: i128) -> i128 {
+        let edges = [
+            lo,
+            hi,
+            0,
+            1,
+            -1,
+            23,
+            24,
+            -24,
+            -25,
+            255,
+            256,
+            65535,
+            65536,
+            u32::MAX as i128,
+            u32::MAX as i128 + 1,
+            i64::MIN as i128,
+            i64::MAX as i128,
+        ];
+        if self.next() % 2 == 0 {
+            let inside: Vec<i128> = edges
+                .into_iter()
+                .filter(|n| (lo..=hi).contains(n))
+                .collect();
+            if !inside.is_empty() {
+                return inside[self.below(inside.len())];
+            }
+        }
+        let span = (hi - lo) as u128;
+        if span >= u64::MAX as u128 {
+            lo + (self.next() as u128 % (span + 1).max(1)) as i128
+        } else {
+            lo + (self.next() as u128 % (span + 1)) as i128
+        }
+    }
+
     fn height(&self, ty: &TypeRef, constraints: &[Constraint]) -> usize {
         ref_height(ty, constraints, &self.heights)
     }
@@ -164,6 +240,17 @@ impl Sampler<'_> {
         height: impl Fn(&T) -> usize,
         depth: usize,
     ) -> Option<&'t T> {
+        if self.random() {
+            // Any alternative that ends, or once small, any of the shallowest.
+            let finite: Vec<&T> = alts.iter().filter(|a| height(a) < INF).collect();
+            let least = finite.iter().map(|a| height(a)).min()?;
+            let pool: Vec<&T> = if self.small(depth) {
+                finite.into_iter().filter(|a| height(a) == least).collect()
+            } else {
+                finite
+            };
+            return pool.get(self.below(pool.len())).copied();
+        }
         if self.small(depth) {
             alts.iter()
                 .filter(|a| height(a) < INF)
@@ -188,6 +275,10 @@ impl Sampler<'_> {
         };
         if self.small(depth) {
             min
+        } else if self.random() {
+            // From the minimum to a few past it, within the maximum.
+            let hi = max.unwrap_or(usize::MAX).min(min + 4).max(min);
+            min + self.below(hi - min + 1)
         } else {
             min.max(1).min(max.unwrap_or(usize::MAX))
         }
@@ -206,14 +297,23 @@ impl Sampler<'_> {
             TypeDef::Struct(s) => {
                 let mut entries: Vec<(Value, Value)> = Vec::new();
                 let mut items: Vec<Value> = Vec::new();
+                // A record's optional items are there in order: an array of n
+                // items holds the first of them (dgtlrift/cddlc#134).
+                let mut optional_left_out = false;
                 for f in &s.fields {
                     let ends = f.default.is_some() || self.height(&f.ty, &f.constraints) < INF;
+                    let record = s.encoding == StructEncoding::Array;
                     let n = match &f.occurrence {
                         Occurrence::Optional if self.small(depth) || !ends => 0,
+                        Occurrence::Optional if record && optional_left_out => 0,
+                        Occurrence::Optional if self.random() => self.below(2),
                         Occurrence::Optional => 1,
                         occ if !ends => min_count(occ),
                         occ => self.count(occ, depth),
                     };
+                    if matches!(f.occurrence, Occurrence::Optional) && n == 0 {
+                        optional_left_out = true;
+                    }
                     for _ in 0..n {
                         let v = match &f.default {
                             Some(d) => literal(d),
@@ -228,7 +328,12 @@ impl Sampler<'_> {
                 // The other entries a map must have (`+ tstr => uint`), under keys
                 // its named members don't use.
                 if let Some(rest) = &s.rest {
-                    for _ in 0..min_count(&rest.occurrence) {
+                    let n = if self.random() && !self.small(depth) {
+                        self.count(&rest.occurrence, depth)
+                    } else {
+                        min_count(&rest.occurrence)
+                    };
+                    for _ in 0..n {
                         let mut k = self.typed(&rest.key_ty, &[], depth + 1)?;
                         let mut i = 0;
                         while entries.iter().any(|(e, _)| *e == k) {
@@ -238,8 +343,8 @@ impl Sampler<'_> {
                                     "{}{i}",
                                     t.trim_end_matches(char::is_numeric)
                                 )),
-                                Value::Uint(n) => Value::Uint(n + 1),
-                                Value::Int(n) => Value::Int(n - 1),
+                                Value::Uint(n) => Value::Uint(n.wrapping_add(1)),
+                                Value::Int(n) => int(n.wrapping_sub(1)),
                                 other => {
                                     return Err(format!(
                                         "'{name}': no free key for its other entries ({})",
@@ -289,12 +394,17 @@ impl Sampler<'_> {
             }
             TypeDef::Map(m) => {
                 let n = self.count(&m.occurrence, depth);
-                let mut entries = Vec::new();
-                for _ in 0..n {
-                    entries.push((
-                        self.typed(&m.key_ty, &[], depth + 1)?,
-                        self.typed(&m.val_ty, &[], depth + 1)?,
-                    ));
+                let mut entries: Vec<(Value, Value)> = Vec::new();
+                // Each key once: a map with a key twice isn't valid CBOR. A
+                // random key that's there already is drawn again, a few times.
+                let mut tries = 0;
+                while entries.len() < n && tries < n * 8 + 8 {
+                    tries += 1;
+                    let k = self.typed(&m.key_ty, &[], depth + 1)?;
+                    if entries.iter().any(|(e, _)| *e == k) {
+                        continue;
+                    }
+                    entries.push((k, self.typed(&m.val_ty, &[], depth + 1)?));
                 }
                 Value::Map(entries)
             }
@@ -346,6 +456,14 @@ impl Sampler<'_> {
                 .any(|c| matches!(c, Constraint::Ne(l) if literal(l) == *v))
         };
         Ok(match p {
+            Primitive::Bool if self.random() => {
+                let v = Value::Bool(self.next() % 2 == 0);
+                if ne(&v) {
+                    Value::Bool(v != Value::Bool(true))
+                } else {
+                    v
+                }
+            }
             Primitive::Bool => {
                 let v = Value::Bool(false);
                 if ne(&v) {
@@ -357,8 +475,35 @@ impl Sampler<'_> {
             Primitive::Null => Value::Null,
             Primitive::Undefined => Value::Undefined,
             Primitive::Uint | Primitive::Int => {
-                let (lo, hi) = int_range(constraints, *p == Primitive::Uint);
-                let mut n = 0i128.clamp(lo, hi.max(lo));
+                let (lo, mut hi) = int_range(constraints, *p == Primitive::Uint);
+                // `.size` on an integer: at most that many bytes.
+                if let Some(bytes) = constraints.iter().find_map(|c| match c {
+                    Constraint::SizeExact(n) => Some(*n),
+                    Constraint::SizeRange { max: Some(m), .. } => Some(*m),
+                    _ => None,
+                }) {
+                    if bytes < 16 {
+                        hi = hi.min((1i128 << (8 * bytes)) - 1);
+                    }
+                }
+                let bits = constraints.iter().find_map(|c| match c {
+                    Constraint::Bits(b) => Some(b),
+                    _ => None,
+                });
+                let mut n = if let (true, Some(bits)) = (self.random(), bits) {
+                    // `.bits`: some of the bits it allows, and no others.
+                    let mut n = 0i128;
+                    for b in bits.iter().filter(|b| **b < 64) {
+                        if self.next() % 2 == 0 {
+                            n |= 1i128 << b;
+                        }
+                    }
+                    n.clamp(lo, hi.max(lo))
+                } else if self.random() && lo <= hi {
+                    self.int_in(lo, hi)
+                } else {
+                    0i128.clamp(lo, hi.max(lo))
+                };
                 while ne(&int128(n)) && n < hi {
                     n += 1;
                 }
@@ -386,7 +531,11 @@ impl Sampler<'_> {
                         }
                     }
                 }
-                let x = 0f64.clamp(lo, hi.max(lo));
+                let x = if self.random() {
+                    self.float_in(p, lo, hi)
+                } else {
+                    0f64.clamp(lo, hi.max(lo))
+                };
                 // `float16` / `float32` / `float64` are written at their width
                 // (RFC 8610 Appendix D); `float` is any.
                 match p {
@@ -411,6 +560,9 @@ impl Sampler<'_> {
                             .ok_or_else(|| format!("{} of {}", encoding.control(), to_diag(&v)));
                     }
                 }
+                if self.random() {
+                    return Ok(Value::Text(self.text(constraints)));
+                }
                 let n = size(constraints, 4).unwrap_or(4);
                 let t: String = "text".chars().cycle().take(n).collect();
                 Value::Text(t)
@@ -427,10 +579,100 @@ impl Sampler<'_> {
                         _ => {}
                     }
                 }
+                if self.random() {
+                    let n = size(constraints, [0, 1, 16, 33][self.below(4)]).unwrap_or(0);
+                    let mut b: Vec<u8> = (0..n).map(|_| self.next() as u8).collect();
+                    // `.bits`: only the bits it allows (bit n is bit n % 8 of byte n / 8).
+                    if let Some(bits) = constraints.iter().find_map(|c| match c {
+                        Constraint::Bits(bits) => Some(bits),
+                        _ => None,
+                    }) {
+                        for (i, byte) in b.iter_mut().enumerate() {
+                            let mask = bits
+                                .iter()
+                                .filter(|x| **x / 8 == i as u64)
+                                .fold(0u8, |m, x| m | 1 << (x % 8));
+                            *byte &= mask;
+                        }
+                    }
+                    return Ok(Value::Bytes(b));
+                }
                 Value::Bytes(vec![0; size(constraints, 0).unwrap_or(0)])
             }
+            // Any item: a number, text, or an array of them.
+            Primitive::Any if self.random() => match self.below(3) {
+                0 => int128(self.int_in(i64::MIN as i128, u64::MAX as i128)),
+                1 => Value::Text(self.text(&[])),
+                _ => Value::Array(vec![
+                    Value::Uint(self.next() % 100),
+                    Value::Text(self.text(&[])),
+                ]),
+            },
             Primitive::Any => Value::Uint(0),
         })
+    }
+}
+
+impl Sampler<'_> {
+    /// A random float of the type's width, in `[lo, hi]`: an edge (0, -0.0,
+    /// the largest and smallest of the width, an infinity) or a value the
+    /// width holds exactly.
+    fn float_in(&self, p: &Primitive, lo: f64, hi: f64) -> f64 {
+        let (max, tiny) = match p {
+            Primitive::Float16 => (65504.0, 6.103515625e-5),
+            Primitive::Float32 => (f32::MAX as f64, f32::MIN_POSITIVE as f64),
+            _ => (f64::MAX, f64::MIN_POSITIVE),
+        };
+        let edges = [
+            0.0,
+            -0.0,
+            1.5,
+            -2.25,
+            max,
+            -max,
+            tiny,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let x = if self.next() % 2 == 0 {
+            edges[self.below(edges.len())]
+        } else {
+            // A multiple of 1/16 below 2^20: exact in every width but float16,
+            // which gets one below 2^10.
+            let range = if *p == Primitive::Float16 {
+                1 << 14
+            } else {
+                1 << 24
+            };
+            (self.below(range) as f64 - (range / 2) as f64) / 16.0
+        };
+        if x >= lo && x <= hi {
+            x
+        } else if lo.is_finite() {
+            lo
+        } else {
+            hi.min(0f64.max(lo))
+        }
+    }
+
+    /// Random text within the `.size` (in bytes) the constraints allow.
+    fn text(&self, constraints: &[Constraint]) -> String {
+        let want = [0, 1, 5, 20, 40][self.below(5)];
+        match size(constraints, want) {
+            // An exact or bounded size: ASCII, so bytes are characters.
+            Some(n)
+                if constraints.iter().any(|c| {
+                    matches!(c, Constraint::SizeExact(_) | Constraint::SizeRange { .. })
+                }) =>
+            {
+                (0..n)
+                    .map(|_| (b'a' + (self.next() % 26) as u8) as char)
+                    .collect()
+            }
+            _ => (0..want)
+                .map(|_| TEXT_CHARS[self.below(TEXT_CHARS.len())])
+                .collect(),
+        }
     }
 }
 
