@@ -202,6 +202,15 @@ language. Where relevant they also give:
 - commands that replay it: the value from its seed, and one language's
   `refapp decode`, to run under a debugger.
 
+A failing value is shrunk to the smallest one that still validates and still
+fails the same way in the same language. Each round tries removing a map entry
+or an array item, emptying or halving text and bytes, moving integers toward 0
+and 1, zeroing floats at their width, and shrinking inside tags, and keeps the
+smallest candidate that's still a failure. The report shows the smallest value
+and its bytes next to the original. This covers findings within one language
+from the decode-first steps (`decode`, `encode`, `changed`, `invalid-output`),
+up to 10 per run; `--no-shrink` turns it off.
+
 `--redact` also writes `report-redacted.md` and `report-redacted.json`. These
 keep the classes, languages, seeds and the shape of each path, but no type or
 member names, values, bytes or messages, so they can go in a public issue.

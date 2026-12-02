@@ -250,6 +250,198 @@ def batch(app, kind, items, path):
         reports.setdefault(i, {"outcome": "crash", "error": {"message": (r.stderr or r.stdout)[-800:] or "no report"}})
     return reports
 
+# ── Shrinking ────────────────────────────────────────────────────────────────
+#
+# A failing value is reduced to a smaller one that still validates and still
+# fails the same way in the same language: what's left is the part that
+# matters. The value is parsed into a small CBOR tree, not cbor2's values, so
+# a float keeps its width (a float32 member's value must stay 4 bytes).
+
+
+def _head(data, pos):
+    ib = data[pos]
+    major, info = ib >> 5, ib & 31
+    if info < 24:
+        return major, info, info, pos + 1
+    if info == 31:
+        return major, info, None, pos + 1
+    n = 1 << (info - 24)
+    return major, info, int.from_bytes(data[pos + 1:pos + 1 + n], "big"), pos + 1 + n
+
+
+def parse(data, pos=0):
+    """(node, end): ("uint"|"nint", n), ("bytes", b), ("text", s), ("array", [..]),
+    ("map", [(k, v)]), ("tag", t, node) or ("raw", bytes) for simple values
+    and floats, kept as written."""
+    major, info, arg, p = _head(data, pos)
+    if major == 0:
+        return ("uint", arg), p
+    if major == 1:
+        return ("nint", arg), p
+    if major in (2, 3):
+        if arg is None:
+            chunks = b""
+            while data[p] != 0xFF:
+                (_, c), p = parse(data, p)
+                chunks += c if isinstance(c, bytes) else c.encode()
+            p += 1
+        else:
+            chunks, p = data[p:p + arg], p + arg
+        return (("bytes", bytes(chunks)) if major == 2 else ("text", bytes(chunks).decode("utf-8", "surrogatepass"))), p
+    if major == 4:
+        items = []
+        while (arg is None and data[p] != 0xFF) or (arg is not None and len(items) < arg):
+            n, p = parse(data, p)
+            items.append(n)
+        return ("array", items), p + (1 if arg is None else 0)
+    if major == 5:
+        entries = []
+        while (arg is None and data[p] != 0xFF) or (arg is not None and len(entries) < arg):
+            k, p = parse(data, p)
+            v, p = parse(data, p)
+            entries.append((k, v))
+        return ("map", entries), p + (1 if arg is None else 0)
+    if major == 6:
+        inner, p = parse(data, p)
+        return ("tag", arg, inner), p
+    return ("raw", bytes(data[pos:p])), p
+
+
+def _enc_head(major, n):
+    if n < 24:
+        return bytes([major << 5 | n])
+    for info, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if n < 1 << (8 * size):
+            return bytes([major << 5 | info]) + n.to_bytes(size, "big")
+    raise ValueError(n)
+
+
+def serialize(node):
+    kind = node[0]
+    if kind == "uint":
+        return _enc_head(0, node[1])
+    if kind == "nint":
+        return _enc_head(1, node[1])
+    if kind == "bytes":
+        return _enc_head(2, len(node[1])) + node[1]
+    if kind == "text":
+        b = node[1].encode("utf-8", "surrogatepass")
+        return _enc_head(3, len(b)) + b
+    if kind == "array":
+        return _enc_head(4, len(node[1])) + b"".join(serialize(n) for n in node[1])
+    if kind == "map":
+        return _enc_head(5, len(node[1])) + b"".join(serialize(k) + serialize(v) for k, v in node[1])
+    if kind == "tag":
+        return _enc_head(6, node[1]) + serialize(node[2])
+    return node[1]
+
+
+def smaller(node):
+    """Each tree one step smaller than `node`."""
+    kind = node[0]
+    if kind in ("uint", "nint"):
+        for n in (0, 1, node[1] // 2):
+            if n < node[1]:
+                yield (kind, n)
+        if kind == "nint":
+            yield ("uint", 0)
+    elif kind in ("bytes", "text"):
+        if node[1]:
+            yield (kind, node[1][:0])
+            yield (kind, node[1][: len(node[1]) // 2])
+    elif kind == "array":
+        items = node[1]
+        for i in range(len(items)):
+            yield ("array", items[:i] + items[i + 1:])
+        for i, n in enumerate(items):
+            for m in smaller(n):
+                yield ("array", items[:i] + [m] + items[i + 1:])
+    elif kind == "map":
+        entries = node[1]
+        for i in range(len(entries)):
+            yield ("map", entries[:i] + entries[i + 1:])
+        for i, (k, v) in enumerate(entries):
+            for m in smaller(v):
+                yield ("map", entries[:i] + [(k, m)] + entries[i + 1:])
+            # A key too, where the map's keys aren't fixed (a table, other
+            # entries): one the map has already is left out.
+            for m in smaller(k):
+                if all(m != other for other, _ in entries):
+                    yield ("map", entries[:i] + [(m, v)] + entries[i + 1:])
+    elif kind == "tag":
+        for m in smaller(node[2]):
+            yield ("tag", node[1], m)
+    elif kind == "raw" and node[1][0] in (0xF9, 0xFA, 0xFB) and any(node[1][1:]):
+        yield ("raw", node[1][:1] + bytes(len(node[1]) - 1))
+
+
+def shrink(data, fails, valid, rounds=80, per_round=400):
+    """The smallest value found that's valid and still `fails`, from `data`,
+    one step at a time: each round, every candidate one step smaller is
+    checked (`valid` and `fails` take a list of byte strings)."""
+    current, _ = parse(data)
+    best = data
+    for _ in range(rounds):
+        seen, cands = set(), []
+        for c in smaller(current):
+            b = serialize(c)
+            if b not in seen and len(b) <= len(best):
+                seen.add(b)
+                cands.append((b, c))
+            if len(cands) >= per_round:
+                break
+        if not cands:
+            break
+        ok = valid([b for b, _ in cands])
+        cands = [x for x, v in zip(cands, ok) if v]
+        if not cands:
+            break
+        still = fails([b for b, _ in cands])
+        failing = [x for x, f in zip(cands, still) if f]
+        if not failing:
+            break
+        best, current = min(failing, key=lambda x: (len(x[0]), x[0]))
+    return best
+
+
+SHRINKABLE = {"decode", "encode", "changed", "invalid-output"}
+
+
+def shrink_findings(a, schema, includes, apps, findings, work, limit=10):
+    """Shrinks up to `limit` single-language findings of the decode-first
+    steps, in place: `shrunk` is the smallest value that fails the same way."""
+    done = 0
+    for f in findings:
+        if done >= limit:
+            break
+        if f["class"] not in SHRINKABLE or f.get("stage") == "fill" or "input" not in f or f.get("language") not in apps:
+            continue
+        lang, kind, cls = f["language"], f["type"], f["class"]
+        folder = work / "shrink" / f"{done}"
+        app = apps[lang]
+
+        def valid(items, kind=kind, folder=folder):
+            res = validate_many(a.cddlc, schema, includes, kind, {str(i): b for i, b in enumerate(items)}, folder)
+            return [res[str(i)][0] for i in range(len(items))]
+
+        def fails(items, kind=kind, app=app, folder=folder, cls=cls):
+            reports = batch(app, kind, items, folder / "candidates.hex")
+            out = []
+            for i, b in enumerate(items):
+                verdict, _ = rm.classify(reports[i], b)
+                if cls == "decode":
+                    out.append(verdict in ("decode-error", "constraint-violation"))
+                elif cls == "encode":
+                    out.append(verdict == "crash")
+                else:  # changed, invalid-output: the bytes came back different
+                    out.append(verdict == "different")
+            return out
+
+        small = shrink(bytes.fromhex(f["input"]), fails, valid)
+        if small != bytes.fromhex(f["input"]):
+            f["shrunk"] = {"input": small.hex(), "value": diag(small), "bytes": len(small)}
+        done += 1
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -261,6 +453,8 @@ def main():
     p.add_argument("--count", type=int, default=50, help="values per type")
     p.add_argument("--work", type=Path)
     p.add_argument("--redact", action="store_true")
+    p.add_argument("--no-shrink", action="store_true",
+                   help="leave failing values as they were, not shrunk to the smallest that fails the same way")
     p.add_argument("--no-fill", action="store_true",
                    help="leave out values built with the generated types (the serializer first)")
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
@@ -394,6 +588,10 @@ def main():
                             value=diag(outs[i]), report=reports[j], message=detail,
                             replay=replay(lang, seeds[i], outs[i]))
 
+    # Each single-language failure of the steps above, at its smallest.
+    if not a.no_shrink:
+        shrink_findings(a, schema, includes, apps, findings, work)
+
     # 5. The serializer first: values built with each language's types.
     if not a.no_fill:
         fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats)
@@ -457,6 +655,10 @@ def markdown(schema_name, seed, findings, stats, redacted):
                 for k in ("value", "input", "output_value", "output"):
                     if k in f:
                         lines.append(f"- {k}: `{f[k]}`")
+                if "shrunk" in f:
+                    sh = f["shrunk"]
+                    lines.append(f"- smallest value that fails the same way ({sh['bytes']} bytes): `{sh['value']}`")
+                    lines.append(f"- its bytes: `{sh['input']}`")
                 rp = f.get("replay")
                 if isinstance(rp, dict):
                     for k, v in rp.items():
