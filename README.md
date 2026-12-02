@@ -103,6 +103,10 @@ cddlc generate my_schema.cddl --lang java --java-flavor ee --output generated/  
 cddlc generate my_schema.cddl --lang lua      --output generated/
 ```
 
+Python's module is the schema's name in snake_case (`my_schema.py`). When that's the name of a
+standard module or a package the code imports (`re.cddl`, `json.cddl`, `cbor2.cddl`), it's
+`re_cddl.py` instead, so it doesn't hide that module.
+
 ### JSON instead of CBOR
 
 ```bash

@@ -1473,7 +1473,7 @@ fn emit_nodejs_harness(vectors: &[TestVector], schema: &str, opts: &CodegenOptio
 // ── Python harness ────────────────────────────────────────────────────────────
 
 fn emit_python_harness(vectors: &[TestVector], schema: &str, opts: &CodegenOptions) -> String {
-    let mod_name = to_snake_case(&schema);
+    let mod_name = backend_python::py_module_name(schema);
     let mut w = IndentWriter::new(4);
 
     for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Hash) {
