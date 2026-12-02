@@ -59,3 +59,17 @@ fn a_named_decode_is_qualified() {
     );
     assert!(g.contains("global::T.ExtensionBlock.Decode(reader)"), "{g}");
 }
+
+#[test]
+fn an_any_takes_json_null() {
+    // `info`'s `A` alternative is an `any` choice, which takes null.
+    let g = generate("info = b / a\nb = bytes\na = any / bytes", Format::Json);
+    assert!(
+        !g.contains("? throw new JsonException(\"null\") : new A("),
+        "{g}"
+    );
+    assert!(
+        g.contains("if (s is null) throw new JsonException(\"expected base64url text\");"),
+        "{g}"
+    );
+}

@@ -450,6 +450,17 @@ fn emit_enum_hpp(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     // The payload of a valued variant; `std::monostate` for text, nil and
     // integer-literal variants. Defaults to the first variant's payload.
     match first.and_then(|v| cpp_variant_payload_in(&e.name, v, opts)) {
+        // An `any` is the `null` item: an empty one isn't an item (RFC 9171's
+        // `embedded-cbor`, whose first variant is `bstr .cbor T`).
+        Some(t)
+            if first
+                .is_some_and(|v| matches!(untagged(&v.ty), TypeRef::Primitive(Primitive::Any)))
+                && !opts.is_json() =>
+        {
+            w.line(&format!(
+                "Variant value{{std::in_place_type<{t}>, \"\\xf6\", 1}};"
+            ))
+        }
         Some(t) => w.line(&format!("Variant value{{std::in_place_type<{t}>}};")),
         None => w.line("Variant value{};"),
     }
@@ -2248,6 +2259,14 @@ fn cpp_sample_lit(v: &cddlc_codegen::SampleValue) -> String {
     }
 }
 
+/// `ty` under its tags.
+fn untagged(ty: &TypeRef) -> &TypeRef {
+    match ty {
+        TypeRef::Tagged(_, inner) => untagged(inner),
+        other => other,
+    }
+}
+
 /// The CBOR `null` item, as an `any`'s initializer.
 const CPP_NULL_ITEM: &str = "{\"\\xf6\", 1}";
 
@@ -2263,16 +2282,29 @@ fn cpp_pinned_init(f: &cddlc_ir::FieldDef, json: bool) -> String {
     if !json && matches!(f.ty, TypeRef::Primitive(Primitive::Any)) {
         return CPP_NULL_ITEM.into();
     }
-    f.constraints
-        .iter()
-        .find_map(|c| match c {
-            Constraint::Eq(LiteralValue::Text(t)) => Some(format!("{{{t:?}}}")),
-            Constraint::Eq(LiteralValue::Bool(b)) => Some(format!("{{{b}}}")),
-            Constraint::Eq(LiteralValue::Uint(n)) => Some(format!("{{{n}u}}")),
-            Constraint::Eq(LiteralValue::Int(n)) => Some(format!("{{{n}}}")),
-            _ => None,
-        })
-        .unwrap_or_else(|| "{}".into())
+    if let Some(lit) = f.constraints.iter().find_map(|c| match c {
+        Constraint::Eq(LiteralValue::Text(t)) => Some(format!("{{{t:?}}}")),
+        Constraint::Eq(LiteralValue::Bool(b)) => Some(format!("{{{b}}}")),
+        Constraint::Eq(LiteralValue::Uint(n)) => Some(format!("{{{n}u}}")),
+        Constraint::Eq(LiteralValue::Int(n)) => Some(format!("{{{n}}}")),
+        _ => None,
+    }) {
+        return lit;
+    }
+    // A value its range, `.size` or `.regexp` allows, so a default value of
+    // its type decodes (`block-number: (uint .gt 1)`, RFC 9171). A text
+    // literal outlives a `std::string_view` of it.
+    let TypeRef::Primitive(p) = &f.ty else {
+        unreachable!()
+    };
+    match cddlc_codegen::constrained_sample(p, &f.constraints) {
+        Some(cddlc_codegen::SampleValue::Text(t)) => format!("{{{t:?}}}"),
+        Some(cddlc_codegen::SampleValue::Uint(n)) => format!("{{{n}u}}"),
+        Some(cddlc_codegen::SampleValue::Int(n)) if n == i64::MIN => "{INT64_MIN}".into(),
+        Some(cddlc_codegen::SampleValue::Int(n)) => format!("{{{n}}}"),
+        Some(cddlc_codegen::SampleValue::Float(x)) => format!("{{{x:?}}}"),
+        None => "{}".into(),
+    }
 }
 
 /// A C++ raw string literal of `s`, with a delimiter `s` doesn't contain.

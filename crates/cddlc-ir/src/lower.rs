@@ -1906,6 +1906,19 @@ impl<'m> LowerCtx<'m> {
                 let substituted = self.substitute_type(&ty.node, subst);
                 self.lower_type_rule(name, &substituted, meta)
             }
+            // `emb<I> = (bstr .cbor I) / #6.24(bstr .cbor I)` is a parenthesized
+            // type, not a group, as for a rule that isn't generic (RFC 9171's
+            // `embedded-cbor`): it was a map with a `value` member.
+            RuleKind::Group { group, .. }
+                if matches!(group.node.choices.as_slice(), [gc] if matches!(gc.entries.as_slice(), [e]
+                    if e.node.occurrence.is_none() && matches!(e.node.kind, MemberKind::Type(_)))) =>
+            {
+                let MemberKind::Type(ty) = &group.node.choices[0].entries[0].node.kind else {
+                    unreachable!()
+                };
+                let substituted = self.substitute_type(&ty.node, subst);
+                self.lower_type_rule(name, &substituted, meta)
+            }
             RuleKind::Group { group, .. } => {
                 // For group rules with substitution, lower as struct
                 // (substitution in group entries is handled field by field)
