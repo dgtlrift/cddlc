@@ -223,6 +223,7 @@ pub enum Lang {
     Go,
     Java,
     Lua,
+    Php,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +261,7 @@ impl From<Lang> for cddlc_codegen::Language {
             Lang::Go => cddlc_codegen::Language::Go,
             Lang::Java => cddlc_codegen::Language::Java,
             Lang::Lua => cddlc_codegen::Language::Lua,
+            Lang::Php => cddlc_codegen::Language::Php,
         }
     }
 }

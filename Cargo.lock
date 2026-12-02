@@ -73,6 +73,7 @@ dependencies = [
  "backend-java",
  "backend-lua",
  "backend-nodejs",
+ "backend-php",
  "backend-python",
  "backend-rust",
  "cddlc-codegen",
@@ -182,6 +183,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "backend-php"
+version = "1.2.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+]
+
+[[package]]
 name = "backend-python"
 version = "1.2.0"
 dependencies = [
@@ -244,6 +254,7 @@ dependencies = [
  "backend-java",
  "backend-lua",
  "backend-nodejs",
+ "backend-php",
  "backend-python",
  "backend-rust",
  "cddlc-codegen",

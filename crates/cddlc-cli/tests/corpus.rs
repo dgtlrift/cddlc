@@ -205,7 +205,7 @@ const CASES: &[Case] = &[
 ];
 
 const LANGS: &[&str] = &[
-    "rust", "c", "cpp", "csharp", "nodejs", "python", "dart", "go", "java", "lua",
+    "rust", "c", "cpp", "csharp", "nodejs", "python", "dart", "go", "java", "lua", "php",
 ];
 
 fn corpus() -> PathBuf {

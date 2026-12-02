@@ -12,8 +12,8 @@
 ///   cargo test -p backend-buildtest --test build_validation test_build_rust -- --ignored --nocapture
 use backend_buildtest::{
     assert_all_ok, build_c, build_cpp, build_csharp, build_dart, build_go, build_java, build_lua,
-    build_nodejs, build_python, build_rust, build_rust_no_std, run_build_tests, BuildOutcome,
-    SCHEMAS,
+    build_nodejs, build_php, build_python, build_rust, build_rust_no_std, run_build_tests,
+    BuildOutcome, SCHEMAS,
 };
 use backend_c::CBackend;
 use backend_cpp::CppBackend;
@@ -23,6 +23,7 @@ use backend_go::GoBackend;
 use backend_java::JavaBackend;
 use backend_lua::LuaBackend;
 use backend_nodejs::NodeJsBackend;
+use backend_php::PhpBackend;
 use backend_python::PythonBackend;
 use backend_rust::RustBackend;
 use cddlc_codegen::CodegenOptions;
@@ -931,6 +932,40 @@ fn test_build_dart_json() {
     assert_all_ok(&outcomes);
 }
 
+/// Build and test all schemas using the PHP backend (CBOR): php -l, Composer, PHPUnit.
+/// Requires: PHP 8.1+ (mbstring, dom, xml, xmlwriter) and Composer.
+/// Run: cargo test -p backend-buildtest --test build_validation test_build_php -- --ignored --nocapture
+#[test]
+#[ignore]
+fn test_build_php() {
+    let tmp = work_dir("php");
+    let opts = CodegenOptions {
+        format: cddlc_codegen::Format::Cbor,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== PHP build test ===");
+    let outcomes = run_build_tests(&PhpBackend, |d, f, n| build_php(d, f, n), &opts, tmp.path());
+    print_summary("PHP", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// Build and test all schemas using the PHP backend (JSON): php -l, Composer, PHPUnit.
+/// Requires: PHP 8.1+ (mbstring, dom, xml, xmlwriter) and Composer.
+/// Run: cargo test -p backend-buildtest --test build_validation test_build_php_json -- --ignored --nocapture
+#[test]
+#[ignore]
+fn test_build_php_json() {
+    let tmp = work_dir("php-json");
+    let opts = CodegenOptions {
+        format: cddlc_codegen::Format::Json,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== PHP JSON build test ===");
+    let outcomes = run_build_tests(&PhpBackend, |d, f, n| build_php(d, f, n), &opts, tmp.path());
+    print_summary("PHP JSON", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
 /// Run all language build tests in sequence with a final summary table.
 /// Run: cargo test -p backend-buildtest --test build_validation test_build_all -- --ignored --nocapture
 #[test]
@@ -979,6 +1014,7 @@ fn test_build_all() {
     run_lang!("Java", JavaBackend, |d, f, n| build_java(d, f, n), "java");
     run_lang!("Lua", LuaBackend, |d, f, n| build_lua(d, f, n), "lua");
     run_lang!("Dart", DartBackend, |d, f, n| build_dart(d, f, n), "dart");
+    run_lang!("PHP", PhpBackend, |d, f, n| build_php(d, f, n), "php");
 
     eprintln!("\n╔════════════╦═══════╦═══════╦═══════╗");
     eprintln!("║ Language   ║  OK   ║ SKIP  ║ FAIL  ║");

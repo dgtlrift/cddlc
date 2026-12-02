@@ -1,0 +1,1216 @@
+//! The runtime emitted into every generated PHP package, under the package's
+//! `Runtime` namespace: the item model (`Item`), CDDL null (`Nil`), the error
+//! (`CddlException`), and `R`, the checks and a self-contained CBOR or JSON
+//! codec. PHP 8.1+, 64-bit. `__NS__` is replaced by the package's namespace.
+
+/// `Item`: a CBOR or JSON data item, so text and bytes (both PHP strings) and
+/// integers and floats stay apart.
+pub const ITEM: &str = r#"<?php
+
+declare(strict_types=1);
+
+namespace __NS__\Runtime;
+
+/**
+ * A CBOR or JSON data item. Its kind `k` is uint, nint, float, bool, null,
+ * text, bytes, array, map or tag; its value `v` is an int, a float, a bool, a
+ * string, a list of items (an array), a list of [key, value] item pairs (a
+ * map) or the tagged item. A uint above PHP_INT_MAX is held as its 64-bit
+ * pattern, a negative int.
+ */
+final class Item
+{
+    public function __construct(
+        public string $k,
+        public mixed $v = null,
+        /** A float's width: 16, 32 or 64. */
+        public int $w = 64,
+        /** A float16's bits as read, so it's written back as it was. */
+        public ?int $bits = null,
+        /** A tag's number. */
+        public int $n = 0,
+        /** A null that was CBOR `undefined`, written back as itself. */
+        public bool $undefined = false,
+    ) {
+    }
+}
+"#;
+
+/// `Nil`: CDDL's null. PHP's own `null` means a member is absent.
+pub const NIL: &str = r#"<?php
+
+declare(strict_types=1);
+
+namespace __NS__\Runtime;
+
+/**
+ * CDDL's `null` / `nil`: CBOR or JSON null. PHP's own `null` means a member
+ * is absent, so a null that's there is `Nil::Null`.
+ */
+enum Nil
+{
+    case Null;
+}
+"#;
+
+/// `CddlException`: a value that doesn't fit its type, or input that doesn't
+/// decode.
+pub const EXCEPTION: &str = r#"<?php
+
+declare(strict_types=1);
+
+namespace __NS__\Runtime;
+
+/**
+ * A value that doesn't fit its CDDL type, or input that doesn't decode. The
+ * message starts with where: the type and member (`Reading.value: ...`).
+ */
+final class CddlException extends \RuntimeException
+{
+}
+"#;
+
+/// The start of `R`, shared by both formats: making items, reading them back
+/// with their kind checked, and checking PHP values before encoding.
+pub const R_COMMON: &str = r#"<?php
+
+declare(strict_types=1);
+
+namespace __NS__\Runtime;
+
+/**
+ * The runtime: items to and from PHP values, each checked, and the codec.
+ *
+ * @internal used by the generated types
+ */
+final class R
+{
+    private const KINDS = [
+        'uint' => 'an unsigned integer', 'nint' => 'a negative integer', 'float' => 'a float',
+        'bool' => 'a bool', 'null' => 'null', 'text' => 'text', 'bytes' => 'a byte string',
+        'array' => 'an array', 'map' => 'a map', 'tag' => 'a tag',
+    ];
+
+    public static function fail(string $at, string $msg): never
+    {
+        throw new CddlException($at . ': ' . $msg);
+    }
+
+    // ── PHP values to items ───────────────────────────────────────────────────
+
+    public static function uint(int $n): Item
+    {
+        return new Item('uint', $n);
+    }
+
+    public static function int(int $n): Item
+    {
+        return new Item($n < 0 ? 'nint' : 'uint', $n);
+    }
+
+    /** A float16: the nearest one, rounding half to even. */
+    public static function f16(float $x, string $at): Item
+    {
+        $bits = self::halfBits($x);
+        if ($bits === null) {
+            self::fail($at, 'too large for a float16');
+        }
+        return new Item('float', self::half($bits), 16, $bits);
+    }
+
+    public static function f32(float $x): Item
+    {
+        return new Item('float', $x, 32);
+    }
+
+    public static function f64(float $x): Item
+    {
+        return new Item('float', $x, 64);
+    }
+
+    public static function bool(bool $b): Item
+    {
+        return new Item('bool', $b);
+    }
+
+    public static function null(): Item
+    {
+        return new Item('null');
+    }
+
+    public static function text(string $s): Item
+    {
+        return new Item('text', $s);
+    }
+
+    /** @param list<Item> $items */
+    public static function array(array $items): Item
+    {
+        return new Item('array', $items);
+    }
+
+    /** @param list<array{0: Item, 1: Item}> $pairs */
+    public static function map(array $pairs): Item
+    {
+        return new Item('map', $pairs);
+    }
+
+    /** CDDL null, from `Nil::Null`. */
+    public static function nil(mixed $x, string $at): Item
+    {
+        self::wantNil($x, $at);
+        return self::null();
+    }
+
+    /**
+     * Sorts a map's entries by their keys' encodings, for deterministic
+     * (dCBOR) output.
+     *
+     * @param list<array{0: Item, 1: Item}> $pairs
+     * @return list<array{0: Item, 1: Item}>
+     */
+    public static function sortPairs(array $pairs): array
+    {
+        usort($pairs, static fn (array $a, array $b): int => strcmp(self::keyBytes($a[0]), self::keyBytes($b[0])));
+        return $pairs;
+    }
+
+    /**
+     * The item with every map's entries in key order, to compare two items
+     * whose maps may list the same members in another order.
+     */
+    public static function canonical(Item $item): Item
+    {
+        return match ($item->k) {
+            'array' => new Item('array', array_map(self::canonical(...), $item->v)),
+            'map' => new Item('map', self::sortPairs(array_map(
+                static fn (array $p): array => [self::canonical($p[0]), self::canonical($p[1])],
+                $item->v,
+            ))),
+            'tag' => new Item('tag', self::canonical($item->v), 64, null, $item->n),
+            default => $item,
+        };
+    }
+
+    public static function kindName(Item $item): string
+    {
+        return self::KINDS[$item->k] ?? 'an unknown value';
+    }
+
+    public static function mismatch(string $at, string $want, Item $item): never
+    {
+        self::fail($at, 'expected ' . $want . ', got ' . self::kindName($item));
+    }
+
+    // ── Items to PHP values, each kind checked ────────────────────────────────
+
+    public static function asUint(Item $item, string $at): int
+    {
+        if ($item->k !== 'uint') {
+            self::mismatch($at, 'an unsigned integer', $item);
+        }
+        return $item->v;
+    }
+
+    public static function asInt(Item $item, string $at): int
+    {
+        if ($item->k === 'nint' || ($item->k === 'uint' && $item->v >= 0)) {
+            return $item->v;
+        }
+        if ($item->k === 'uint') {
+            self::fail($at, 'integer out of range');
+        }
+        self::mismatch($at, 'an integer', $item);
+    }
+
+    public static function asFloat(Item $item, string $at): float
+    {
+        if ($item->k === 'float') {
+            return $item->v;
+        }
+        if ($item->k === 'nint') {
+            return (float) $item->v;
+        }
+        if ($item->k === 'uint') {
+            // Above 2^63, the 64-bit pattern: read it unsigned.
+            return $item->v < 0 ? (float) $item->v + 18446744073709551616.0 : (float) $item->v;
+        }
+        self::mismatch($at, 'a number', $item);
+    }
+
+    public static function asBool(Item $item, string $at): bool
+    {
+        if ($item->k !== 'bool') {
+            self::mismatch($at, 'a bool', $item);
+        }
+        return $item->v;
+    }
+
+    public static function asText(Item $item, string $at): string
+    {
+        if ($item->k !== 'text') {
+            self::mismatch($at, 'text', $item);
+        }
+        return $item->v;
+    }
+
+    public static function asNull(Item $item, string $at): Nil
+    {
+        if ($item->k !== 'null') {
+            self::mismatch($at, 'null', $item);
+        }
+        return Nil::Null;
+    }
+
+    /**
+     * A value of a type or null: `Nil::Null` for null, else what `$f` reads.
+     *
+     * @template T
+     * @param callable(Item): T $f
+     * @return T|Nil
+     */
+    public static function orNull(Item $item, callable $f): mixed
+    {
+        return $item->k === 'null' ? Nil::Null : $f($item);
+    }
+
+    /** An integer key: an integer item, or its decimal text (as JSON writes it). */
+    public static function asIntKey(Item $item, string $at): int
+    {
+        if ($item->k === 'text' && preg_match('/\A-?(?:0|[1-9][0-9]{0,18})\z/', $item->v) === 1) {
+            $n = (int) $item->v;
+            if ((string) $n === $item->v) {
+                return $n;
+            }
+        }
+        if ($item->k === 'uint' || $item->k === 'nint') {
+            return $item->v;
+        }
+        self::mismatch($at, 'an integer key', $item);
+    }
+
+    /** A map key, with an integer key JSON wrote as text read back as the integer. */
+    public static function keyItem(Item $item): Item
+    {
+        if ($item->k === 'text' && preg_match('/\A-?(?:0|[1-9][0-9]{0,18})\z/', $item->v) === 1) {
+            $n = (int) $item->v;
+            if ((string) $n === $item->v) {
+                return self::int($n);
+            }
+        }
+        return $item;
+    }
+
+    /** @return list<Item> */
+    public static function asArray(Item $item, string $at): array
+    {
+        if ($item->k !== 'array') {
+            self::mismatch($at, 'an array', $item);
+        }
+        return $item->v;
+    }
+
+    /**
+     * A map item as an array from key to item. A key is text, or an integer
+     * key as its decimal text (as PHP turns it into an int key).
+     *
+     * @return array<string|int, Item>
+     */
+    public static function asMap(Item $item, string $at): array
+    {
+        if ($item->k !== 'map') {
+            self::mismatch($at, 'a map', $item);
+        }
+        $m = [];
+        foreach ($item->v as [$key, $val]) {
+            if ($key->k === 'text') {
+                $kv = $key->v;
+            } elseif ($key->k === 'uint') {
+                $kv = sprintf('%u', $key->v);
+            } elseif ($key->k === 'nint') {
+                $kv = (string) $key->v;
+            } else {
+                self::fail($at, 'map keys must be text or integers');
+            }
+            if (array_key_exists($kv, $m)) {
+                self::fail($at, 'duplicate key "' . $kv . '"');
+            }
+            $m[$kv] = $val;
+        }
+        return $m;
+    }
+
+    /**
+     * A map item's entries, keys and values as items.
+     *
+     * @return list<array{0: Item, 1: Item}>
+     */
+    public static function asPairs(Item $item, string $at): array
+    {
+        if ($item->k !== 'map') {
+            self::mismatch($at, 'a map', $item);
+        }
+        return $item->v;
+    }
+
+    /** @param array<string|int, Item> $m */
+    public static function required(array $m, string $key, string $at): Item
+    {
+        if (!array_key_exists($key, $m)) {
+            self::fail($at, 'missing member "' . $key . '"');
+        }
+        return $m[$key];
+    }
+
+    /**
+     * Whether an optional member is there: a null counts as absent, unless
+     * the member's type is null.
+     *
+     * @param array<string|int, Item> $m
+     */
+    public static function present(array $m, string $key, bool $nullable = false): bool
+    {
+        return array_key_exists($key, $m) && ($nullable || $m[$key]->k !== 'null');
+    }
+
+    /**
+     * Fails on a key the map's type doesn't name.
+     *
+     * @param array<string|int, Item> $m
+     * @param list<string> $named
+     */
+    public static function onlyNamed(array $m, array $named, string $at): void
+    {
+        foreach (array_keys($m) as $k) {
+            if (!in_array((string) $k, $named, true)) {
+                self::fail($at, 'unknown member ' . $k);
+            }
+        }
+    }
+
+    // ── Checks on PHP values before encoding ──────────────────────────────────
+
+    private static function phpKind(mixed $x): string
+    {
+        return is_object($x) ? $x::class : get_debug_type($x);
+    }
+
+    public static function wantInt(mixed $x, string $at): int
+    {
+        if (!is_int($x)) {
+            self::fail($at, 'expected an int, got ' . self::phpKind($x));
+        }
+        return $x;
+    }
+
+    public static function wantFloat(mixed $x, string $at): float
+    {
+        if (!is_float($x) && !is_int($x)) {
+            self::fail($at, 'expected a float, got ' . self::phpKind($x));
+        }
+        return (float) $x;
+    }
+
+    public static function wantBool(mixed $x, string $at): bool
+    {
+        if (!is_bool($x)) {
+            self::fail($at, 'expected a bool, got ' . self::phpKind($x));
+        }
+        return $x;
+    }
+
+    public static function wantText(mixed $x, string $at): string
+    {
+        if (!is_string($x)) {
+            self::fail($at, 'expected a string, got ' . self::phpKind($x));
+        }
+        if (!mb_check_encoding($x, 'UTF-8')) {
+            self::fail($at, 'text is not valid UTF-8');
+        }
+        return $x;
+    }
+
+    public static function wantBytes(mixed $x, string $at): string
+    {
+        if (!is_string($x)) {
+            self::fail($at, 'expected a string of bytes, got ' . self::phpKind($x));
+        }
+        return $x;
+    }
+
+    public static function wantItem(mixed $x, string $at): Item
+    {
+        if (!$x instanceof Item) {
+            self::fail($at, 'expected an Item, got ' . self::phpKind($x));
+        }
+        return $x;
+    }
+
+    public static function wantNil(mixed $x, string $at): Nil
+    {
+        if ($x !== Nil::Null) {
+            self::fail($at, 'expected Nil::Null, got ' . self::phpKind($x));
+        }
+        return $x;
+    }
+
+    /** @return list<mixed> */
+    public static function wantList(mixed $x, string $at): array
+    {
+        if (!is_array($x) || !array_is_list($x)) {
+            self::fail($at, 'expected a list, got ' . self::phpKind($x));
+        }
+        return $x;
+    }
+
+    /** @return array<mixed> */
+    public static function wantArray(mixed $x, string $at): array
+    {
+        if (!is_array($x)) {
+            self::fail($at, 'expected an array, got ' . self::phpKind($x));
+        }
+        return $x;
+    }
+
+    /**
+     * An instance of the class `$class`.
+     *
+     * @template T of object
+     * @param class-string<T> $class
+     * @return T
+     */
+    public static function wantObject(mixed $x, string $class, string $at): object
+    {
+        if (!$x instanceof $class) {
+            self::fail($at, 'expected ' . $class . ', got ' . self::phpKind($x));
+        }
+        return $x;
+    }
+
+    /** $a <= $b, unsigned (a uint above PHP_INT_MAX is negative). */
+    public static function ule(int $a, int $b): bool
+    {
+        return ($a ^ PHP_INT_MIN) <= ($b ^ PHP_INT_MIN);
+    }
+
+    /** $a < $b, unsigned. */
+    public static function ult(int $a, int $b): bool
+    {
+        return ($a ^ PHP_INT_MIN) < ($b ^ PHP_INT_MIN);
+    }
+
+    /** Whether no bit outside `$mask` is set in the bytes `$s`. */
+    public static function bitsIn(string $s, string $mask): bool
+    {
+        for ($i = 0, $n = strlen($s); $i < $n; $i++) {
+            $m = $i < strlen($mask) ? ord($mask[$i]) : 0;
+            if ((ord($s[$i]) & ~$m) !== 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ── Any value (an inline choice of types) ─────────────────────────────────
+
+    public static function fromPhp(mixed $x, string $at): Item
+    {
+        return match (true) {
+            $x instanceof Item => $x,
+            is_int($x) => self::int($x),
+            is_float($x) => self::f64($x),
+            is_string($x) => self::text($x),
+            is_bool($x) => self::bool($x),
+            $x === Nil::Null => self::null(),
+            default => self::fail($at, 'cannot encode ' . self::phpKind($x)),
+        };
+    }
+
+    public static function toPhp(Item $item): mixed
+    {
+        // A uint above PHP_INT_MAX stays an Item: as an int it would be negative.
+        if ($item->k === 'uint' && $item->v < 0) {
+            return $item;
+        }
+        return match ($item->k) {
+            'uint', 'nint', 'float', 'bool', 'text' => $item->v,
+            'null' => Nil::Null,
+            default => $item,
+        };
+    }
+
+    // ── float16 ───────────────────────────────────────────────────────────────
+
+    /** A float16's value. */
+    public static function half(int $h): float
+    {
+        $e = ($h >> 10) & 0x1f;
+        $m = $h & 0x3ff;
+        if ($e === 0) {
+            $v = $m * 2.0 ** -24;
+        } elseif ($e === 31) {
+            $v = $m === 0 ? INF : NAN;
+        } else {
+            $v = ($m + 1024) * 2.0 ** ($e - 25);
+        }
+        return ($h & 0x8000) !== 0 ? -$v : $v;
+    }
+
+    /** The bits of the float16 nearest `$x`, or null when it's too large for one. */
+    public static function halfBits(float $x): ?int
+    {
+        if (is_nan($x)) {
+            return 0x7e00;
+        }
+        $sign = ($x < 0 || ($x == 0.0 && fdiv(1.0, $x) < 0)) ? 0x8000 : 0;
+        $a = abs($x);
+        if (is_infinite($a)) {
+            return $sign | 0x7c00;
+        }
+        // Below 2^-14, a subnormal: a multiple of 2^-24.
+        $m = round($a * 16777216.0, 0, PHP_ROUND_HALF_EVEN);
+        if ($m < 1024.0) {
+            return $sign | (int) $m;
+        }
+        $e = 0;
+        $f = $a;
+        while ($f >= 2.0) {
+            $f /= 2.0;
+            $e++;
+        }
+        while ($f < 1.0) {
+            $f *= 2.0;
+            $e--;
+        }
+        $mant = round(($f - 1.0) * 1024.0, 0, PHP_ROUND_HALF_EVEN);
+        if ($mant >= 1024.0) {
+            $mant = 0.0;
+            $e++;
+        }
+        if ($e > 15) {
+            return null;
+        }
+        return $sign | (($e + 15) << 10) | (int) $mant;
+    }
+"#;
+
+/// The CBOR half of `R` (RFC 8949): definite lengths, maps in the order
+/// given, each float at its width, tags kept.
+pub const R_CBOR: &str = r#"
+    // ── CBOR codec ────────────────────────────────────────────────────────────
+
+    public static function bytes(string $s): Item
+    {
+        return new Item('bytes', $s);
+    }
+
+    public static function asBytes(Item $item, string $at): string
+    {
+        if ($item->k !== 'bytes') {
+            self::mismatch($at, 'a byte string', $item);
+        }
+        return $item->v;
+    }
+
+    public static function tag(int $n, Item $item): Item
+    {
+        return new Item('tag', $item, 64, null, $n);
+    }
+
+    public static function untag(Item $item, int $n, string $at): Item
+    {
+        if ($item->k !== 'tag' || $item->n !== $n) {
+            self::fail($at, 'expected CBOR tag ' . sprintf('%u', $n));
+        }
+        return $item->v;
+    }
+
+    /** An item head: its major type and (unsigned) argument. */
+    private static function head(int $major, int $n): string
+    {
+        $m = $major << 5;
+        if ($n >= 0 && $n < 24) {
+            return chr($m | $n);
+        }
+        if ($n >= 0 && $n < 0x100) {
+            return chr($m | 24) . chr($n);
+        }
+        if ($n >= 0 && $n < 0x10000) {
+            return chr($m | 25) . pack('n', $n);
+        }
+        if ($n >= 0 && $n < 0x100000000) {
+            return chr($m | 26) . pack('N', $n);
+        }
+        return chr($m | 27) . pack('J', $n);
+    }
+
+    private static function enc(Item $item, string &$out): void
+    {
+        switch ($item->k) {
+            case 'uint':
+                $out .= self::head(0, $item->v);
+                break;
+            case 'nint':
+                $out .= self::head(1, -1 - $item->v);
+                break;
+            case 'float':
+                if ($item->w === 16) {
+                    $out .= "\xf9" . pack('n', $item->bits ?? self::halfBits($item->v) ?? 0x7c00);
+                } elseif ($item->w === 32) {
+                    $out .= "\xfa" . pack('G', $item->v);
+                } else {
+                    $out .= "\xfb" . pack('E', $item->v);
+                }
+                break;
+            case 'bool':
+                $out .= $item->v ? "\xf5" : "\xf4";
+                break;
+            case 'null':
+                $out .= $item->undefined ? "\xf7" : "\xf6";
+                break;
+            case 'text':
+                $out .= self::head(3, strlen($item->v)) . $item->v;
+                break;
+            case 'bytes':
+                $out .= self::head(2, strlen($item->v)) . $item->v;
+                break;
+            case 'array':
+                $out .= self::head(4, count($item->v));
+                foreach ($item->v as $x) {
+                    self::enc($x, $out);
+                }
+                break;
+            case 'map':
+                $out .= self::head(5, count($item->v));
+                foreach ($item->v as [$k, $v]) {
+                    self::enc($k, $out);
+                    self::enc($v, $out);
+                }
+                break;
+            case 'tag':
+                $out .= self::head(6, $item->n);
+                self::enc($item->v, $out);
+                break;
+            default:
+                throw new CddlException('cbor: cannot encode a ' . $item->k);
+        }
+    }
+
+    /** An item as CBOR bytes. */
+    public static function encode(Item $item): string
+    {
+        $out = '';
+        self::enc($item, $out);
+        return $out;
+    }
+
+    /** The CBOR encoding of a map key, for deterministic (dCBOR) order. */
+    public static function keyBytes(Item $key): string
+    {
+        return self::encode($key);
+    }
+
+    private static function need(string $s, int $pos, int $n): void
+    {
+        if ($n < 0 || $pos + $n > strlen($s)) {
+            throw new CddlException('cbor: unexpected end of input');
+        }
+    }
+
+    private static function readArg(string $s, int &$pos, int $ai): int
+    {
+        if ($ai < 24) {
+            return $ai;
+        }
+        switch ($ai) {
+            case 24:
+                self::need($s, $pos, 1);
+                return ord($s[$pos++]);
+            case 25:
+                self::need($s, $pos, 2);
+                $n = unpack('n', $s, $pos)[1];
+                $pos += 2;
+                return $n;
+            case 26:
+                self::need($s, $pos, 4);
+                $n = unpack('N', $s, $pos)[1];
+                $pos += 4;
+                return $n;
+            case 27:
+                self::need($s, $pos, 8);
+                $n = unpack('J', $s, $pos)[1];
+                $pos += 8;
+                return $n;
+        }
+        throw new CddlException('cbor: invalid additional information ' . $ai);
+    }
+
+    /** A byte or text string, definite or in chunks. */
+    private static function readString(string $s, int &$pos, int $major, int $ai): string
+    {
+        if ($ai === 31) {
+            $out = '';
+            while (true) {
+                self::need($s, $pos, 1);
+                $ib = ord($s[$pos++]);
+                if ($ib === 0xff) {
+                    return $out;
+                }
+                if ($ib >> 5 !== $major) {
+                    throw new CddlException('cbor: invalid chunk in an indefinite-length string');
+                }
+                $out .= self::readString($s, $pos, $major, $ib & 31);
+            }
+        }
+        $n = self::readArg($s, $pos, $ai);
+        if ($n < 0) {
+            throw new CddlException('cbor: string too long');
+        }
+        self::need($s, $pos, $n);
+        $str = substr($s, $pos, $n);
+        $pos += $n;
+        return $str;
+    }
+
+    private static function dec(string $s, int &$pos, int $depth): Item
+    {
+        if ($depth > 64) {
+            throw new CddlException('cbor: nesting too deep');
+        }
+        self::need($s, $pos, 1);
+        $ib = ord($s[$pos++]);
+        $major = $ib >> 5;
+        $ai = $ib & 31;
+        switch ($major) {
+            case 0:
+                return new Item('uint', self::readArg($s, $pos, $ai));
+            case 1:
+                $n = self::readArg($s, $pos, $ai);
+                if ($n < 0) {
+                    throw new CddlException('cbor: negative integer out of range');
+                }
+                return new Item('nint', -1 - $n);
+            case 2:
+            case 3:
+                $str = self::readString($s, $pos, $major, $ai);
+                if ($major === 3) {
+                    if (!mb_check_encoding($str, 'UTF-8')) {
+                        throw new CddlException('cbor: text is not valid UTF-8');
+                    }
+                    return new Item('text', $str);
+                }
+                return new Item('bytes', $str);
+            case 4:
+            case 5:
+                $n = $ai === 31 ? -1 : self::readArg($s, $pos, $ai);
+                if ($ai !== 31 && $n < 0) {
+                    throw new CddlException('cbor: too many items');
+                }
+                $items = [];
+                for ($i = 0; $n < 0 || $i < $n; $i++) {
+                    if ($n < 0) {
+                        self::need($s, $pos, 1);
+                        if (ord($s[$pos]) === 0xff) {
+                            $pos++;
+                            break;
+                        }
+                    }
+                    if ($major === 4) {
+                        $items[] = self::dec($s, $pos, $depth + 1);
+                    } else {
+                        $k = self::dec($s, $pos, $depth + 1);
+                        $items[] = [$k, self::dec($s, $pos, $depth + 1)];
+                    }
+                }
+                return new Item($major === 4 ? 'array' : 'map', $items);
+            case 6:
+                $n = self::readArg($s, $pos, $ai);
+                return new Item('tag', self::dec($s, $pos, $depth + 1), 64, null, $n);
+        }
+        switch ($ai) {
+            case 20:
+                return new Item('bool', false);
+            case 21:
+                return new Item('bool', true);
+            case 22:
+                return new Item('null');
+            case 23:
+                return new Item('null', null, 64, null, 0, true);
+            case 25:
+                self::need($s, $pos, 2);
+                $h = unpack('n', $s, $pos)[1];
+                $pos += 2;
+                return new Item('float', self::half($h), 16, $h);
+            case 26:
+                self::need($s, $pos, 4);
+                $f = unpack('G', $s, $pos)[1];
+                $pos += 4;
+                return new Item('float', $f, 32);
+            case 27:
+                self::need($s, $pos, 8);
+                $d = unpack('E', $s, $pos)[1];
+                $pos += 8;
+                return new Item('float', $d, 64);
+        }
+        throw new CddlException('cbor: unsupported simple value ' . $ai);
+    }
+
+    /** CBOR bytes as an item. */
+    public static function decode(string $s): Item
+    {
+        $pos = 0;
+        $item = self::dec($s, $pos, 0);
+        if ($pos < strlen($s)) {
+            throw new CddlException('cbor: trailing data after the value');
+        }
+        return $item;
+    }
+}
+"#;
+
+/// The JSON half of `R` (RFC 8259): byte strings are base64url text without
+/// padding, and JSON has no tags.
+pub const R_JSON: &str = r#"
+    // ── JSON codec ────────────────────────────────────────────────────────────
+
+    /** Bytes are base64url text in JSON. */
+    public static function bytes(string $s): Item
+    {
+        return new Item('text', rtrim(strtr(base64_encode($s), '+/', '-_'), '='));
+    }
+
+    public static function asBytes(Item $item, string $at): string
+    {
+        if ($item->k !== 'text') {
+            self::mismatch($at, 'base64url text', $item);
+        }
+        $t = $item->v;
+        if (preg_match('/\A[A-Za-z0-9_-]*\z/', $t) !== 1 || strlen($t) % 4 === 1) {
+            self::fail($at, 'invalid base64url');
+        }
+        $b = base64_decode(strtr($t, '-_', '+/') . str_repeat('=', (4 - strlen($t) % 4) % 4), true);
+        if ($b === false) {
+            self::fail($at, 'invalid base64url');
+        }
+        return $b;
+    }
+
+    /** JSON has no tags: the item is written as is. */
+    public static function tag(int $n, Item $item): Item
+    {
+        return $item;
+    }
+
+    /** JSON has no tags: the item is read as is. */
+    public static function untag(Item $item, int $n, string $at): Item
+    {
+        return $item;
+    }
+
+    private static function str(string $s): string
+    {
+        $out = '"';
+        for ($i = 0, $n = strlen($s); $i < $n; $i++) {
+            $c = $s[$i];
+            $o = ord($c);
+            $out .= match (true) {
+                $c === '"' => '\\"',
+                $c === '\\' => '\\\\',
+                $c === "\n" => '\\n',
+                $c === "\r" => '\\r',
+                $c === "\t" => '\\t',
+                $c === "\x08" => '\\b',
+                $c === "\x0c" => '\\f',
+                $o < 0x20 => sprintf('\\u%04x', $o),
+                default => $c,
+            };
+        }
+        return $out . '"';
+    }
+
+    /** The shortest decimal that reads back as the same float. */
+    private static function num(float $x, int $w): string
+    {
+        if (is_nan($x) || is_infinite($x)) {
+            throw new CddlException('json: cannot encode ' . $x);
+        }
+        // A float32 or float16 is written as its exact value, which any
+        // reader takes as that float, whatever width it reads it at.
+        if ($w === 32) {
+            $x = unpack('G', pack('G', $x))[1];
+        }
+        for ($p = 1; $p <= 17; $p++) {
+            $s = sprintf('%.' . $p . 'g', $x);
+            if ((float) $s === $x) {
+                break;
+            }
+        }
+        if (strpbrk($s, '.eE') === false) {
+            $s .= '.0';
+        }
+        return $s;
+    }
+
+    private static function enc(Item $item, string &$out): void
+    {
+        switch ($item->k) {
+            case 'uint':
+                $out .= sprintf('%u', $item->v);
+                break;
+            case 'nint':
+                $out .= (string) $item->v;
+                break;
+            case 'float':
+                $out .= self::num($item->v, $item->w);
+                break;
+            case 'bool':
+                $out .= $item->v ? 'true' : 'false';
+                break;
+            case 'null':
+                $out .= 'null';
+                break;
+            case 'text':
+                $out .= self::str($item->v);
+                break;
+            case 'array':
+                $out .= '[';
+                foreach ($item->v as $i => $x) {
+                    if ($i > 0) {
+                        $out .= ',';
+                    }
+                    self::enc($x, $out);
+                }
+                $out .= ']';
+                break;
+            case 'map':
+                $out .= '{';
+                foreach ($item->v as $i => [$k, $v]) {
+                    if ($i > 0) {
+                        $out .= ',';
+                    }
+                    $out .= self::str($k->k === 'text' ? $k->v : sprintf($k->k === 'uint' ? '%u' : '%d', $k->v));
+                    $out .= ':';
+                    self::enc($v, $out);
+                }
+                $out .= '}';
+                break;
+            default:
+                throw new CddlException('json: cannot encode a ' . $item->k);
+        }
+    }
+
+    /** An item as JSON text. */
+    public static function encode(Item $item): string
+    {
+        $out = '';
+        self::enc($item, $out);
+        return $out;
+    }
+
+    /** A map key's text, for deterministic order. */
+    public static function keyBytes(Item $key): string
+    {
+        return self::encode($key);
+    }
+
+    private static function jerr(string $msg, int $pos): never
+    {
+        throw new CddlException('json: ' . $msg . ' at byte ' . ($pos + 1));
+    }
+
+    private static function ws(string $s, int $pos): int
+    {
+        return $pos + strspn($s, " \t\r\n", $pos);
+    }
+
+    private static function readString(string $s, int &$pos): string
+    {
+        $out = '';
+        $pos++;
+        $n = strlen($s);
+        while (true) {
+            if ($pos >= $n) {
+                self::jerr('unterminated string', $pos);
+            }
+            $c = $s[$pos];
+            if ($c === '"') {
+                $pos++;
+                return $out;
+            }
+            if (ord($c) < 0x20) {
+                self::jerr('control character in string', $pos);
+            }
+            if ($c !== '\\') {
+                $run = strcspn($s, "\"\\\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f", $pos);
+                $out .= substr($s, $pos, $run);
+                $pos += $run;
+                continue;
+            }
+            $e = $s[$pos + 1] ?? '';
+            $simple = ['"' => '"', '\\' => '\\', '/' => '/', 'b' => "\x08", 'f' => "\x0c", 'n' => "\n", 'r' => "\r", 't' => "\t"];
+            if (isset($simple[$e])) {
+                $out .= $simple[$e];
+                $pos += 2;
+            } elseif ($e === 'u') {
+                $hex = substr($s, $pos + 2, 4);
+                if (strlen($hex) !== 4 || !ctype_xdigit($hex)) {
+                    self::jerr('invalid \\u escape', $pos);
+                }
+                $cp = hexdec($hex);
+                $pos += 6;
+                if ($cp >= 0xd800 && $cp <= 0xdbff && substr($s, $pos, 2) === '\\u') {
+                    $lo = substr($s, $pos + 2, 4);
+                    if (strlen($lo) === 4 && ctype_xdigit($lo) && hexdec($lo) >= 0xdc00 && hexdec($lo) <= 0xdfff) {
+                        $cp = 0x10000 + (($cp - 0xd800) << 10) + (hexdec($lo) - 0xdc00);
+                        $pos += 6;
+                    }
+                }
+                if ($cp >= 0xd800 && $cp <= 0xdfff) {
+                    self::jerr('unpaired surrogate', $pos);
+                }
+                $out .= mb_chr($cp, 'UTF-8');
+            } else {
+                self::jerr('invalid escape', $pos);
+            }
+        }
+    }
+
+    private const U64MAX = '18446744073709551615';
+
+    private static function readNumber(string $s, int &$pos): Item
+    {
+        if (preg_match('/\G-?(?:0|[1-9][0-9]*)/', $s, $m, 0, $pos) !== 1) {
+            self::jerr('invalid value', $pos);
+        }
+        $int = $m[0];
+        $p = $pos + strlen($int);
+        $frac = preg_match('/\G\.[0-9]+/', $s, $m, 0, $p) === 1 ? $m[0] : '';
+        $p += strlen($frac);
+        $exp = preg_match('/\G[eE][-+]?[0-9]+/', $s, $m, 0, $p) === 1 ? $m[0] : '';
+        $p += strlen($exp);
+        $start = $pos;
+        $pos = $p;
+        if ($frac !== '' || $exp !== '') {
+            return new Item('float', (float) ($int . $frac . $exp), 64);
+        }
+        $neg = $int[0] === '-';
+        $digits = $neg ? substr($int, 1) : $int;
+        $max = $neg ? '9223372036854775808' : self::U64MAX;
+        if (strlen($digits) > strlen($max) || (strlen($digits) === strlen($max) && strcmp($digits, $max) > 0)) {
+            self::jerr('integer out of range', $start);
+        }
+        if ($neg) {
+            return self::int($digits === '9223372036854775808' ? PHP_INT_MIN : -(int) $digits);
+        }
+        if (strlen($digits) < 19 || (strlen($digits) === 19 && strcmp($digits, '9223372036854775807') <= 0)) {
+            return new Item('uint', (int) $digits);
+        }
+        // Above PHP_INT_MAX: the 64-bit pattern, -(2^64 - n).
+        $diff = self::subtract('18446744073709551616', $digits);
+        return new Item('uint', $diff === '9223372036854775808' ? PHP_INT_MIN : -(int) $diff);
+    }
+
+    /** $a - $b for decimal strings, $a >= $b. */
+    private static function subtract(string $a, string $b): string
+    {
+        $b = str_pad($b, strlen($a), '0', STR_PAD_LEFT);
+        $out = '';
+        $borrow = 0;
+        for ($i = strlen($a) - 1; $i >= 0; $i--) {
+            $d = ord($a[$i]) - ord($b[$i]) - $borrow;
+            $borrow = $d < 0 ? 1 : 0;
+            $out = chr(($d + 10 * $borrow) + 48) . $out;
+        }
+        return ltrim($out, '0') ?: '0';
+    }
+
+    private static function dec(string $s, int &$pos, int $depth): Item
+    {
+        if ($depth > 64) {
+            self::jerr('nesting too deep', $pos);
+        }
+        $pos = self::ws($s, $pos);
+        $c = $s[$pos] ?? '';
+        if ($c === '{') {
+            $pairs = [];
+            $pos = self::ws($s, $pos + 1);
+            if (($s[$pos] ?? '') === '}') {
+                $pos++;
+                return new Item('map', $pairs);
+            }
+            while (true) {
+                $pos = self::ws($s, $pos);
+                if (($s[$pos] ?? '') !== '"') {
+                    self::jerr('expected a member name', $pos);
+                }
+                $key = self::readString($s, $pos);
+                $pos = self::ws($s, $pos);
+                if (($s[$pos] ?? '') !== ':') {
+                    self::jerr("expected ':'", $pos);
+                }
+                $pos++;
+                $pairs[] = [new Item('text', $key), self::dec($s, $pos, $depth + 1)];
+                $pos = self::ws($s, $pos);
+                $d = $s[$pos] ?? '';
+                if ($d === '}') {
+                    $pos++;
+                    return new Item('map', $pairs);
+                }
+                if ($d !== ',') {
+                    self::jerr("expected ',' or '}'", $pos);
+                }
+                $pos++;
+            }
+        }
+        if ($c === '[') {
+            $items = [];
+            $pos = self::ws($s, $pos + 1);
+            if (($s[$pos] ?? '') === ']') {
+                $pos++;
+                return new Item('array', $items);
+            }
+            while (true) {
+                $items[] = self::dec($s, $pos, $depth + 1);
+                $pos = self::ws($s, $pos);
+                $d = $s[$pos] ?? '';
+                if ($d === ']') {
+                    $pos++;
+                    return new Item('array', $items);
+                }
+                if ($d !== ',') {
+                    self::jerr("expected ',' or ']'", $pos);
+                }
+                $pos++;
+            }
+        }
+        if ($c === '"') {
+            return new Item('text', self::readString($s, $pos));
+        }
+        foreach (['true' => true, 'false' => false] as $word => $b) {
+            if (substr($s, $pos, strlen($word)) === $word) {
+                $pos += strlen($word);
+                return new Item('bool', $b);
+            }
+        }
+        if (substr($s, $pos, 4) === 'null') {
+            $pos += 4;
+            return new Item('null');
+        }
+        return self::readNumber($s, $pos);
+    }
+
+    /** JSON text as an item. */
+    public static function decode(string $s): Item
+    {
+        if (!mb_check_encoding($s, 'UTF-8')) {
+            throw new CddlException('json: input is not valid UTF-8');
+        }
+        $pos = 0;
+        $item = self::dec($s, $pos, 0);
+        if (self::ws($s, $pos) < strlen($s)) {
+            self::jerr('trailing data after the value', $pos);
+        }
+        return $item;
+    }
+}
+"#;
