@@ -1408,7 +1408,10 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
             format!("no other members ({})", to_pascal_case(&s.name))
         )),
     }
-    w.line("break;");
+    // After a `throw`, a `break` is unreachable code (warning CS0162).
+    if s.rest.is_some() {
+        w.line("break;");
+    }
     w.dedent();
 
     w.dedent();
@@ -3408,96 +3411,12 @@ fn cs_type_default(ty: &TypeRef, opts: &CodegenOptions) -> String {
     }
 }
 
-/// C#'s keywords, which a local can't be named without an `@`.
-const CS_KEYWORDS: &[&str] = &[
-    "abstract",
-    "as",
-    "base",
-    "bool",
-    "break",
-    "byte",
-    "case",
-    "catch",
-    "char",
-    "checked",
-    "class",
-    "const",
-    "continue",
-    "decimal",
-    "default",
-    "delegate",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "event",
-    "explicit",
-    "extern",
-    "false",
-    "finally",
-    "fixed",
-    "float",
-    "for",
-    "foreach",
-    "goto",
-    "if",
-    "implicit",
-    "in",
-    "int",
-    "interface",
-    "internal",
-    "is",
-    "lock",
-    "long",
-    "namespace",
-    "new",
-    "null",
-    "object",
-    "operator",
-    "out",
-    "override",
-    "params",
-    "private",
-    "protected",
-    "public",
-    "readonly",
-    "ref",
-    "return",
-    "sbyte",
-    "sealed",
-    "short",
-    "sizeof",
-    "stackalloc",
-    "static",
-    "string",
-    "struct",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "uint",
-    "ulong",
-    "unchecked",
-    "unsafe",
-    "ushort",
-    "using",
-    "virtual",
-    "void",
-    "volatile",
-    "while",
-];
-
-/// A decoder's local for a member: its snake_case name, with an `@` when
-/// that's a C# keyword (`ref`, `protected`, `params`).
+/// A decoder's local for a member: `m_` and its snake_case name. The prefix
+/// keeps it apart from C#'s keywords (`ref`, `params`) and from the decoder's
+/// own locals (`reader`, `length`, `count`, `key`, `i`, `k`), so a member
+/// with one of those names still compiles.
 fn cs_local(name: &str) -> String {
-    let s = to_snake_case(name);
-    if CS_KEYWORDS.contains(&s.as_str()) {
-        format!("@{s}")
-    } else {
-        s
-    }
+    format!("m_{}", to_snake_case(name))
 }
 
 fn cs_typeref(ty: &TypeRef, opts: &CodegenOptions) -> String {

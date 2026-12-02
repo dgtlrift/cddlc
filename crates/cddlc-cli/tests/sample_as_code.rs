@@ -15,8 +15,12 @@ fn run(args: &[&str]) -> (String, String, bool) {
     )
 }
 
+/// The schema, in a directory of each test's own: the tests run in parallel, and
+/// one rewriting a shared file while another reads it gives "no rules".
 fn schema() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("cddlc-sample-as-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("cddlc-sample-as-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("shop.cddl");
     std::fs::write(
