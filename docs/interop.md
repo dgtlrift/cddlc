@@ -57,13 +57,30 @@ One JSON object, the same in every language
 | `language` | `cpp`, `csharp` or `python` |
 | `type`, `command` | as given |
 | `input` | the bytes read, in hex |
-| `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error` or `crash` |
+| `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error`, `constraint-violation` (the item was the right type, but broke a control such as `.le`) or `crash` |
 | `output` | the bytes encoded, in hex, when the value decoded and encoded |
-| `error.message` | the decoder's or encoder's message, for `decode-error` and `crash` |
+| `error.message` | the decoder's or encoder's message |
+| `error.path` | where it failed, from the root: `$.steps[1].id` |
+| `error.offset` | the byte offset of the item at `path` (CBOR) |
+| `error.found` | that item, in diagnostic notation: `"x"`, `array(2)`, `h'0102'` |
+| `error.expected` | what the decoder expected there: `an unsigned integer`, `member 'ok' (Step)` |
+| `error.attempts` | for a choice: why each alternative didn't decode |
 
-The error's byte offset, path into the value (`$.steps[1].ok`), the item found
-there and what was expected are still to come (#164); the schema has room for
-them.
+A path's steps are `.name` (or `["a b"]`) for a text key, and `[1]` for an
+integer key in a map or an index in an array:
+
+```json
+"error": {
+  "message": "DecodeError: $.steps[1].id: expected an unsigned integer, found \"x\"",
+  "path": "$.steps[1].id",
+  "offset": 28,
+  "found": "\"x\"",
+  "expected": "an unsigned integer"
+}
+```
+
+The Python app gives every field (dgtlrift/cddlc#164); C++ and C# give the
+message so far.
 
 ## The matrix
 

@@ -206,7 +206,8 @@ fn test_struct_decode_uses_cbor2_loads() {
     assert!(g
         .source
         .contains("cbor2.loads(data, semantic_decoders=_SEMANTIC_DECODERS)"));
-    assert!(g.source.contains("return cls._from_raw(_loads(data))"));
+    assert!(g.source.contains("return _decode(cls, data)"));
+    assert!(g.source.contains("raw = _loads(data)"));
 }
 
 #[test]
@@ -240,7 +241,7 @@ fn test_tagged_struct_encode_cbor_tag() {
 fn test_tagged_struct_decode_verifies_tag() {
     let g = compile("tagged-sensor = #6.100({ id: uint })");
     assert!(g.source.contains("CBORTag") && g.source.contains("100"));
-    assert!(g.source.contains("raise ValueError"));
+    assert!(g.source.contains("raise DecodeError"));
 }
 
 // ── Enum (dataclass with kind field) ─────────────────────────────────────────
@@ -333,14 +334,14 @@ fn test_constrained_alias_has_post_init() {
 fn test_constrained_alias_validates_length() {
     let g = compile("device-id = tstr .size 16");
     assert!(g.source.contains("len(self.value) == 16"));
-    assert!(g.source.contains("raise ValueError"));
+    assert!(g.source.contains("raise DecodeError"));
 }
 
 #[test]
 fn test_range_constraint_validation() {
     let g = compile("temp = int .ge -40 .le 85");
     assert!(g.source.contains("-40") && g.source.contains("85"));
-    assert!(g.source.contains("raise ValueError"));
+    assert!(g.source.contains("raise DecodeError"));
 }
 
 #[test]
@@ -352,7 +353,7 @@ fn test_tagged_alias_encode_cbor_tag() {
 #[test]
 fn test_tagged_alias_decode_verifies_tag() {
     let g = compile("timestamp = #6.1(uint)");
-    assert!(g.source.contains("CBORTag") && g.source.contains("raise ValueError"));
+    assert!(g.source.contains("CBORTag") && g.source.contains("raise DecodeError"));
 }
 
 // ── dCBOR ─────────────────────────────────────────────────────────────────────
@@ -536,12 +537,14 @@ fn test_float_fields_keep_their_width() {
 fn test_range_error_message_is_readable() {
     let g = compile("pct = uint .le 100\ntemp = int .ge -40\nlevel = 0..10");
     assert!(
-        g.source.contains("\"Pct: value must be <= 100\""),
+        g.source.contains(
+            "raise DecodeError(at, \"value must be <= 100\", _diag(value), constraint=True)"
+        ),
         "{}",
         g.source
     );
     assert!(
-        g.source.contains("\"Temp: value must be >= -40\""),
+        g.source.contains("raise DecodeError(\"$\", \"value must be >= -40\", _diag(self.value), constraint=True)"),
         "{}",
         g.source
     );

@@ -106,8 +106,16 @@ def run(cmd, args):
     try:
         value = TYPES[kind].decode(data)
     except Exception as e:  # the decoder's error, whatever its kind
-        report["outcome"] = "decode-error"
-        report["error"] = {"message": f"{type(e).__name__}: {e}"}
+        # A DecodeError says where and why (dgtlrift/cddlc#164).
+        constraint = getattr(e, "constraint", False)
+        report["outcome"] = "constraint-violation" if constraint else "decode-error"
+        error = {"message": f"{type(e).__name__}: {e}"}
+        for k in ("offset", "path", "found", "expected"):
+            if getattr(e, k, None) is not None:
+                error[k] = getattr(e, k)
+        if getattr(e, "attempts", None):
+            error["attempts"] = e.attempts
+        report["error"] = error
         code = 1
     else:
         try:
