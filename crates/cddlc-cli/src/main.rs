@@ -324,8 +324,13 @@ fn run_sample(args: &SampleArgs) -> Result<bool, Box<dyn std::error::Error>> {
         return Err("schema defines no rules".into());
     }
 
+    // One value, or with --count, one per seed from --seed on.
+    if args.count > 1 {
+        return run_sample_many(args, ir, type_name);
+    }
     let opts = sample::SampleOptions {
         minimal: args.minimal,
+        seed: args.seed,
     };
     let value = sample::sample(ir, Some(type_name), opts)?;
 
@@ -365,6 +370,66 @@ fn run_sample(args: &SampleArgs) -> Result<bool, Box<dyn std::error::Error>> {
             Ok(false)
         }
     }
+}
+
+/// `--count N` values, from seeds `--seed`, `--seed + 1`, ...: a CBOR sequence
+/// (RFC 8742), or one JSON or diagnostic value per line. A value that
+/// doesn't validate is left out, with its seed, so a run's values all do
+/// (dgtlrift/cddlc#281).
+fn run_sample_many(
+    args: &SampleArgs,
+    ir: &IrModule,
+    type_name: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    use cddlc_validate::sample;
+    use std::io::Write as _;
+
+    let first = args.seed.unwrap_or(0);
+    let mut out: Vec<u8> = Vec::new();
+    let mut written = 0u64;
+    for i in 0..args.count {
+        let seed = first.wrapping_add(i);
+        let opts = sample::SampleOptions {
+            minimal: args.minimal,
+            seed: Some(seed),
+        };
+        let value = sample::sample(ir, Some(type_name), opts)?;
+        let (bytes, check, source) = match args.format {
+            SampleFormat::Json => {
+                let text = serde_json::to_string(&sample::to_json(&value))?;
+                let back =
+                    cddlc_validate::Value::from(serde_json::from_str::<serde_json::Value>(&text)?);
+                (
+                    format!("{text}\n").into_bytes(),
+                    back,
+                    cddlc_validate::Source::Json,
+                )
+            }
+            SampleFormat::Cbor => (sample::to_cbor(&value), value, cddlc_validate::Source::Cbor),
+            SampleFormat::Diag => (
+                format!("{}\n", sample::to_diag(&value)).into_bytes(),
+                value,
+                cddlc_validate::Source::Cbor,
+            ),
+        };
+        match cddlc_validate::validate_from(ir, Some(type_name), &check, source) {
+            Ok(()) => {
+                out.extend_from_slice(&bytes);
+                written += 1;
+            }
+            Err(errors) => {
+                eprintln!(
+                    "warning: left out the value of '{type_name}' from seed {seed}: it doesn't validate ({})",
+                    errors.first().map(|e| e.to_string()).unwrap_or_default()
+                );
+            }
+        }
+    }
+    match &args.output {
+        Some(path) => std::fs::write(path, &out)?,
+        None => std::io::stdout().write_all(&out)?,
+    }
+    Ok(written > 0)
 }
 
 fn validate_one(
