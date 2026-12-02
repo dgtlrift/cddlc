@@ -318,12 +318,15 @@ fn csharp_app(module: &IrModule, opts: &CodegenOptions) -> String {
     for t in types(module) {
         let c = format!("global::{ns}.{}", renamed(&t, &renames));
         w.line(&format!(
-            "[{t:?}] = (data => {c}.Decode(new CborReader(data)), v => Write((({c})v).Encode)),"
+            "[{t:?}] = (data => {c}.FromCbor(data), v => Write((({c})v).Encode)),"
         ));
     }
     w.dedent();
     w.line("};");
-    w.line(CSHARP_MAIN);
+    w.line(&CSHARP_MAIN.replace(
+        "CborDecodeException",
+        &format!("global::{ns}.CborDecodeException"),
+    ));
     w.dedent();
     w.line("}");
     w.finish()
@@ -363,8 +366,19 @@ const CSHARP_MAIN: &str = r#"
         }
         catch (Exception e)
         {
+            // A CborDecodeException says where and why (dgtlrift/cddlc#164).
+            var error = new Dictionary<string, object> { ["message"] = $"{e.GetType().Name}: {e.Message}" };
             report["outcome"] = "decode-error";
-            report["error"] = new Dictionary<string, object> { ["message"] = $"{e.GetType().Name}: {e.Message}" };
+            if (e is CborDecodeException d)
+            {
+                if (d.Constraint) report["outcome"] = "constraint-violation";
+                error["path"] = d.Path;
+                error["expected"] = d.Expected;
+                if (d.Offset is int offset) error["offset"] = offset;
+                if (d.Found is string found) error["found"] = found;
+                if (d.Attempts.Count > 0) error["attempts"] = d.Attempts;
+            }
+            report["error"] = error;
             code = 1;
         }
         if (value is not null)

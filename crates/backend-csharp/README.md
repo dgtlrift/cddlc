@@ -100,6 +100,28 @@ A rule named like a member every generated class has (`Items`, `Entries`,
 `Value`, `Default`, `Encode`, `Decode`, `ToJson`, `FromJson`) is renamed
 `<module>-<rule>`, as a class can't have a member of its own name.
 
+## Decode errors
+
+Each type has `FromCbor(byte[])`, which decodes all of the bytes. On failure it
+throws a `CborDecodeException` (a `CborContentException`) that says where and why
+(dgtlrift/cddlc#164):
+
+```csharp
+try { var plan = Plan.FromCbor(data); }
+catch (CborDecodeException e)
+{
+    // e.Path        "$.steps[1].id": from the root; [1] is an index or an integer key
+    // e.Offset      28: the item's byte offset
+    // e.Found       "\"x\"": the item, in diagnostic notation
+    // e.Expected    "uint": the type as CDDL writes it, or what was missing
+    // e.Constraint  true when the item broke a control (.le, .size, ...)
+    // e.Attempts    for a choice: why each alternative didn't decode
+}
+```
+
+`Decode(CborReader)` is still there, for a reader you manage yourself; it throws
+the reader's own exceptions.
+
 ## Supported serialization formats
 
 | `--format` | Generated code |

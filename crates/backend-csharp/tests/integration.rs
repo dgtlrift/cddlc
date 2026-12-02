@@ -206,7 +206,7 @@ fn test_struct_unknown_field_rejected() {
     let g = compile("sensor = { id: uint }");
     assert!(
         g.source
-            .contains("throw new CborContentException($\"Sensor: unknown member {key}\");"),
+            .contains("throw Cddl_.Fail(\"no other members (Sensor)\", Cddl_.Seg(key));"),
         "{}",
         g.source
     );
@@ -496,7 +496,7 @@ fn test_inline_choice_is_object_tried_in_order() {
         g.source
     );
     assert!(g.source.contains("case long alt_thisV:"), "{}", g.source);
-    assert!(g.source.contains("Cddl_.Choice(reader, reader1 => (object?)reader1.ReadInt64(), reader1 => (object?)reader1.ReadDouble())"), "{}", g.source);
+    assert!(g.source.contains("Cddl_.Choice(reader, \"int / float\", reader1 => (object?)reader1.ReadInt64(), reader1 => (object?)reader1.ReadDouble())"), "{}", g.source);
 }
 
 #[test]
