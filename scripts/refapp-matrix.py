@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interop matrix of the reference applications (dgtlrift/cddlc#163, #164).
 
-    scripts/refapp-matrix.py SCHEMA.cddl [--langs cpp,csharp,python] [--work DIR]
+    scripts/refapp-matrix.py SCHEMA.cddl [--langs cpp,csharp,python,php] [--work DIR]
 
 For each language: generates the library and its reference application
 (`cddlc generate --interop`), and builds the application. Then, for each type
@@ -131,6 +131,14 @@ def build(lang, schema, work, cddlc, python, include_dirs=()):
         if r.returncode:
             raise SystemExit(f"csharp: build failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
         return ["dotnet", str(pkg / "refapp" / "out" / "refapp.dll")], None
+    if lang == "php":
+        # The app loads the package's classes with Composer's autoloader,
+        # which dump-autoload writes without fetching anything.
+        shutil.copy(app / "refapp.php", pkg / "refapp.php")
+        r = run(["composer", "dump-autoload", "-q", "--no-interaction"], cwd=pkg)
+        if r.returncode:
+            raise SystemExit(f"php: composer dump-autoload failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
+        return ["php", str(pkg / "refapp.php")], None
     raise SystemExit(f"no reference application for {lang}")
 
 
@@ -186,7 +194,7 @@ def classify(report, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="cpp,csharp,python")
+    p.add_argument("--langs", default="cpp,csharp,python,php")
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))

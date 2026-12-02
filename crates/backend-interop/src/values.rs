@@ -1080,3 +1080,336 @@ pub fn cpp_header(
     out.push_str("};\n");
     out
 }
+
+// ── PHP ───────────────────────────────────────────────────────────────────────
+
+/// What PHP needs to name the generated types: the namespace and each type's
+/// class (dgtlrift/cddlc#172).
+pub struct PhpNames {
+    ns: String,
+    classes: std::collections::HashMap<String, String>,
+}
+
+impl PhpNames {
+    pub fn new(module: &IrModule, namespace: Option<&str>) -> Self {
+        PhpNames {
+            ns: backend_php::php_namespace(&module.name, namespace),
+            classes: backend_php::class_names(module),
+        }
+    }
+
+    fn class(&self, name: &str) -> Result<String> {
+        let c = self
+            .classes
+            .get(name)
+            .ok_or_else(|| format!("no type '{name}'"))?;
+        Ok(format!("\\{}\\{c}", self.ns))
+    }
+}
+
+/// An item as the runtime holds it: an `any` value, or an inline choice's
+/// value that isn't a plain PHP scalar.
+fn php_item(v: &Value) -> Result<String> {
+    use backend_php::{php_bytes, php_float, php_int, php_str};
+    Ok(match v {
+        Value::Null => "new Rt\\Item('null')".into(),
+        Value::Undefined => "new Rt\\Item('null', null, 64, null, 0, true)".into(),
+        Value::Bool(b) => format!("new Rt\\Item('bool', {b})"),
+        Value::Uint(n) => format!("new Rt\\Item('uint', {})", php_int(*n as i128)),
+        Value::Int(n) => format!(
+            "new Rt\\Item('{}', {})",
+            if *n < 0 { "nint" } else { "uint" },
+            php_int(*n as i128)
+        ),
+        Value::Float(x) => format!("new Rt\\Item('float', {})", php_float(*x)),
+        Value::SizedFloat(x, w) => format!("new Rt\\Item('float', {}, {w})", php_float(*x)),
+        Value::Simple(n) => {
+            return Err(format!(
+                "simple value {n}: the PHP runtime has no item for it"
+            ))
+        }
+        Value::Text(t) => format!("new Rt\\Item('text', {})", php_str(t)),
+        Value::Bytes(b) => format!("new Rt\\Item('bytes', {})", php_bytes(b)),
+        Value::Array(items) => format!(
+            "new Rt\\Item('array', [{}])",
+            items
+                .iter()
+                .map(php_item)
+                .collect::<Result<Vec<_>>>()?
+                .join(", ")
+        ),
+        Value::Map(entries) => format!(
+            "new Rt\\Item('map', [{}])",
+            entries
+                .iter()
+                .map(|(k, x)| Ok(format!("[{}, {}]", php_item(k)?, php_item(x)?)))
+                .collect::<Result<Vec<_>>>()?
+                .join(", ")
+        ),
+        Value::Tag(t, inner) => format!(
+            "new Rt\\Item('tag', {}, 64, null, {})",
+            php_item(inner)?,
+            php_int(*t as i128)
+        ),
+    })
+}
+
+/// A PHP expression building `v` as a value of `ty`.
+pub fn php(module: &IrModule, names: &PhpNames, ty: &TypeRef, v: &Value) -> Result<String> {
+    match ty {
+        TypeRef::Primitive(p) => php_primitive(p, v),
+        TypeRef::Named(n) => php_named(module, names, n, v),
+        TypeRef::Tagged(t, inner) => match v {
+            Value::Tag(n, x) if *n == t.0 => php(module, names, inner, x),
+            _ => Err(format!("expected tag {}", t.0)),
+        },
+        // One type or null: Nil::Null for null.
+        TypeRef::Choice(alts)
+            if alts.len() == 2
+                && alts
+                    .iter()
+                    .filter(|a| matches!(a, TypeRef::Primitive(Primitive::Null)))
+                    .count()
+                    == 1 =>
+        {
+            match v {
+                Value::Null => Ok("Rt\\Nil::Null".into()),
+                _ => {
+                    let a = alts
+                        .iter()
+                        .find(|a| !matches!(a, TypeRef::Primitive(Primitive::Null)))
+                        .expect("the other alternative");
+                    php(module, names, a, v)
+                }
+            }
+        }
+        // Any other inline choice holds what the runtime reads: a scalar, or
+        // an item (a uint above PHP_INT_MAX stays one).
+        TypeRef::Choice(_) => match v {
+            Value::Uint(n) if *n <= i64::MAX as u64 => Ok(n.to_string()),
+            Value::Int(n) => Ok(backend_php::php_int(*n as i128)),
+            Value::Float(x) | Value::SizedFloat(x, _) => Ok(backend_php::php_float(*x)),
+            Value::Bool(b) => Ok(b.to_string()),
+            Value::Text(t) => Ok(backend_php::php_str(t)),
+            Value::Null => Ok("Rt\\Nil::Null".into()),
+            other => php_item(other),
+        },
+    }
+}
+
+fn php_primitive(p: &Primitive, v: &Value) -> Result<String> {
+    use backend_php::{php_bytes, php_float, php_int, php_str};
+    Ok(match (p, v) {
+        (Primitive::Any, v) => php_item(v)?,
+        (Primitive::Null | Primitive::Undefined, _) => "Rt\\Nil::Null".into(),
+        (Primitive::Bool, Value::Bool(b)) => b.to_string(),
+        (Primitive::Uint | Primitive::Int, Value::Uint(n)) => php_int(*n as i128),
+        (Primitive::Int, Value::Int(n)) => php_int(*n as i128),
+        (_, Value::Float(x) | Value::SizedFloat(x, _)) => php_float(*x),
+        (
+            Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float,
+            Value::Uint(n),
+        ) => php_float(*n as f64),
+        (
+            Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float,
+            Value::Int(n),
+        ) => php_float(*n as f64),
+        (Primitive::Tstr, Value::Text(t)) => php_str(t),
+        (Primitive::Bstr, Value::Bytes(b)) => php_bytes(b),
+        (p, v) => return Err(format!("a {p:?} can't hold {v:?}")),
+    })
+}
+
+fn php_named(module: &IrModule, names: &PhpNames, name: &str, v: &Value) -> Result<String> {
+    let def = module
+        .get(name)
+        .ok_or_else(|| format!("no type '{name}'"))?;
+    let cls = names.class(name)?;
+    let v = untag(def.tag(), v)?;
+    Ok(match def {
+        TypeDef::Struct(s) if s.encoding == StructEncoding::Map => {
+            let Value::Map(entries) = v else {
+                return Err("expected a map".into());
+            };
+            let mut args = Vec::new();
+            let mut used = vec![false; entries.len()];
+            for f in &s.fields {
+                let key = field_key(&f.key);
+                let Some(i) = entries.iter().position(|(k, _)| *k == key) else {
+                    continue;
+                };
+                used[i] = true;
+                let e = if f.occurrence.is_repeated() {
+                    let Value::Array(items) = &entries[i].1 else {
+                        return Err(format!("{}: expected an array", f.name));
+                    };
+                    format!(
+                        "[{}]",
+                        items
+                            .iter()
+                            .map(|x| php(module, names, &f.ty, x))
+                            .collect::<Result<Vec<_>>>()?
+                            .join(", ")
+                    )
+                } else {
+                    php(module, names, &f.ty, &entries[i].1)?
+                };
+                args.push(format!("{}: {e}", backend_php::php_prop(&f.name)));
+            }
+            if let Some(r) = &s.rest {
+                let rest: Vec<String> = entries
+                    .iter()
+                    .zip(&used)
+                    .filter(|(_, u)| !**u)
+                    .map(|((k, x), _)| {
+                        let Value::Text(k) = k else {
+                            return Err("an other entry's key that isn't text".to_string());
+                        };
+                        Ok(format!(
+                            "{} => {}",
+                            backend_php::php_str(k),
+                            php(module, names, &r.val_ty, x)?
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                args.push(format!(
+                    "{}: [{}]",
+                    backend_php::php_prop(&r.name),
+                    rest.join(", ")
+                ));
+            } else if used.iter().any(|u| !u) {
+                return Err("a member the type doesn't have".into());
+            }
+            format!("new {cls}({})", args.join(", "))
+        }
+        TypeDef::Struct(s) => {
+            let Value::Array(items) = v else {
+                return Err("expected an array".into());
+            };
+            let mut args = Vec::new();
+            for (f, xs) in s.fields.iter().zip(record_items(s, items)?) {
+                let prop = backend_php::php_prop(&f.name);
+                if f.occurrence.is_repeated() {
+                    let list: Vec<String> = xs
+                        .iter()
+                        .map(|x| php(module, names, &f.ty, x))
+                        .collect::<Result<_>>()?;
+                    args.push(format!("{prop}: [{}]", list.join(", ")));
+                } else if let Some(x) = xs.first() {
+                    args.push(format!("{prop}: {}", php(module, names, &f.ty, x)?));
+                }
+            }
+            format!("new {cls}({})", args.join(", "))
+        }
+        TypeDef::Enum(e) => {
+            let x = variant(module, &e.variants, v)?;
+            if backend_php::is_backed_enum(e) {
+                format!("{cls}::{}", backend_php::php_case(&x.name))
+            } else {
+                let method = backend_php::php_variant_method(&x.name);
+                match &x.ty {
+                    _ if !backend_php::has_payload(x) => match &x.ty {
+                        TypeRef::Tagged(..) | TypeRef::Choice(_) => {
+                            return Err(
+                                "a tagged or inline-choice alternative PHP can't hold".into()
+                            )
+                        }
+                        _ => format!("{cls}::{method}()"),
+                    },
+                    TypeRef::Primitive(_) | TypeRef::Named(_) => {
+                        format!("{cls}::{method}({})", php(module, names, &x.ty, v)?)
+                    }
+                    _ => return Err("a tagged or inline-choice alternative PHP can't hold".into()),
+                }
+            }
+        }
+        TypeDef::Array(a) => {
+            let Value::Array(items) = v else {
+                return Err("expected an array".into());
+            };
+            let list: Vec<String> = match (&a.element, a.flat) {
+                // A repeated group: each group's members, inline.
+                (TypeRef::Named(n), true) => {
+                    let width = match module.get(n) {
+                        Some(TypeDef::Struct(s)) => s.fields.len(),
+                        _ => 1,
+                    };
+                    items
+                        .chunks(width)
+                        .map(|g| php(module, names, &a.element, &Value::Array(g.to_vec())))
+                        .collect::<Result<_>>()?
+                }
+                _ => items
+                    .iter()
+                    .map(|x| php(module, names, &a.element, x))
+                    .collect::<Result<_>>()?,
+            };
+            format!("new {cls}([{}])", list.join(", "))
+        }
+        TypeDef::Map(m) => {
+            let Value::Map(entries) = v else {
+                return Err("expected a map".into());
+            };
+            let pairs = backend_php::table_is_pairs(module, m);
+            let list: Vec<String> = entries
+                .iter()
+                .map(|(k, x)| {
+                    let k = php(module, names, &m.key_ty, k)?;
+                    let x = php(module, names, &m.val_ty, x)?;
+                    Ok(if pairs {
+                        format!("[{k}, {x}]")
+                    } else {
+                        format!("{k} => {x}")
+                    })
+                })
+                .collect::<Result<_>>()?;
+            format!("new {cls}([{}])", list.join(", "))
+        }
+        TypeDef::Alias(a) => php(module, names, &a.ty, v)?,
+    })
+}
+
+/// A PHP file of random values, returning `[cddl_type => [[seed, make], ...]]`,
+/// each `make` building one value with the generated classes. A value the
+/// classes can't hold is a comment, with why.
+pub fn php_file(
+    module: &IrModule,
+    namespace: Option<&str>,
+    values: &[(String, u64, Value)],
+    header: &[String],
+) -> String {
+    let names = PhpNames::new(module, namespace);
+    let mut out = String::from("<?php\n\n");
+    for l in header {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out.push_str(
+        "// Random values of each type, built with the generated classes (dgtlrift/cddlc#281).\n\n",
+    );
+    out.push_str("declare(strict_types=1);\n\n");
+    out.push_str(&format!("use {}\\Runtime as Rt;\n\n", names.ns));
+    out.push_str("return [\n");
+    let mut last: Option<&str> = None;
+    for (kind, seed, v) in values {
+        if last != Some(kind.as_str()) {
+            if last.is_some() {
+                out.push_str("    ],\n");
+            }
+            out.push_str(&format!("    {} => [\n", backend_php::php_str(kind)));
+            last = Some(kind.as_str());
+        }
+        match php(module, &names, &TypeRef::Named(kind.as_str().into()), v) {
+            Ok(e) => out.push_str(&format!("        [{seed}, static fn () => {e}],\n")),
+            Err(why) => out.push_str(&format!(
+                "        // seed {seed}: can't be written: {}\n",
+                why.replace('\n', " ")
+            )),
+        }
+    }
+    if last.is_some() {
+        out.push_str("    ],\n");
+    }
+    out.push_str("];\n");
+    out
+}

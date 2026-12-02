@@ -4,13 +4,15 @@ A reference application is a small CLI, generated beside a language's library
 for one schema, with the same interface in every language. Any one can check
 the bytes another writes (dgtlrift/cddlc#163, #164).
 
-Today C++, C# and Python have one. They're generated with the interop output:
+Today C++, C#, Python and PHP have one. They're generated with the interop output:
 
 ```bash
 cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
 # out/<schema>-interop/cpp/refapp.cpp
 # out/<schema>-interop/csharp/refapp/{Program.cs, <schema>-cbor.RefApp.csproj}
 # out/<schema>-interop/python/refapp.py
+# out/<schema>-interop/php/refapp.php   (run from the package: it loads vendor/autoload.php,
+#                                        which `composer dump-autoload` writes)
 ```
 
 ## Interface
@@ -31,10 +33,10 @@ refapp fill      [--values values.py] [--type T] [--report r.jsonl]
   `--in`, in hex, and one report per line out, each with the item's `index`. It's
   `decode` for each, and exits with the worst of their codes (dgtlrift/cddlc#281).
 - `fill` starts from the serializer instead (dgtlrift/cddlc#281). Its values come
-  from `cddlc sample --seed N --count N --as python|csharp|cpp` and are built with
-  the generated types. Python reads them with `--values`. C# and C++ compile
+  from `cddlc sample --seed N --count N --as python|csharp|cpp|php` and are built with
+  the generated types. Python and PHP read them with `--values`. C# and C++ compile
   them in, as `RefAppValues.cs` in the app's folder or `refapp_values.hpp` beside
-  `refapp.cpp`. C# compares values by their public properties; C++ uses
+  `refapp.cpp`. C# and PHP compare values by their public properties; C++ uses
   `operator==`. Each is encoded, decoded again and compared with the value
   it was built as. The report gives the bytes written (`output`) and the outcome:
   `ok`, `changed`, `decode-error` (of its own bytes) or `encode-error`.
@@ -67,7 +69,7 @@ One JSON object, the same in every language
 
 | Field | |
 |---|---|
-| `language` | `cpp`, `csharp` or `python` |
+| `language` | `cpp`, `csharp`, `python` or `php` |
 | `type`, `command` | as given |
 | `input` | the bytes read, in hex |
 | `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error`, `constraint-violation` (the item was the right type, but broke a control such as `.le`) or `crash` |
@@ -92,12 +94,13 @@ integer key in a map or an index in an array:
 }
 ```
 
-The C++, C# and Python apps give every field (dgtlrift/cddlc#164), and for the
-same input they agree on the path, offset and item found. Truncated bytes are
-an exception: C# and Python report `well-formed CBOR`, while C++ (nanocbor)
+The C++, C#, Python and PHP apps give every field (dgtlrift/cddlc#164), and for
+the same input they agree on the path, offset and item found. Truncated bytes are
+an exception: C#, Python and PHP report `well-formed CBOR`, while C++ (nanocbor)
 reports the item it read so far. `expected` is a
-type's CDDL text (`uint`) in C++ and C#, and words (`an unsigned integer`) in
-Python.
+type's CDDL text (`uint`) in C++ and C#, words (`an unsigned integer`) in
+Python and PHP, and a choice's alternatives (`one of "low" / "high"`) in PHP. An
+attempt's message is each language's own.
 
 ## Decode errors in the generated libraries
 
@@ -108,6 +111,7 @@ The apps report what each language's generated library gives (dgtlrift/cddlc#164
 | Python | `T.decode(data)` | raises `DecodeError` (a `ValueError`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 | C# | `T.FromCbor(data)` | throws `CborDecodeException` (a `CborContentException`): `Path`, `Offset`, `Found`, `Expected`, `Constraint`, `Attempts` |
 | C++ | `decode_bytes(data, len, value, cb, ctx, &error)` | returns -1 and fills `DecodeError`: `path`, `offset` (`has_offset`), `found`, `expected`, `constraint`, `attempts`, `message()` |
+| PHP | `T::decode($data)` | throws `Runtime\CddlException` (a `RuntimeException`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 
 Each language's README has the details. In C++, `CDDLC_NO_DECODE_ERRORS` leaves the
 path out, for targets without `thread_local` storage. The other languages give
@@ -120,8 +124,8 @@ and checks them against each other:
 
 ```bash
 scripts/refapp-matrix.py crates/backend-buildtest/schemas/iot_sensor.cddl \
-    --langs cpp,csharp,python
-# refapp matrix: iot_sensor.cddl, cpp, csharp, python: 45 ok
+    --langs cpp,csharp,python,php
+# refapp matrix: iot_sensor.cddl, cpp, csharp, python, php: 80 ok
 ```
 
 For each type that every application knows and `cddlc sample` can give a value
@@ -143,8 +147,8 @@ a new temporary one). The script exits 0 when every result is `ok` or
 `equal-except-encoding`, and 1 otherwise. It needs cbor2, the Python backend's
 runtime, and each language's toolchain.
 
-Across the build-test schemas, C++, C# and Python agree byte for byte on every
-type.
+Across the build-test schemas, C++, C#, Python and PHP agree byte for byte on
+every type.
 
 ## Fuzzing any schema, including one kept outside the repository
 
@@ -153,7 +157,7 @@ schema, with random values (dgtlrift/cddlc#281):
 
 ```bash
 scripts/schema-fuzz.py --cddl /path/outside/repo/product.cddl \
-    [--include-dir DIR] [--langs cpp,csharp,python] [--types T1,T2] \
+    [--include-dir DIR] [--langs cpp,csharp,python,php] [--types T1,T2] \
     [--seed N] [--count 50] [--work DIR] [--redact]
 
 # In the test runner: a schema-fuzz group, part of a full run when this is set.
@@ -187,7 +191,7 @@ text at their edges. Then:
 1. each language decodes each value and encodes it again (`refapp batch`);
 2. bytes that aren't the original data are checked with `cddlc validate`;
 3. every other language decodes each language's bytes;
-4. the serializer first: in each language (C++, C# and Python),
+4. the serializer first: in each language (C++, C#, Python and PHP),
    values from `cddlc sample --as LANG` are built with the generated types, then
    encoded, decoded and compared with what they were built as. Their bytes are
    checked with `cddlc validate` and decoded by every other language.

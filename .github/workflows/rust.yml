@@ -143,6 +143,6 @@ jobs:
       run: cargo test -p backend-buildtest --test build_validation -- --ignored --exact --nocapture ${{ matrix.tests }}
     - name: Interop vectors
       # The Rust-encoded vectors, decoded and re-encoded byte for byte by each
-      # language (no Dart or PHP harness yet).
-      if: matrix.lang != 'dart' && matrix.lang != 'php'
+      # language (no Dart harness yet).
+      if: matrix.lang != 'dart'
       run: scripts/interop.sh ${{ matrix.lang }}

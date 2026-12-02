@@ -179,6 +179,8 @@ fn names() {
     assert_eq!(php_class("list"), "List_");
     assert_eq!(php_class("class"), "Class_");
     assert_eq!(php_class("rt"), "Rt_");
+    // `R` is the runtime's class, which every generated file imports.
+    assert_eq!(php_class("r"), "R_");
     assert_eq!(php_class("2nd"), "T2nd");
     assert_eq!(php_prop("sensor-type"), "sensorType");
     assert_eq!(php_prop("2nd"), "m2nd");

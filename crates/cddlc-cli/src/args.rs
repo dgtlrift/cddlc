@@ -29,6 +29,7 @@ pub enum SampleCode {
     Python,
     Csharp,
     Cpp,
+    Php,
 }
 
 #[derive(Args, Debug)]
@@ -162,7 +163,10 @@ pub struct GenerateArgs {
 
     /// Comma-separated list of languages for interop harnesses (default: all)
     /// e.g. --interop-langs rust,python,nodejs,go,java,lua
-    #[arg(long, default_value = "rust,c,cpp,csharp,nodejs,python,go,java,lua")]
+    #[arg(
+        long,
+        default_value = "rust,c,cpp,csharp,nodejs,python,go,java,lua,php"
+    )]
     pub interop_langs: String,
 
     /// Parse and analyze only — do not write output files

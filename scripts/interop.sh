@@ -5,9 +5,10 @@
 # decodes them, checks the values, and re-encodes them byte for byte.
 #
 # Usage: scripts/interop.sh <lang> [cddlc binary]   (default: target/debug/cddlc)
-#   lang: rust c cpp csharp nodejs python go java lua
+#   lang: rust c cpp csharp nodejs python go java lua php
 # Requires the language's toolchain, as its build tests do
-# (crates/backend-buildtest); Python needs cbor2>=6.0 and pytest, Lua busted.
+# (crates/backend-buildtest); Python needs cbor2>=6.0 and pytest, Lua busted,
+# PHP Composer (for PHPUnit).
 # A missing toolchain is reported, with the command that installs it, and the
 # language is skipped (it fails instead with CDDLC_REQUIRE_TOOLS set, as in
 # CI). A schema whose build can't reach a package registry (rate limit,
@@ -89,6 +90,9 @@ run_one() {
         lua)
             cp "$harness/interop_spec.lua" "$pkg/spec/"
             (cd "$pkg" && "$(busted_bin)" -o TAP) ;;
+        php)
+            cp "$harness/InteropTest.php" "$pkg/tests/"
+            (cd "$pkg" && composer install --no-interaction --no-progress -q && php vendor/bin/phpunit) ;;
         *)
             echo "unknown language: $lang" >&2
             exit 2 ;;

@@ -71,6 +71,35 @@ member (`Holder.temp: value must be >= -40 and <= 85`).
 | `null` / `nil` | `Runtime\Nil::Null` |
 | `any` | `Runtime\Item` |
 
+## Decode errors
+
+A decode error is a `Runtime\CddlException` that says where and why
+(dgtlrift/cddlc#164), as the C++, C# and Python libraries' do:
+
+| Property | |
+|---|---|
+| `path` | where, from the root: `$.steps[1].id` (`.name` or `["a b"]` for a key, `[1]` for an index or integer key) |
+| `offset` | the byte offset of the item at `path` in the input |
+| `found` | that item, in diagnostic notation: `"x"`, `array(2)`, `h'0102'` |
+| `expected` | what was expected there: `an unsigned integer`, `member 'id' (Reading)`, `one of "low" / "high"` |
+| `constraint` | the item was the right type, but broke a control (`.le`, `.size`, ...) |
+| `attempts` | for a choice: why each alternative didn't decode |
+
+The message names the type and member (`Reading.id: expected an unsigned
+integer, got text`).
+
+## Interop and the reference application
+
+`cddlc generate -l php --interop --interop-langs php` also writes:
+
+- `<schema>-interop/php/InteropTest.php`: PHPUnit tests that decode the Rust
+  encoder's vectors, check their values, and encode them back to the same
+  bytes. `scripts/interop.sh php` runs them for every reference schema.
+- `<schema>-interop/php/refapp.php`: the reference application
+  (`docs/interop.md`). Copy it into the package and run `composer
+  dump-autoload` there; `scripts/refapp-matrix.py` and `scripts/schema-fuzz.py`
+  do that. Its `fill` reads values from `cddlc sample --as php`.
+
 ## Design decisions (dgtlrift/cddlc#172)
 
 - **PHP 8.1 or later, 64-bit:** for enums, readonly properties, `never` and
