@@ -426,15 +426,25 @@ generated/
     rust/interop_test.rs
     c/test_interop.c
     cpp/test_interop.cpp
+    cpp/refapp.cpp           ← reference application (C++, C#, Python)
     csharp/InteropTests.cs
+    csharp/refapp/           ← Program.cs, <schema>-cbor.RefApp.csproj
     nodejs/interop.test.ts
     python/test_interop.py
+    python/refapp.py
     go/interop_test.go
     java/InteropTest.java
     lua/interop_spec.lua
 ```
 
 See [`docs/interop-testing.md`](docs/interop-testing.md) for detailed instructions per language.
+
+For C++, C# and Python, the interop output also has a reference application: a
+small CLI that decodes a value of any type, encodes it again and reports the
+outcome as JSON. When decoding fails, the report gives the path, the byte offset,
+the item found and what was expected. `scripts/refapp-matrix.py` builds the three
+apps and checks each one's bytes with the others. See
+[`docs/interop.md`](docs/interop.md).
 
 ---
 
@@ -671,7 +681,9 @@ cddlc/
 │   ├── backend-interop/       Cross-language interop vectors
 │   └── backend-buildtest/     Build validation harness
 ├── docs/
-│   └── interop-testing.md
+│   ├── interop-testing.md     Interop vectors and harnesses, per language
+│   ├── interop.md             Reference applications, decode errors, the matrix
+│   └── interop-report.schema.json
 └── test_all                   Shell script: run all backend smoke tests
 ```
 
