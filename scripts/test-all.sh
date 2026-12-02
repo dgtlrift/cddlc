@@ -7,7 +7,8 @@
 #   -o DIR        where this run's logs go (default: target/test-all/<time>-<pid>)
 #   --no-interop  build tests only
 #   lang ...      only these groups: rust nodejs java dart cpp csharp c
-#                 workspace python go lua (default: all, longest first)
+#                 workspace python go lua schema-fuzz (default: all, longest
+#                 first; schema-fuzz only when CDDLC_EXTERNAL_SCHEMAS is set)
 #
 # Each group runs its steps in order; groups run in parallel. Nothing two
 # groups write is shared:
@@ -58,6 +59,15 @@
 # CDDLC_REQUIRE_TOOLS, CDDLC_REQUIRE_REGISTRIES and CDDLC_NETWORK_RETRIES are
 # passed on.
 #
+# schema-fuzz (dgtlrift/cddlc#281) runs scripts/schema-fuzz.py on each schema
+# in CDDLC_EXTERNAL_SCHEMAS (paths separated by `:`; a schema kept outside
+# the repository stays there), with CDDLC_FUZZ_SEED (default: a random one,
+# in the log) and CDDLC_FUZZ_COUNT values per type (default 30), in C++, C#
+# and Python. Each schema's report is copied to the run's logs
+# (schema-fuzz/fuzz-<name>.report.md and .json). It always runs on this
+# machine, where the schemas are. Asked for by name without the variable, it
+# fuzzes one build-test schema, as a check of the pipeline itself.
+#
 # Toolchains a group needs and lacks are reported and skipped, as the build
 # tests and interop do (CDDLC_REQUIRE_TOOLS makes them fail). Python uses
 # CDDLC_PYTHON if set.
@@ -86,9 +96,11 @@ done
 # Longest first, so the long groups don't start last (a full run on 8 CPUs:
 # Rust ~20 min of steps, Node ~17, Java ~16, Dart ~11, C++ ~8, C# ~8).
 all=(rust nodejs java dart cpp csharp c workspace python go lua)
+# Fuzzing external schemas: part of a full run only when there are some.
+[[ -n "${CDDLC_EXTERNAL_SCHEMAS:-}" ]] && all+=(schema-fuzz)
 (( ${#want[@]} )) || want=("${all[@]}")
 for g in "${want[@]}"; do
-    [[ " ${all[*]} " == *" $g "* ]] || { echo "unknown group $g (one of: ${all[*]})" >&2; exit 2; }
+    [[ " ${all[*]} schema-fuzz " == *" $g "* ]] || { echo "unknown group $g (one of: ${all[*]} schema-fuzz)" >&2; exit 2; }
 done
 
 out="${out:-$root/target/test-all/$(date +%Y%m%d-%H%M%S)-$$}"
@@ -140,6 +152,12 @@ steps_of() {
         nodejs)  echo "build nodejs"; (( i )) && echo "interop nodejs" ;;
         lua)     echo "build lua"; echo "build lua_json"; (( i )) && echo "interop lua" ;;
         dart)    echo "build dart"; echo "build dart_json" ;;
+        schema-fuzz)
+            if [[ -n "${CDDLC_EXTERNAL_SCHEMAS:-}" ]]; then
+                tr ':' '\n' <<<"$CDDLC_EXTERNAL_SCHEMAS" | sed '/^$/d; s/^/fuzz /'
+            else
+                echo "fuzz $root/crates/backend-buildtest/schemas/choices.cddl"
+            fi ;;
     esac
     return 0
 }
@@ -152,6 +170,7 @@ run_group() {
     local kind arg name log start rc
     while read -r kind arg; do
         name="${kind}${arg:+-$arg}"
+        [[ "$kind" == fuzz ]] && name="fuzz-$(basename "$arg" .cddl)"
         log="$dir/$name.log"
         start=$(date +%s)
         case "$kind" in
@@ -159,8 +178,16 @@ run_group() {
             workspace) TMPDIR="$tmp" cargo test -q --workspace --no-fail-fast >"$log" 2>&1 ;;
             build)     (cd crates/backend-buildtest && TMPDIR="$tmp" "$buildtests" --ignored --exact "test_build_$arg") >"$log" 2>&1 ;;
             interop)   TMPDIR="$tmp" scripts/interop.sh "$arg" "$cddlc" >"$log" 2>&1 ;;
+            fuzz)      TMPDIR="$tmp" "${CDDLC_PYTHON:-python3}" scripts/schema-fuzz.py --cddl "$arg" \
+                           --cddlc "$cddlc" --work "$tmp/$name" --count "${CDDLC_FUZZ_COUNT:-30}" \
+                           ${CDDLC_FUZZ_SEED:+--seed "$CDDLC_FUZZ_SEED"} >"$log" 2>&1 ;;
         esac
         rc=$?
+        # The report outlives the group's TMPDIR.
+        if [[ "$kind" == fuzz ]]; then
+            cp "$tmp/$name/report.md" "$dir/$name.report.md" 2>/dev/null
+            cp "$tmp/$name/report.json" "$dir/$name.report.json" 2>/dev/null
+        fi
         echo "$name $rc $(( $(date +%s) - start ))" >>"$dir/status"
         printf 'test-all: %-8s %-22s %s (%ss)\n' "$g" "$name" "$( (( rc == 0 )) && echo ok || echo "FAIL ($rc)")" "$(( $(date +%s) - start ))"
     done < <(steps_of "$g")
@@ -298,6 +325,8 @@ for h in "${slots[@]}"; do load[$h]=0; share[$h]=""; done
 for g in "${want[@]}"; do
     best=local
     for h in "${slots[@]}"; do (( load[$h] < load[$best] )) && best=$h; done
+    # The external schemas are on this machine.
+    [[ "$g" == schema-fuzz ]] && best=local
     load[$best]=$(( load[$best] + $(weight "$g") ))
     share[$best]+="$g "
 done

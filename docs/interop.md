@@ -136,3 +136,63 @@ runtime, and each language's toolchain.
 
 Across the build-test schemas, C++, C# and Python agree byte for byte on every
 type.
+
+## Fuzzing any schema, including one kept outside the repository
+
+`scripts/schema-fuzz.py` tests cddlc and the generated code against any CDDL
+schema, with random values (dgtlrift/cddlc#281):
+
+```bash
+scripts/schema-fuzz.py --cddl /path/outside/repo/product.cddl \
+    [--include-dir DIR] [--langs cpp,csharp,python] [--types T1,T2] \
+    [--seed N] [--count 50] [--work DIR] [--redact]
+
+# In the test runner: a schema-fuzz group, part of a full run when this is set.
+CDDLC_EXTERNAL_SCHEMAS=/path/a.cddl:/path/b.cddl scripts/test-all.sh
+```
+
+The schema is only read from the path given; nothing is copied into the source
+tree. The work directory is a new temporary one by default. A work directory
+inside the repository must be under `target/`, which git ignores.
+
+For each language, it generates the library and its reference application and
+builds it. For each type, it asks `cddlc sample --seed N --count N` for random
+values that validate against the schema: every choice alternative, optional
+members present and absent, repeat counts past the minimum, and numbers and
+text at their edges. Then:
+
+1. each language decodes each value and encodes it again (`refapp batch`);
+2. bytes that aren't the original data are checked with `cddlc validate`;
+3. every other language decodes each language's bytes.
+
+Each failure is classified by where it happened:
+
+| Class | What happened | Likely fault |
+|---|---|---|
+| `generate` | cddlc refused the schema for a language | the schema, or a cddlc limitation |
+| `build` | the generated code didn't compile | the generated code |
+| `sample` | cddlc couldn't make a valid value of a type | the schema, or cddlc's sampler |
+| `decode` | a valid value didn't decode | the deserializer, or its runtime library |
+| `encode` | a decoded value didn't encode | the serializer, or its runtime library |
+| `invalid-output` | the bytes written fail `cddlc validate` | the serializer |
+| `changed` | decoded and encoded, but the data changed | the serializer or the deserializer |
+| `interop` | one language's bytes don't decode the same in another | one side or the other, both named |
+| `every-language` | every language fails the same value | likely the schema or cddlc: something cddlc should have warned about |
+
+`DIR/report.md` and `DIR/report.json` give each finding's type, seed and
+language. Where relevant they also give:
+
+- the value (diagnostic notation) and its bytes;
+- the decode error (path, offset, item found, what was expected);
+- the bytes written;
+- commands that replay it: the value from its seed, and one language's
+  `refapp decode`, to run under a debugger.
+
+`--redact` also writes `report-redacted.md` and `report-redacted.json`. These
+keep the classes, languages, seeds and the shape of each path, but no type or
+member names, values, bytes or messages, so they can go in a public issue.
+The script exits 0 when nothing failed, 1 when there are findings, and 2 on a
+usage error.
+
+cddlc refuses a whole schema when one of its rules isn't supported, so a
+`generate` finding stops that language's run; the message names the rule.
