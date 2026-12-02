@@ -79,8 +79,10 @@ integer key in a map or an index in an array:
 }
 ```
 
-The Python app gives every field (dgtlrift/cddlc#164); C++ and C# give the
-message so far.
+The C++, C# and Python apps give every field (dgtlrift/cddlc#164), and for the
+same input they agree on the path, offset and item found. `expected` is a
+type's CDDL text (`uint`) in C++ and C#, and words (`an unsigned integer`) in
+Python.
 
 ## The matrix
 

@@ -200,29 +200,24 @@ const CPP_CODEC: &str = r#"
 static void *rf_alloc(void *, std::size_t n) { return ::operator new(n); }
 static void rf_release(void *, void *p) { ::operator delete(p); }
 
-// The decoder's last reported error.
-static std::string rf_error;
-static void rf_on_error(void *, FieldError e) {
-    rf_error = std::string("error ") + std::to_string(static_cast<int>(e.code)) + " at " + (e.field ? e.field : "?");
-}
 
 static const Callbacks rf_cb = [] {
     Callbacks c{};
     c.alloc = rf_alloc;
     c.release = rf_release;
-    c.on_error = rf_on_error;
     return c;
 }();
 
 // 0: decoded and encoded; 1: a decode error; 3: an encode failure.
 using Codec = int (*)(const std::vector<uint8_t> &, std::vector<uint8_t> &);
 
+// Where and why decoding failed (dgtlrift/cddlc#164).
+static DecodeError rf_decode_error;
+
 template <class T>
 static int roundtrip(const std::vector<uint8_t> &in, std::vector<uint8_t> &out) {
     T value{};
-    nanocbor_value_t dec;
-    nanocbor_decoder_init(&dec, in.data(), in.size());
-    if (decode(&dec, value, rf_cb) != 0) return 1;
+    if (decode_bytes(in.data(), in.size(), value, rf_cb, nullptr, &rf_decode_error) != 0) return 1;
     out.assign(1 << 20, 0);
     nanocbor_encoder_t enc;
     nanocbor_encoder_init(&enc, out.data(), out.size());
@@ -273,7 +268,11 @@ int main(int argc, char **argv) {
     int rc = codec->second(in, out);
     std::string outcome, error;
     int code = 0;
-    if (rc == 1) { outcome = "decode-error"; error = rf_error.empty() ? "decode failed" : rf_error; code = 1; }
+    if (rc == 1) {
+        outcome = rf_decode_error.constraint ? "constraint-violation" : "decode-error";
+        error = rf_decode_error.message();
+        code = 1;
+    }
     else if (rc == 3) { outcome = "crash"; error = "encode failed"; code = 3; }
     else {
         outcome = out == in ? "ok" : "mismatch";
@@ -287,7 +286,21 @@ int main(int argc, char **argv) {
         ", \"command\": " + json_str(cmd) + ", \"input\": " + json_str(hex(in)) +
         ", \"outcome\": " + json_str(outcome);
     if (rc == 0) report += ", \"output\": " + json_str(hex(out));
-    if (!error.empty()) report += ", \"error\": {\"message\": " + json_str(error) + "}";
+    if (!error.empty()) {
+        report += ", \"error\": {\"message\": " + json_str(error);
+        if (rc == 1) {
+            const auto &e = rf_decode_error;
+            report += ", \"path\": " + json_str(e.path) + ", \"expected\": " + json_str(e.expected);
+            if (e.has_offset) report += ", \"offset\": " + std::to_string(e.offset);
+            if (!e.found.empty()) report += ", \"found\": " + json_str(e.found);
+            if (!e.attempts.empty()) {
+                report += ", \"attempts\": [";
+                for (std::size_t i = 0; i < e.attempts.size(); i++) report += (i ? ", " : "") + json_str(e.attempts[i]);
+                report += "]";
+            }
+        }
+        report += "}";
+    }
     report += "}";
     if (args["--report"].empty()) std::printf("%s\n", report.c_str());
     else { std::ofstream r(args["--report"]); r << report; }

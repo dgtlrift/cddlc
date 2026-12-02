@@ -294,7 +294,7 @@ fn test_unknown_field_handled() {
     let g = compile("sensor = { id: uint }");
     assert!(
         g.source.contains(
-            "if (cb.on_unknown_field) cb.on_unknown_field(ctx, key);\n            return -1;"
+            "if (cb.on_unknown_field) cb.on_unknown_field(ctx, key);\n            detail::enter(key, \"\");\n            return detail::fail(\"no other members (Sensor)\");"
         ),
         "{}",
         g.source

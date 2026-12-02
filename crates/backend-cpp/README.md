@@ -176,6 +176,33 @@ struct Device {
 `bstr` members are base64url strings in JSON (`b64url_encode` / `b64url_decode`
 are generated alongside).
 
+## Decode errors
+
+`decode_bytes` decodes all of a buffer; on failure it fills a `DecodeError`
+that says where and why (dgtlrift/cddlc#164):
+
+```cpp
+Plan plan{};
+DecodeError e;
+if (decode_bytes(data, len, plan, cb, ctx, &e) < 0) {
+    e.path;        // "$.steps[1].id": from the root; [1] is an index or an integer key
+    e.offset;      // 28 (when e.has_offset): the item's byte offset
+    e.found;       // "\"x\"": the item, in diagnostic notation
+    e.expected;    // "uint": the type as CDDL writes it, or what was missing
+    e.constraint;  // true when the item broke a control (.le, .size, ...)
+    e.attempts;    // why each of a choice's alternatives didn't decode
+    e.message();   // all of it, as one line
+}
+```
+
+While decoding, each member and item adds its step to a `thread_local` path.
+Define `CDDLC_NO_DECODE_ERRORS` for a target without `thread_local` storage, or
+to leave the path out; the error then gives the cause, at `$`. `decode(dec, ...)`
+on a decoder you manage is unchanged.
+
+A fixed-capacity array with more items than it holds is now an error (`at most
+N items`); before, the items past its capacity were left unread.
+
 ## dCBOR
 
 With `--dcbor`, struct encoders write map members sorted by name.
