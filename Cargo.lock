@@ -142,6 +142,7 @@ dependencies = [
  "backend-go",
  "backend-java",
  "backend-lua",
+ "backend-python",
  "cddlc-codegen",
  "cddlc-ir",
  "cddlc-parser",

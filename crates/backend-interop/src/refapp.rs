@@ -19,7 +19,7 @@
 //! exits 0 when the outcome is `ok`, 1 on a decode error or a mismatch, 2 on
 //! a usage error and 3 on a crash (an encode failure).
 
-use cddlc_codegen::{to_pascal_case, to_snake_case, CodegenOptions, GeneratedFile, IndentWriter};
+use cddlc_codegen::{to_pascal_case, CodegenOptions, GeneratedFile, IndentWriter};
 use cddlc_ir::IrModule;
 
 /// The module's types, by CDDL name, with each language's name for them.
@@ -84,7 +84,10 @@ fn python_app(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("import json");
     w.line("import sys");
     w.blank();
-    w.line(&format!("import {} as lib", to_snake_case(&module.name)));
+    w.line(&format!(
+        "import {} as lib",
+        backend_python::py_module_name(&module.name)
+    ));
     w.blank();
     w.line("TYPES = {");
     w.indent();

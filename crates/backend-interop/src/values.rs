@@ -7,7 +7,7 @@
 //! A value of a choice is its first alternative that the value validates as,
 //! as each language's decoder reads it.
 
-use cddlc_codegen::{python_field_ident, to_pascal_case, to_snake_case};
+use cddlc_codegen::{python_field_ident, to_pascal_case};
 use cddlc_ir::{
     Constraint, EnumVariant, IrModule, LiteralValue, Occurrence, Primitive, StructDef,
     StructEncoding, TypeDef, TypeRef,
@@ -352,7 +352,7 @@ pub fn python_module(
     out.push_str("import cbor2\n\n");
     out.push_str(&format!(
         "import {} as lib\n\n",
-        to_snake_case(&module.name)
+        backend_python::py_module_name(&module.name)
     ));
     out.push_str("VALUES = {}\n");
     let mut last = String::new();
