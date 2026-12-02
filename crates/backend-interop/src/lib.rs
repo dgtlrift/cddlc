@@ -23,6 +23,8 @@ use cddlc_ir::{
 };
 use minicbor::encode::Encoder;
 
+pub mod refapp;
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Which language harnesses to emit.
@@ -150,6 +152,15 @@ pub fn generate(
             content: emit_lua_harness(&vectors, name, opts),
         });
     }
+    // The reference applications (dgtlrift/cddlc#163, #164).
+    files.extend(refapp::files(
+        module,
+        &dir,
+        langs.cpp,
+        langs.csharp,
+        langs.python,
+        opts,
+    ));
 
     files
 }

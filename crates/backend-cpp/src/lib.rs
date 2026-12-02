@@ -40,6 +40,7 @@ impl Backend for CppBackend {
         }
         // The members and variants held in a `Box` (dgtlrift/cddlc#156).
         BOXED.with(|b| *b.borrow_mut() = boxed_items(module, opts));
+        DCBOR.with(|d| d.set(opts.dcbor));
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
         let crate_dir = format!("{name}-{fmt_tag}-cpp");
@@ -251,6 +252,33 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
         w.dedent();
         w.line("}");
         w.blank();
+    }
+
+    if !opts.dcbor {
+        // nanocbor writes a float in the shortest form that keeps its value;
+        // these keep the width the CDDL gives it, as the other languages do.
+        for (name, ty, bits, head, n) in [
+            ("cddlc_fmt_float32", "float", "uint32_t", "0xfa", 4),
+            ("cddlc_fmt_float64", "double", "uint64_t", "0xfb", 8),
+        ] {
+            w.line(&format!("/// Writes a {}-bit float at that width.", n * 8));
+            w.line(&format!(
+                "inline int {name}(nanocbor_encoder_t *enc, {ty} value) {{"
+            ));
+            w.indent();
+            w.line(&format!("{bits} v; std::memcpy(&v, &value, sizeof v);"));
+            w.line(&format!("uint8_t b[{}] = {{{head}}};", n + 1));
+            w.line(&format!(
+                "for (int i = 0; i < {n}; ++i) b[{n} - i] = static_cast<uint8_t>(v >> (8 * i));"
+            ));
+            w.line("enc->len += sizeof b;");
+            w.line("if (!enc->fits(enc, enc->context, sizeof b)) return NANOCBOR_ERR_END;");
+            w.line("enc->append(enc, enc->context, b, sizeof b);");
+            w.line("return static_cast<int>(sizeof b);");
+            w.dedent();
+            w.line("}");
+            w.blank();
+        }
     }
 
     // ── Forward declarations ──────────────────────────────────────────────────
@@ -780,6 +808,9 @@ fn emit_cpp_repeat_check(w: &mut IndentWriter, f: &cddlc_ir::FieldDef, n: &str) 
 // ── Recursion (dgtlrift/cddlc#156) ───────────────────────────────────────────
 
 thread_local! {
+    /// `--dcbor`: floats in their shortest form, as nanocbor writes them;
+    /// otherwise at their CDDL width. Set for each `generate`.
+    static DCBOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The members and variants held in a `Box`, as (owner, item) names: set
     /// for each `generate`.
     static BOXED: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
@@ -1325,12 +1356,15 @@ fn emit_encode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     (TypeRef::Primitive(Primitive::Bool), Some(t)) => {
                         w.line(&format!("nanocbor_fmt_bool(enc, {});", get(t)))
                     }
-                    (TypeRef::Primitive(Primitive::Float32 | Primitive::Float16), Some(t)) => {
-                        w.line(&format!("nanocbor_fmt_float(enc, {});", get(t)))
-                    }
-                    (TypeRef::Primitive(Primitive::Float64 | Primitive::Float), Some(t)) => {
-                        w.line(&format!("nanocbor_fmt_double(enc, {});", get(t)))
-                    }
+                    (
+                        TypeRef::Primitive(
+                            p @ (Primitive::Float32
+                            | Primitive::Float16
+                            | Primitive::Float64
+                            | Primitive::Float),
+                        ),
+                        Some(t),
+                    ) => w.line(&format!("{};", cpp_encode_call(p, &get(t)))),
                     (TypeRef::Primitive(Primitive::Tstr), Some(t)) => {
                         w.line(&format!("{{ const auto &s = {}; nanocbor_put_tstrn(enc, s.data(), s.size()); }}", get(t)));
                     }
@@ -1475,8 +1509,12 @@ fn cpp_encode_call(p: &Primitive, expr: &str) -> String {
         Primitive::Null | Primitive::Undefined => "nanocbor_fmt_null(enc)".into(),
         Primitive::Uint      => format!("nanocbor_fmt_uint(enc, {expr})"),
         Primitive::Int       => format!("nanocbor_fmt_int(enc, {expr})"),
-        Primitive::Float32 | Primitive::Float16 => format!("nanocbor_fmt_float(enc, {expr})"),
-        Primitive::Float64 | Primitive::Float   => format!("nanocbor_fmt_double(enc, {expr})"),
+        // A float16 is written as nanocbor shortens it: a half when exact.
+        Primitive::Float16 => format!("nanocbor_fmt_float(enc, {expr})"),
+        Primitive::Float32 if DCBOR.with(|d| d.get()) => format!("nanocbor_fmt_float(enc, {expr})"),
+        Primitive::Float64 | Primitive::Float if DCBOR.with(|d| d.get()) => format!("nanocbor_fmt_double(enc, {expr})"),
+        Primitive::Float32 => format!("cddlc_fmt_float32(enc, {expr})"),
+        Primitive::Float64 | Primitive::Float => format!("cddlc_fmt_float64(enc, {expr})"),
         Primitive::Tstr      => format!("nanocbor_put_tstrn(enc, {expr}.data(), {expr}.size())"),
         Primitive::Bstr =>
             format!("nanocbor_put_bstr(enc, reinterpret_cast<const uint8_t*>({expr}.data()), {expr}.size())"),

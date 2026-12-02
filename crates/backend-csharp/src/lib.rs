@@ -622,10 +622,13 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
     w.line("bool More() => length is int n ? read < n : reader.PeekState() != CborReaderState.EndArray;");
     for (i, f) in s.fields.iter().enumerate() {
         let local = cs_local(&f.name);
-        if let (Occurrence::Optional, Some(b)) = (&f.occurrence, &before) {
-            w.line(&format!("if (count > {})", required + b[i]));
-        } else if matches!(f.occurrence, Occurrence::Optional) {
-            w.line("if (More())");
+        if matches!(f.occurrence, Occurrence::Optional) {
+            // Before a required member, the array's length says whether it's
+            // there; at the end, whether an item is left.
+            match &before {
+                Some(b) => w.line(&format!("if (count > {})", required + b[i])),
+                None => w.line("if (More())"),
+            }
             w.line("{");
             w.indent();
             emit_cs_decode_field(

@@ -1,0 +1,100 @@
+# Reference applications
+
+A reference application is a small CLI, generated beside a language's library
+for one schema, with the same interface in every language. Any one can check
+the bytes another writes (dgtlrift/cddlc#163, #164).
+
+Today C++, C# and Python have one. They're generated with the interop output:
+
+```bash
+cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
+# out/<schema>-interop/cpp/refapp.cpp
+# out/<schema>-interop/csharp/refapp/{Program.cs, <schema>-cbor.RefApp.csproj}
+# out/<schema>-interop/python/refapp.py
+```
+
+## Interface
+
+```text
+refapp types                                            the CDDL type names it knows
+refapp decode    --type T --in x.cbor [--out y.cbor] [--report r.json]
+refapp roundtrip --type T --in x.cbor [--out y.cbor] [--report r.json]
+```
+
+- `--type` is the type's CDDL name (`sensor-reading`), whatever the language calls it.
+- `decode` decodes one item of `T`, encodes the value again and writes the bytes to
+  `--out`. A difference in the bytes is reported, but it isn't an error.
+- `roundtrip` does the same, but the bytes must be the same.
+- The report goes to `--report`, or to standard output.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | the outcome is `ok`, or `mismatch` for `decode` |
+| 1 | an interop failure: `decode-error`, or `mismatch` for `roundtrip` |
+| 2 | a usage error: an unknown command or type, a missing option |
+| 3 | a crash: the value decoded, but couldn't be encoded |
+
+## Report
+
+One JSON object, the same in every language
+([`interop-report.schema.json`](interop-report.schema.json)):
+
+```json
+{
+  "language": "cpp",
+  "type": "sensor-reading",
+  "command": "decode",
+  "input": "a36b73656e736f722d74797065…",
+  "outcome": "ok",
+  "output": "a36b73656e736f722d74797065…"
+}
+```
+
+| Field | |
+|---|---|
+| `language` | `cpp`, `csharp` or `python` |
+| `type`, `command` | as given |
+| `input` | the bytes read, in hex |
+| `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error` or `crash` |
+| `output` | the bytes encoded, in hex, when the value decoded and encoded |
+| `error.message` | the decoder's or encoder's message, for `decode-error` and `crash` |
+
+The error's byte offset, path into the value (`$.steps[1].ok`), the item found
+there and what was expected are still to come (#164); the schema has room for
+them.
+
+## The matrix
+
+`scripts/refapp-matrix.py` builds each language's application for one schema
+and checks them against each other:
+
+```bash
+scripts/refapp-matrix.py crates/backend-buildtest/schemas/iot_sensor.cddl \
+    --langs cpp,csharp,python
+# refapp matrix: iot_sensor.cddl, cpp, csharp, python: 45 ok
+```
+
+For each type that every application knows and `cddlc sample` can give a value
+of:
+
+1. each application decodes the sample and encodes it again;
+2. every other application decodes those bytes.
+
+Each result is one of:
+
+- `ok`: the bytes came back the same;
+- `equal-except-encoding`: the same value, encoded differently (integer or float
+  width, length form, key order);
+- `different`, with the first path where the values differ;
+- `decode-error` or `crash`, with the application's message.
+
+The results are written to `matrix.json` in the working directory (`--work`, or
+a new temporary one). The script exits 0 when every result is `ok` or
+`equal-except-encoding`, and 1 otherwise. It needs cbor2, the Python backend's
+runtime, and each language's toolchain.
+
+Across the build-test schemas, C++, C# and Python agree byte for byte on every
+type but one: an optional nil member (`? gone: nil`), which C# and Python can't
+hold as present (#266).
