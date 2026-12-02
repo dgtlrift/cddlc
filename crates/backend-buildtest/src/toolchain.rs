@@ -247,12 +247,25 @@ fn install(need: Need, host: Host) -> Install {
         (Need::Git, Unknown) => Cmd("install git: https://git-scm.com/downloads"),
         (Need::Git, _) => P(&["git"]),
 
-        (Need::DotnetSdk8, Apt | Dnf) => P(&["dotnet-sdk-8.0"]),
+        // Ubuntu 22.04 and later and Fedora have the package; Debian and
+        // older Ubuntu don't, so Microsoft's script follows, for any
+        // distribution (WSL too), without root.
+        (Need::DotnetSdk8, Apt) => Cmd(
+            "sudo apt update && sudo apt install dotnet-sdk-8.0   (Ubuntu 22.04 and later)\n\
+             if apt can't find it (Debian, older Ubuntu), Microsoft's script, without root:\n\
+             curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0\n\
+             export DOTNET_ROOT=$HOME/.dotnet PATH=$HOME/.dotnet:$PATH   (and in ~/.bashrc)",
+        ),
+        (Need::DotnetSdk8, Dnf) => P(&["dotnet-sdk-8.0"]),
         (Need::DotnetSdk8, Pacman) => P(&["dotnet-sdk-8.0"]),
         (Need::DotnetSdk8, Apk) => P(&["dotnet8-sdk"]),
         (Need::DotnetSdk8, Choco) => P(&["dotnet-8.0-sdk"]),
         (Need::DotnetSdk8, Brew) => Cmd("brew install --cask dotnet-sdk"),
-        (Need::DotnetSdk8, Zypper | Unknown) => Cmd("install the .NET 8 SDK: https://learn.microsoft.com/dotnet/core/install/linux"),
+        (Need::DotnetSdk8, Zypper | Unknown) => Cmd(
+            "curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0\n\
+             export DOTNET_ROOT=$HOME/.dotnet PATH=$HOME/.dotnet:$PATH   (and in ~/.bashrc)\n\
+             (or see https://learn.microsoft.com/dotnet/core/install/linux)",
+        ),
 
         (Need::Node18 | Need::Npm, Apt | Dnf | Pacman | Apk) => P(&["nodejs", "npm"]),
         (Need::Node18 | Need::Npm, Zypper) => P(&["nodejs-default", "npm-default"]),

@@ -717,6 +717,8 @@ fn csharp_project(pkg: &str, opts: &CodegenOptions) -> String {
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <AssemblyName>refapp</AssemblyName>
+    <!-- Runs on a newer .NET when 8.0 isn't installed (an SDK 9 or 10 alone). -->
+    <RollForward>Major</RollForward>
   </PropertyGroup>
 
   <ItemGroup>
