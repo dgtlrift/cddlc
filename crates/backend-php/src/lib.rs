@@ -211,8 +211,9 @@ fn primitive_type(p: &Primitive) -> &'static str {
 // ── Names ─────────────────────────────────────────────────────────────────────
 
 /// PHP's reserved words, which can't name a class, an enum case or a
-/// namespace part (compared in lowercase: PHP's names ignore case), and `Rt`,
-/// the runtime's namespace alias in every generated file.
+/// namespace part (compared in lowercase: PHP's names ignore case), and `Rt`
+/// and `R`, the runtime's namespace alias and class, which every generated
+/// file imports.
 const PHP_RESERVED: &[&str] = &[
     "__halt_compiler",
     "abstract",
@@ -281,6 +282,7 @@ const PHP_RESERVED: &[&str] = &[
     "private",
     "protected",
     "public",
+    "r",
     "readonly",
     "require",
     "require_once",
@@ -312,9 +314,10 @@ thread_local! {
         Default::default();
 }
 
-/// Gives each of the module's types a class name of its own: a second type
-/// with the same name gets a number after it (`Eid2`).
-fn assign_class_names(module: &IrModule) {
+/// Each of the module's types' class, by CDDL name: a second type with the
+/// same name gets a number after it (`Eid2`). The interop harness and
+/// reference application name the classes with it.
+pub fn class_names(module: &IrModule) -> std::collections::HashMap<String, String> {
     let mut used = std::collections::HashSet::new();
     let mut names = std::collections::HashMap::new();
     for (_, def) in &module.types {
@@ -327,7 +330,44 @@ fn assign_class_names(module: &IrModule) {
         }
         names.insert(def.name().to_string(), c);
     }
+    names
+}
+
+fn assign_class_names(module: &IrModule) {
+    let names = class_names(module);
     CLASS_NAMES.with(|m| *m.borrow_mut() = names);
+}
+
+/// The PHP type a value of `ty` has in the module's package (an alias is its
+/// target's type; an inline choice of types is `mixed`).
+pub fn php_value_type(module: &IrModule, ty: &TypeRef) -> String {
+    let opts = CodegenOptions::default();
+    let cx = Cx {
+        module,
+        opts: &opts,
+        ns: String::new(),
+    };
+    with_class_names(module, || cx.php_type(ty))
+}
+
+/// Whether a table holds its entries as a list of `[key, value]` pairs (its
+/// keys aren't plainly integers or strings).
+pub fn table_is_pairs(module: &IrModule, m: &MapDef) -> bool {
+    !matches!(php_value_type(module, &m.key_ty).as_str(), "int" | "string")
+}
+
+/// Runs `f` with the module's class names in place.
+fn with_class_names<T>(module: &IrModule, f: impl FnOnce() -> T) -> T {
+    let saved = CLASS_NAMES.with(|m| std::mem::replace(&mut *m.borrow_mut(), class_names(module)));
+    let out = f();
+    CLASS_NAMES.with(|m| *m.borrow_mut() = saved);
+    out
+}
+
+/// Whether a choice is a backed enum (only text, or only integer, literals):
+/// its cases are `T::Name`, not `T::name()`.
+pub fn is_backed_enum(e: &EnumDef) -> bool {
+    enum_form(e) != EnumForm::Class
 }
 
 /// A type's PHP class name: PascalCase, a leading digit after a `T`, a
@@ -410,7 +450,7 @@ pub fn php_variant_method(name: &str) -> String {
 /// An enum case's name: PascalCase, and a reserved word, or `class`, with a
 /// `_` after it.
 pub fn php_case(name: &str) -> String {
-    php_class(name)
+    class_base(name)
 }
 
 /// A PHP string literal holding these bytes: double-quoted, with escapes for
@@ -451,7 +491,7 @@ pub fn php_int(n: i128) -> String {
     }
 }
 
-fn php_float(f: f64) -> String {
+pub fn php_float(f: f64) -> String {
     if f.is_nan() {
         return "NAN".into();
     }
@@ -954,18 +994,37 @@ fn literal_text(v: &LiteralValue) -> String {
     }
 }
 
-/// Throws unless `x` meets each constraint that applies to it.
-fn emit_checks(w: &mut IndentWriter, ty: &TypeRef, constraints: &[Constraint], x: &str, at: &str) {
+/// Throws unless `x` meets each constraint that applies to it. `step` is a
+/// PHP expression for its step from the value being checked (`'.temp'`), so a
+/// decode error says where (dgtlrift/cddlc#164).
+fn emit_checks(
+    w: &mut IndentWriter,
+    ty: &TypeRef,
+    constraints: &[Constraint],
+    x: &str,
+    at: &str,
+    step: &str,
+) {
     let Some(p) = base_primitive(ty) else { return };
     for c in constraints {
         if let Some(check) = php_check(c, p, x) {
             w.line(&format!(
-                "if (!({check})) {{ R::fail({}, {}); }}",
+                "if (!({check})) {{ R::violated({}, {}, {step}); }}",
                 php_str(at),
                 php_str(&describe(c))
             ));
         }
     }
+}
+
+/// `expr`, a step down from where the decoder is: an error in it says where.
+fn step(step: &str, expr: &str) -> String {
+    format!("R::step({step}, static fn () => {expr})")
+}
+
+/// A map member's step, as a PHP string literal.
+fn member_step(cx: &Cx, key: &FieldKey) -> String {
+    php_str(&cddlc_codegen::path_step(key, cx.json()))
 }
 
 /// Throws unless a repeated member's item count, `n`, is within its bounds
@@ -1113,13 +1172,18 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         "$v = R::wantObject($v, self::class, {});",
         php_str(&t)
     ));
-    for f in &s.fields {
+    for (i, f) in s.fields.iter().enumerate() {
         let m = format!("$v->{}", php_prop(&f.name));
         let at = format!("{t}.{}", f.name);
+        let st = if s.encoding == StructEncoding::Array {
+            php_str(&format!("[{i}]"))
+        } else {
+            member_step(cx, &f.key)
+        };
         match &f.occurrence {
             Occurrence::Optional => {
                 let mut inner = IndentWriter::new(4);
-                emit_checks(&mut inner, &f.ty, &f.constraints, &m, &at);
+                emit_checks(&mut inner, &f.ty, &f.constraints, &m, &at, &st);
                 let body = inner.finish();
                 if !body.trim().is_empty() {
                     w.line(&format!("if ({m} !== null) {{"));
@@ -1135,10 +1199,17 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
                 w.line(&format!("R::wantList({m}, {});", php_str(&at)));
                 emit_repeat_check(w, o, &format!("count({m})"), &at);
                 let mut inner = IndentWriter::new(4);
-                emit_checks(&mut inner, &f.ty, &f.constraints, "$x", &at);
+                emit_checks(
+                    &mut inner,
+                    &f.ty,
+                    &f.constraints,
+                    "$x",
+                    &at,
+                    &format!("{st} . '[' . $i . ']'"),
+                );
                 let body = inner.finish();
                 if !body.trim().is_empty() {
-                    w.line(&format!("foreach ({m} as $x) {{"));
+                    w.line(&format!("foreach ({m} as $i => $x) {{"));
                     w.indent();
                     for l in body.lines() {
                         w.line(l);
@@ -1147,7 +1218,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
                     w.line("}");
                 }
             }
-            _ => emit_checks(w, &f.ty, &f.constraints, &m, &at),
+            _ => emit_checks(w, &f.ty, &f.constraints, &m, &at, &st),
         }
     }
     // The map's other entries (dgtlrift/cddlc#82): text keys no member has.
@@ -1255,11 +1326,8 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
     w.line("public static function fromRaw(Rt\\Item $raw): self");
     w.line("{");
     w.indent();
-    w.line(&format!(
-        "$m = R::asMap({}, {});",
-        untagged(s.tagged, t),
-        php_str(t)
-    ));
+    w.line(&format!("$map = {};", untagged(s.tagged, t)));
+    w.line(&format!("$m = R::asMap($map, {});", php_str(t)));
     // A map has only the members its schema gives it (RFC 8610 §3.5;
     // dgtlrift/cddlc#102), unless it has other entries.
     if s.rest.is_none() {
@@ -1269,29 +1337,46 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
             php_str(t)
         ));
     }
+    // A member the map lacks is an error at the map.
+    let required: Vec<String> = s
+        .fields
+        .iter()
+        .filter(|f| f.occurrence.is_required())
+        .map(|f| php_str(&cddlc_codegen::field_key_json(&f.key)))
+        .collect();
+    if !required.is_empty() {
+        w.line(&format!(
+            "R::requireAll($m, [{}], {}, $map);",
+            required.join(", "),
+            php_str(t)
+        ));
+    }
     let mut args = Vec::new();
     for f in &s.fields {
         let prop = php_prop(&f.name);
         let key = php_str(&cddlc_codegen::field_key_json(&f.key));
         let at = format!("{t}.{}", cddlc_codegen::field_key_json(&f.key));
+        let st = member_step(cx, &f.key);
         let expr = match &f.occurrence {
             // A null that's there is kept for a member that may be null
             // (dgtlrift/cddlc#268); for any other, it means absent.
             Occurrence::Optional => format!(
                 "R::present($m, {key}{}) ? {} : null",
                 if cx.may_be_null(&f.ty) { ", true" } else { "" },
-                from_raw(&f.ty, &format!("$m[{key}]"), &at)
+                step(&st, &from_raw(&f.ty, &format!("$m[{key}]"), &at))
             ),
             o if o.is_repeated() => format!(
-                "R::present($m, {key}) ? array_map(static fn (Rt\\Item $x) => {}, R::asArray($m[{key}], {})) : []",
-                from_raw(&f.ty, "$x", &at),
-                php_str(&at)
+                "R::present($m, {key}) ? {} : []",
+                step(
+                    &st,
+                    &format!(
+                        "R::each(R::asArray($m[{key}], {}), static fn (Rt\\Item $x) => {})",
+                        php_str(&at),
+                        from_raw(&f.ty, "$x", &at)
+                    )
+                )
             ),
-            _ => from_raw(
-                &f.ty,
-                &format!("R::required($m, {key}, {})", php_str(t)),
-                &at,
-            ),
+            _ => step(&st, &from_raw(&f.ty, &format!("$m[{key}]"), &at)),
         };
         args.push(format!("{prop}: {expr}"));
     }
@@ -1303,7 +1388,10 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
         w.line("    if (!in_array((string) $k, $named, true)) {");
         w.line(&format!(
             "        $rest[(string) $k] = {};",
-            from_raw(&r.val_ty, "$x", &format!("{t} value"))
+            step(
+                "R::textStep((string) $k)",
+                &from_raw(&r.val_ty, "$x", &format!("{t} value"))
+            )
         ));
         w.line("    }");
         w.line("}");
@@ -1315,18 +1403,19 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
 }
 
 /// `return self::validate(new self(...));` with named arguments.
+/// A control the value breaks is reported at the item it was read from.
 fn emit_new_self(w: &mut IndentWriter, args: &[String]) {
     if args.is_empty() {
-        w.line("return self::validate(new self());");
+        w.line("return R::validating($raw, static fn () => self::validate(new self()));");
         return;
     }
-    w.line("return self::validate(new self(");
+    w.line("return R::validating($raw, static fn () => self::validate(new self(");
     w.indent();
     for a in args {
         w.line(&format!("{a},"));
     }
     w.dedent();
-    w.line("));");
+    w.line(")));");
 }
 
 /// A record's `toRaw` / `fromRaw` (RFC 8610 §3.4): an array of the members'
@@ -1412,21 +1501,25 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, t: &str) {
     let mut args = Vec::new();
     for (i, f) in s.fields.iter().enumerate() {
         let at = format!("{t}.{}", f.name);
-        let item = match &before {
+        let (item, st) = match &before {
             Some(b) if b[i] > 0 => {
                 let x = required + b[i];
-                format!("$a[$n >= {x} ? {i} : {i} - ({x} - $n)]")
+                let idx = format!("$n >= {x} ? {i} : {i} - ({x} - $n)");
+                (format!("$a[{idx}]"), format!("'[' . ({idx}) . ']'"))
             }
-            _ => format!("$a[{i}]"),
+            _ => (format!("$a[{i}]"), php_str(&format!("[{i}]"))),
         };
         let expr = if f.occurrence.is_required() {
-            from_raw(&f.ty, &item, &at)
+            step(&st, &from_raw(&f.ty, &item, &at))
         } else {
             let present = match &before {
                 Some(b) => format!("$n > {}", required + b[i]),
                 None => format!("$n > {i}"),
             };
-            format!("{present} ? {} : null", from_raw(&f.ty, &item, &at))
+            format!(
+                "{present} ? {} : null",
+                step(&st, &from_raw(&f.ty, &item, &at))
+            )
         };
         args.push(format!("{}: {expr}", php_prop(&f.name)));
     }
@@ -1488,16 +1581,19 @@ fn emit_record_raw_repeated(w: &mut IndentWriter, s: &StructDef, ri: usize, t: &
         let at = format!("{t}.{}", f.name);
         let expr = if f.occurrence.is_repeated() {
             format!(
-                "array_map(static fn (Rt\\Item $x) => {}, array_slice($a, {i}, $reps))",
+                "R::each(array_slice($a, {i}, $reps), static fn (Rt\\Item $x) => {}, {i})",
                 from_raw(&f.ty, "$x", &at)
             )
+        } else if i < ri {
+            step(
+                &php_str(&format!("[{i}]")),
+                &from_raw(&f.ty, &format!("$a[{i}]"), &at),
+            )
         } else {
-            let item = if i < ri {
-                format!("$a[{i}]")
-            } else {
-                format!("$a[{} + $reps]", i - 1)
-            };
-            from_raw(&f.ty, &item, &at)
+            step(
+                &format!("'[' . ({} + $reps) . ']'", i - 1),
+                &from_raw(&f.ty, &format!("$a[{} + $reps]", i - 1), &at),
+            )
         };
         args.push(format!("{}: {expr}", php_prop(&f.name)));
     }
@@ -1578,6 +1674,18 @@ fn enum_form(e: &EnumDef) -> EnumForm {
     EnumForm::Class
 }
 
+/// What a choice expects, for a decode error: `one of circle / color`.
+fn choice_text(e: &EnumDef) -> String {
+    format!(
+        "one of {}",
+        e.variants
+            .iter()
+            .map(cddlc_codegen::cddl_variant_text)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    )
+}
+
 /// A variant's `kind`: its PascalCase name.
 pub fn php_variant_kind(name: &str) -> String {
     to_pascal_case(name)
@@ -1642,20 +1750,17 @@ fn emit_backed_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     w.line("public static function fromRaw(Rt\\Item $raw): self");
     w.line("{");
     w.indent();
+    w.line(&format!("$item = {};", untagged(e.tagged, &t)));
     let read = if form == EnumForm::Text {
-        format!("R::asText({}, {})", untagged(e.tagged, &t), php_str(&t))
+        "$item->k === 'text' ? self::tryFrom($item->v) : null".to_owned()
     } else {
-        format!("R::asInt({}, {})", untagged(e.tagged, &t), php_str(&t))
+        "$item->k === 'nint' || ($item->k === 'uint' && $item->v >= 0) ? self::tryFrom($item->v) : null"
+            .to_owned()
     };
-    w.line(&format!("$x = {read};"));
     w.line(&format!(
-        "return self::tryFrom($x) ?? R::fail({}, 'no variant matches ' . {});",
+        "return ({read}) ?? R::noVariant({}, {}, $item);",
         php_str(&t),
-        if form == EnumForm::Text {
-            "json_encode($x, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)"
-        } else {
-            "$x"
-        }
+        php_str(&choice_text(e))
     ));
     w.dedent();
     w.line("}");
@@ -1911,23 +2016,39 @@ fn emit_class_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
             ctor(v, Some("$item->v"))
         ));
     }
-    for v in e
+    // Each named alternative in turn; why each didn't decode goes in the
+    // error (dgtlrift/cddlc#164).
+    let named: Vec<&EnumVariant> = e
         .variants
         .iter()
         .filter(|v| has_payload(v) && matches!(&v.ty, TypeRef::Named(_)))
-    {
+        .collect();
+    if !named.is_empty() && any_item.is_none() {
+        w.line("$attempts = [];");
+    }
+    for v in &named {
         w.line("try {");
         w.line(&format!(
             "    return {};",
             ctor(v, Some(&from_raw(&v.ty, "$item", &t)))
         ));
-        w.line("} catch (Rt\\CddlException) {");
+        if any_item.is_none() {
+            w.line("} catch (Rt\\CddlException $e) {");
+            w.line(&format!(
+                "    $attempts[] = {} . ': ' . $e->getMessage();",
+                php_str(&cddlc_codegen::cddl_variant_text(v))
+            ));
+        } else {
+            w.line("} catch (Rt\\CddlException) {");
+        }
         w.line("}");
     }
     match any_item {
         Some(v) => w.line(&format!("return {};", ctor(v, Some("$item")))),
         None => w.line(&format!(
-            "R::fail({at}, 'no variant matches ' . R::kindName($item));"
+            "R::noVariant({at}, {}, $item{});",
+            php_str(&choice_text(e)),
+            if named.is_empty() { "" } else { ", $attempts" }
         )),
     }
     w.dedent();
@@ -2024,19 +2145,22 @@ fn emit_array(w: &mut IndentWriter, cx: &Cx, a: &ArrayDef) {
             "if (count($all) % {n} !== 0) {{ R::fail({}, 'a partial group'); }}",
             php_str(&t)
         ));
-        w.line(&format!("foreach (array_chunk($all, {n}) as $g) {{"));
+        w.line(&format!("foreach (array_chunk($all, {n}) as $j => $g) {{"));
         w.line(&format!(
             "    $items[] = {};",
-            from_raw(&a.element, "R::array($g)", &at)
+            step(
+                &format!("'[' . ($j * {n}) . ']'"),
+                &from_raw(&a.element, "R::array($g)", &at)
+            )
         ));
         w.line("}");
     } else {
         w.line(&format!(
-            "foreach ($all as $x) {{ $items[] = {}; }}",
+            "$items = R::each($all, static fn (Rt\\Item $x) => {});",
             from_raw(&a.element, "$x", &at)
         ));
     }
-    w.line("return self::validate(new self($items));");
+    w.line("return R::validating($raw, static fn () => self::validate(new self($items)));");
     w.dedent();
     w.line("}");
     emit_encode_decode(w, cx, &t, "self");
@@ -2184,14 +2308,23 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
         ));
         w.line("$seen[$kb] = true;");
         w.line(&format!(
-            "$entries[] = [{}, {}];",
-            from_raw(&m.key_ty, "$k", &key_at),
-            from_raw(&m.val_ty, "$x", &val_at)
+            "$entries[] = {};",
+            step(
+                "R::keyStep($k)",
+                &format!(
+                    "[{}, {}]",
+                    from_raw(&m.key_ty, "$k", &key_at),
+                    from_raw(&m.val_ty, "$x", &val_at)
+                )
+            )
         ));
     } else {
         w.line(&format!(
             "$key = {};",
-            key_from_raw(cx, &m.key_ty, "$k", &key_at)
+            step(
+                "R::keyStep($k)",
+                &key_from_raw(cx, &m.key_ty, "$k", &key_at)
+            )
         ));
         w.line(&format!(
             "if (array_key_exists($key, $entries)) {{ R::fail({}, 'duplicate key ' . $key); }}",
@@ -2199,12 +2332,12 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
         ));
         w.line(&format!(
             "$entries[$key] = {};",
-            from_raw(&m.val_ty, "$x", &val_at)
+            step("R::keyStep($k)", &from_raw(&m.val_ty, "$x", &val_at))
         ));
     }
     w.dedent();
     w.line("}");
-    w.line("return self::validate(new self($entries));");
+    w.line("return R::validating($raw, static fn () => self::validate(new self($entries)));");
     w.dedent();
     w.line("}");
     emit_encode_decode(w, cx, &t, "self");
@@ -2235,7 +2368,7 @@ fn emit_alias(w: &mut IndentWriter, cx: &Cx, a: &AliasDef) {
     w.indent();
     // The value's PHP type is checked by encoding it.
     w.line(&format!("{};", to_raw(&a.ty, "$v", &t)));
-    emit_checks(w, &a.ty, &a.constraints, "$v", &t);
+    emit_checks(w, &a.ty, &a.constraints, "$v", &t, "''");
     w.line("return $v;");
     w.dedent();
     w.line("}");
@@ -2257,7 +2390,7 @@ fn emit_alias(w: &mut IndentWriter, cx: &Cx, a: &AliasDef) {
     ));
     w.line("{");
     w.line(&format!(
-        "    return self::validate({});",
+        "    return R::validating($raw, static fn () => self::validate({}));",
         from_raw(&a.ty, &untagged(a.tagged, &t), &t)
     ));
     w.line("}");

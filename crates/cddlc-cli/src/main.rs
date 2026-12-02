@@ -44,6 +44,7 @@ fn parse_interop_langs(s: &str) -> backend_interop::InteropLangs {
             "go" => langs.go = true,
             "java" => langs.java = true,
             "lua" => langs.lua = true,
+            "php" => langs.php = true,
             _ => {}
         }
     }
@@ -430,6 +431,10 @@ fn run_sample_code(
             let header: Vec<String> = header.iter().map(|l| l.replacen('#', "//", 1)).collect();
             // The capacity the values are lowered with, as `cddlc generate`'s default.
             backend_interop::values::cpp_header(ir, &values, &header, 16)
+        }
+        crate::args::SampleCode::Php => {
+            let header: Vec<String> = header.iter().map(|l| l.replacen('#', "//", 1)).collect();
+            backend_interop::values::php_file(ir, None, &values, &header)
         }
     };
     match &args.output {

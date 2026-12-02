@@ -64,9 +64,31 @@ namespace __NS__\Runtime;
 /**
  * A value that doesn't fit its CDDL type, or input that doesn't decode. The
  * message starts with where: the type and member (`Reading.value: ...`).
+ *
+ * A decode error also says where and why (dgtlrift/cddlc#164): the path from
+ * the root (`$.steps[1].id`), the item's byte offset in the input, the item
+ * found there in diagnostic notation, and what was expected. For a choice,
+ * `attempts` says why each alternative didn't decode.
  */
 final class CddlException extends \RuntimeException
 {
+    /** Where it failed, from the root: `.name` or `["a b"]` for a key, `[1]` for an index. */
+    public string $path = '$';
+
+    /** The byte offset of the item at `path` in the input, when known. */
+    public ?int $offset = null;
+
+    /** That item, in diagnostic notation: `"x"`, `array(2)`, `h'0102'`. */
+    public ?string $found = null;
+
+    /** What was expected there: `an unsigned integer`, `member 'id' (Reading)`. */
+    public ?string $expected = null;
+
+    /** The item was the right type, but broke a control (`.le`, `.size`, ...). */
+    public bool $constraint = false;
+
+    /** @var list<string> For a choice: why each alternative didn't decode. */
+    public array $attempts = [];
 }
 "#;
 
@@ -94,6 +116,157 @@ final class R
     public static function fail(string $at, string $msg): never
     {
         throw new CddlException($at . ': ' . $msg);
+    }
+
+    /**
+     * A decode error at the item `$item`: what was expected there, and what
+     * was found.
+     */
+    public static function bad(string $at, string $msg, Item $item, string $expected): never
+    {
+        $e = new CddlException($at . ': ' . $msg);
+        $e->expected = $expected;
+        $e->found = self::diag($item);
+        $e->offset = self::offsetOf($item);
+        throw $e;
+    }
+
+    /** A value that breaks a control: `$step` is the member's step from its type. */
+    public static function violated(string $at, string $msg, string $step = ''): never
+    {
+        $e = new CddlException($at . ': ' . $msg);
+        $e->constraint = true;
+        $e->expected = $msg;
+        $e->path = '$' . $step;
+        throw $e;
+    }
+
+    /** None of a choice's alternatives takes the item. */
+    public static function noVariant(string $at, string $expected, Item $item, array $attempts = []): never
+    {
+        $e = new CddlException($at . ': no variant matches ' . self::kindName($item));
+        $e->expected = $expected;
+        $e->found = self::diag($item);
+        $e->offset = self::offsetOf($item);
+        $e->attempts = $attempts;
+        throw $e;
+    }
+
+    /** Input that isn't well-formed CBOR or JSON. */
+    public static function malformed(string $msg, int $pos): never
+    {
+        $e = new CddlException($msg);
+        $e->expected = 'well-formed ' . (str_starts_with($msg, 'json') ? 'JSON' : 'CBOR');
+        $e->offset = $pos;
+        throw $e;
+    }
+
+    /**
+     * Runs `$f`, a step down from where the decoder is: an error it throws
+     * gets the step in its path.
+     *
+     * @template T
+     * @param callable(): T $f
+     * @return T
+     */
+    public static function step(string $step, callable $f): mixed
+    {
+        try {
+            return $f();
+        } catch (CddlException $e) {
+            $e->path = '$' . $step . substr($e->path, 1);
+            throw $e;
+        }
+    }
+
+    /**
+     * Reads each item with `$f`, each a step `[i]` down (`[$first + i]`).
+     *
+     * @template T
+     * @param list<Item> $items
+     * @param callable(Item): T $f
+     * @return list<T>
+     */
+    public static function each(array $items, callable $f, int $first = 0): array
+    {
+        $out = [];
+        foreach ($items as $i => $x) {
+            $out[] = self::step('[' . ($first + $i) . ']', static fn () => $f($x));
+        }
+        return $out;
+    }
+
+    /** A map key's step: `.name`, `["a b"]`, or `[1]` for an integer key. */
+    public static function keyStep(Item $key): string
+    {
+        return match ($key->k) {
+            'text' => self::textStep($key->v),
+            'uint' => '[' . sprintf('%u', $key->v) . ']',
+            'nint' => '[' . $key->v . ']',
+            default => '[' . self::diag($key) . ']',
+        };
+    }
+
+    /** A text key's step: `.name`, or `["a b"]` when it isn't an identifier. */
+    public static function textStep(string $k): string
+    {
+        if (preg_match('/\A[A-Za-z_][A-Za-z0-9_-]*\z/', $k) === 1) {
+            return '.' . $k;
+        }
+        return '["' . addcslashes($k, '"\\') . '"]';
+    }
+
+    private static ?\WeakMap $offsets = null;
+
+    /** Records the byte offset an item was read at. */
+    public static function at(Item $item, int $pos): Item
+    {
+        self::$offsets ??= new \WeakMap();
+        self::$offsets[$item] = $pos;
+        return $item;
+    }
+
+    /** The byte offset an item was read at, if it was read. */
+    public static function offsetOf(Item $item): ?int
+    {
+        return self::$offsets !== null && isset(self::$offsets[$item]) ? self::$offsets[$item] : null;
+    }
+
+    /** An item in short diagnostic notation: `1`, `"x"`, `h'0102'`, `array(2)`. */
+    public static function diag(Item $item): string
+    {
+        switch ($item->k) {
+            case 'uint':
+                return sprintf('%u', $item->v);
+            case 'nint':
+                return (string) $item->v;
+            case 'float':
+                $x = $item->v;
+                if (is_nan($x)) {
+                    return 'NaN';
+                }
+                if (is_infinite($x)) {
+                    return $x > 0 ? 'Infinity' : '-Infinity';
+                }
+                $t = var_export($x, true);
+                return str_contains($t, '.') || str_contains($t, 'E') ? $t : $t . '.0';
+            case 'bool':
+                return $item->v ? 'true' : 'false';
+            case 'null':
+                return $item->undefined ? 'undefined' : 'null';
+            case 'text':
+                $t = substr($item->v, 0, 32);
+                return '"' . addcslashes($t, '"\\') . (strlen($item->v) > 32 ? '..."' : '"');
+            case 'bytes':
+                return "h'" . bin2hex(substr($item->v, 0, 16)) . (strlen($item->v) > 16 ? "...'" : "'");
+            case 'array':
+                return 'array(' . count($item->v) . ')';
+            case 'map':
+                return 'map(' . count($item->v) . ')';
+            case 'tag':
+                return sprintf('%u', $item->n) . '(' . self::diag($item->v) . ')';
+        }
+        return $item->k;
     }
 
     // ── PHP values to items ───────────────────────────────────────────────────
@@ -199,7 +372,7 @@ final class R
 
     public static function mismatch(string $at, string $want, Item $item): never
     {
-        self::fail($at, 'expected ' . $want . ', got ' . self::kindName($item));
+        self::bad($at, 'expected ' . $want . ', got ' . self::kindName($item), $item, $want);
     }
 
     // ── Items to PHP values, each kind checked ────────────────────────────────
@@ -218,7 +391,7 @@ final class R
             return $item->v;
         }
         if ($item->k === 'uint') {
-            self::fail($at, 'integer out of range');
+            self::bad($at, 'integer out of range', $item, 'an integer');
         }
         self::mismatch($at, 'an integer', $item);
     }
@@ -330,10 +503,10 @@ final class R
             } elseif ($key->k === 'nint') {
                 $kv = (string) $key->v;
             } else {
-                self::fail($at, 'map keys must be text or integers');
+                self::bad($at, 'map keys must be text or integers', $key, 'a text or integer key');
             }
             if (array_key_exists($kv, $m)) {
-                self::fail($at, 'duplicate key "' . $kv . '"');
+                self::step(self::keyStep($key), static fn () => self::bad($at, 'duplicate key "' . $kv . '"', $key, 'a key not already in the map'));
             }
             $m[$kv] = $val;
         }
@@ -353,11 +526,98 @@ final class R
         return $item->v;
     }
 
+    /**
+     * Fails on the first member the map lacks, at the map (`$map`).
+     *
+     * @param array<string|int, Item> $m
+     * @param list<string> $keys
+     */
+    public static function requireAll(array $m, array $keys, string $at, Item $map): void
+    {
+        foreach ($keys as $key) {
+            if (!array_key_exists($key, $m)) {
+                $e = new CddlException($at . ': missing member "' . $key . '"');
+                $e->expected = "member '" . $key . "' (" . $at . ')';
+                $e->found = self::diag($map);
+                $e->offset = self::offsetOf($map);
+                throw $e;
+            }
+        }
+    }
+
+    /**
+     * Runs `$f`, which checks a value decoded from `$raw`: a control it breaks
+     * gets the item it was read from, at its path (dgtlrift/cddlc#164).
+     *
+     * @template T
+     * @param callable(): T $f
+     * @return T
+     */
+    public static function validating(Item $raw, callable $f): mixed
+    {
+        try {
+            return $f();
+        } catch (CddlException $e) {
+            if ($e->constraint && $e->found === null) {
+                $item = self::itemAt($raw, $e->path);
+                if ($item !== null) {
+                    $e->found = self::diag($item);
+                    $e->offset = self::offsetOf($item);
+                }
+            }
+            throw $e;
+        }
+    }
+
+    /** The item at a path (`$.a[1]`) below `$item`, through tags. */
+    private static function itemAt(Item $item, string $path): ?Item
+    {
+        preg_match_all('/\.([A-Za-z_][A-Za-z0-9_-]*)|\["((?:[^"\\\\]|\\\\.)*)"\]|\[(-?[0-9]+)\]/', substr($path, 1), $steps, PREG_SET_ORDER);
+        foreach ($steps as $step) {
+            while ($item->k === 'tag') {
+                $item = $item->v;
+            }
+            if (isset($step[3]) && $step[3] !== '') {
+                $i = (int) $step[3];
+                if ($item->k === 'array') {
+                    $item = $item->v[$i] ?? null;
+                } elseif ($item->k === 'map') {
+                    $item = self::entry($item, static fn (Item $k) => ($k->k === 'uint' || $k->k === 'nint') && $k->v === $i);
+                } else {
+                    return null;
+                }
+            } else {
+                $key = $step[1] !== '' ? $step[1] : stripcslashes($step[2]);
+                $item = $item->k === 'map' ? self::entry($item, static fn (Item $k) => $k->k === 'text' && $k->v === $key) : null;
+            }
+            if ($item === null) {
+                return null;
+            }
+        }
+        while ($item->k === 'tag') {
+            $item = $item->v;
+        }
+        return $item;
+    }
+
+    /** A map item's value for the first key `$is` takes. */
+    private static function entry(Item $map, callable $is): ?Item
+    {
+        foreach ($map->v as [$k, $v]) {
+            if ($is($k)) {
+                return $v;
+            }
+        }
+        return null;
+    }
+
     /** @param array<string|int, Item> $m */
     public static function required(array $m, string $key, string $at): Item
     {
         if (!array_key_exists($key, $m)) {
-            self::fail($at, 'missing member "' . $key . '"');
+            $e = new CddlException($at . ': missing member "' . $key . '"');
+            $e->expected = "member '" . $key . "' (" . $at . ')';
+            throw $e;
         }
         return $m[$key];
     }
@@ -381,9 +641,14 @@ final class R
      */
     public static function onlyNamed(array $m, array $named, string $at): void
     {
-        foreach (array_keys($m) as $k) {
+        foreach ($m as $k => $item) {
             if (!in_array((string) $k, $named, true)) {
-                self::fail($at, 'unknown member ' . $k);
+                $e = new CddlException($at . ': unknown member ' . $k);
+                $e->expected = 'no other members (' . $at . ')';
+                $e->found = self::diag($item);
+                $e->offset = self::offsetOf($item);
+                $e->path = '$' . self::textStep((string) $k);
+                throw $e;
             }
         }
     }
@@ -620,7 +885,7 @@ pub const R_CBOR: &str = r#"
     public static function untag(Item $item, int $n, string $at): Item
     {
         if ($item->k !== 'tag' || $item->n !== $n) {
-            self::fail($at, 'expected CBOR tag ' . sprintf('%u', $n));
+            self::bad($at, 'expected CBOR tag ' . sprintf('%u', $n), $item, 'tag ' . sprintf('%u', $n));
         }
         return $item->v;
     }
@@ -713,7 +978,7 @@ pub const R_CBOR: &str = r#"
     private static function need(string $s, int $pos, int $n): void
     {
         if ($n < 0 || $pos + $n > strlen($s)) {
-            throw new CddlException('cbor: unexpected end of input');
+            self::malformed('cbor: unexpected end of input', $pos);
         }
     }
 
@@ -742,7 +1007,7 @@ pub const R_CBOR: &str = r#"
                 $pos += 8;
                 return $n;
         }
-        throw new CddlException('cbor: invalid additional information ' . $ai);
+        self::malformed('cbor: invalid additional information ' . $ai, $pos);
     }
 
     /** A byte or text string, definite or in chunks. */
@@ -757,14 +1022,14 @@ pub const R_CBOR: &str = r#"
                     return $out;
                 }
                 if ($ib >> 5 !== $major) {
-                    throw new CddlException('cbor: invalid chunk in an indefinite-length string');
+                    self::malformed('cbor: invalid chunk in an indefinite-length string', $pos);
                 }
                 $out .= self::readString($s, $pos, $major, $ib & 31);
             }
         }
         $n = self::readArg($s, $pos, $ai);
         if ($n < 0) {
-            throw new CddlException('cbor: string too long');
+            self::malformed('cbor: string too long', $pos);
         }
         self::need($s, $pos, $n);
         $str = substr($s, $pos, $n);
@@ -772,10 +1037,17 @@ pub const R_CBOR: &str = r#"
         return $str;
     }
 
+    /** An item, with the offset it was read at. */
     private static function dec(string $s, int &$pos, int $depth): Item
     {
+        $start = $pos;
+        return self::at(self::read($s, $pos, $depth), $start);
+    }
+
+    private static function read(string $s, int &$pos, int $depth): Item
+    {
         if ($depth > 64) {
-            throw new CddlException('cbor: nesting too deep');
+            self::malformed('cbor: nesting too deep', $pos);
         }
         self::need($s, $pos, 1);
         $ib = ord($s[$pos++]);
@@ -787,7 +1059,7 @@ pub const R_CBOR: &str = r#"
             case 1:
                 $n = self::readArg($s, $pos, $ai);
                 if ($n < 0) {
-                    throw new CddlException('cbor: negative integer out of range');
+                    self::malformed('cbor: negative integer out of range', $pos);
                 }
                 return new Item('nint', -1 - $n);
             case 2:
@@ -795,7 +1067,7 @@ pub const R_CBOR: &str = r#"
                 $str = self::readString($s, $pos, $major, $ai);
                 if ($major === 3) {
                     if (!mb_check_encoding($str, 'UTF-8')) {
-                        throw new CddlException('cbor: text is not valid UTF-8');
+                        self::malformed('cbor: text is not valid UTF-8', $pos);
                     }
                     return new Item('text', $str);
                 }
@@ -804,7 +1076,7 @@ pub const R_CBOR: &str = r#"
             case 5:
                 $n = $ai === 31 ? -1 : self::readArg($s, $pos, $ai);
                 if ($ai !== 31 && $n < 0) {
-                    throw new CddlException('cbor: too many items');
+                    self::malformed('cbor: too many items', $pos);
                 }
                 $items = [];
                 for ($i = 0; $n < 0 || $i < $n; $i++) {
@@ -852,7 +1124,7 @@ pub const R_CBOR: &str = r#"
                 $pos += 8;
                 return new Item('float', $d, 64);
         }
-        throw new CddlException('cbor: unsupported simple value ' . $ai);
+        self::malformed('cbor: unsupported simple value ' . $ai, $pos);
     }
 
     /** CBOR bytes as an item. */
@@ -861,7 +1133,7 @@ pub const R_CBOR: &str = r#"
         $pos = 0;
         $item = self::dec($s, $pos, 0);
         if ($pos < strlen($s)) {
-            throw new CddlException('cbor: trailing data after the value');
+            self::malformed('cbor: trailing data after the value', $pos);
         }
         return $item;
     }
@@ -886,11 +1158,11 @@ pub const R_JSON: &str = r#"
         }
         $t = $item->v;
         if (preg_match('/\A[A-Za-z0-9_-]*\z/', $t) !== 1 || strlen($t) % 4 === 1) {
-            self::fail($at, 'invalid base64url');
+            self::bad($at, 'invalid base64url', $item, 'base64url text');
         }
         $b = base64_decode(strtr($t, '-_', '+/') . str_repeat('=', (4 - strlen($t) % 4) % 4), true);
         if ($b === false) {
-            self::fail($at, 'invalid base64url');
+            self::bad($at, 'invalid base64url', $item, 'base64url text');
         }
         return $b;
     }
@@ -1015,7 +1287,7 @@ pub const R_JSON: &str = r#"
 
     private static function jerr(string $msg, int $pos): never
     {
-        throw new CddlException('json: ' . $msg . ' at byte ' . ($pos + 1));
+        self::malformed('json: ' . $msg . ' at byte ' . ($pos + 1), $pos);
     }
 
     private static function ws(string $s, int $pos): int
@@ -1124,12 +1396,19 @@ pub const R_JSON: &str = r#"
         return ltrim($out, '0') ?: '0';
     }
 
+    /** A value, with the offset it starts at. */
     private static function dec(string $s, int &$pos, int $depth): Item
+    {
+        $pos = self::ws($s, $pos);
+        $start = $pos;
+        return self::at(self::read($s, $pos, $depth), $start);
+    }
+
+    private static function read(string $s, int &$pos, int $depth): Item
     {
         if ($depth > 64) {
             self::jerr('nesting too deep', $pos);
         }
-        $pos = self::ws($s, $pos);
         $c = $s[$pos] ?? '';
         if ($c === '{') {
             $pairs = [];
@@ -1203,7 +1482,7 @@ pub const R_JSON: &str = r#"
     public static function decode(string $s): Item
     {
         if (!mb_check_encoding($s, 'UTF-8')) {
-            throw new CddlException('json: input is not valid UTF-8');
+            self::malformed('json: input is not valid UTF-8', 0);
         }
         $pos = 0;
         $item = self::dec($s, $pos, 0);

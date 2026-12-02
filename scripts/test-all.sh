@@ -62,8 +62,8 @@
 # schema-fuzz (dgtlrift/cddlc#281) runs scripts/schema-fuzz.py on each schema
 # in CDDLC_EXTERNAL_SCHEMAS (paths separated by `:`; a schema kept outside
 # the repository stays there), with CDDLC_FUZZ_SEED (default: a random one,
-# in the log) and CDDLC_FUZZ_COUNT values per type (default 30), in C++, C#
-# and Python. Each schema's report is copied to the run's logs
+# in the log) and CDDLC_FUZZ_COUNT values per type (default 30), in C++, C#,
+# Python and PHP. Each schema's report is copied to the run's logs
 # (schema-fuzz/fuzz-<name>.report.md and .json). It always runs on this
 # machine, where the schemas are. Asked for by name without the variable, it
 # fuzzes one build-test schema, as a check of the pipeline itself. Either way

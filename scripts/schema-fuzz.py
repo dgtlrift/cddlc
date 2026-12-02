@@ -2,7 +2,7 @@
 """Random round-trip testing against any CDDL schema (dgtlrift/cddlc#281).
 
     scripts/schema-fuzz.py --cddl /path/outside/repo/product.cddl
-        [--include-dir DIR] [--langs cpp,csharp,python] [--types T1,T2]
+        [--include-dir DIR] [--langs cpp,csharp,python,php] [--types T1,T2]
         [--seed N] [--count N] [--work DIR] [--redact]
 
 The schema can be anywhere, including a proprietary one kept outside this
@@ -166,14 +166,17 @@ def validate_many(cddlc, schema, includes, kind, outputs, folder):
 
 # Languages whose reference app builds values with the generated types
 # (`cddlc sample --as LANG`, `refapp fill`): the serializer goes first.
-FILL_LANGS = {"python", "csharp", "cpp"}
+FILL_LANGS = {"python", "csharp", "cpp", "php"}
 
 
 def fill_values(lang, cmd, work):
     """Where a language's values go, how to make them part of its app, and the
-    fill command: Python reads them at run time; C# and C++ compile them in."""
+    fill command: Python and PHP read them at run time; C# and C++ compile them in."""
     if lang == "python":
         values = work / "values.python.py"
+        return values, None, cmd + ["fill", "--values", str(values)]
+    if lang == "php":
+        values = work / "values.php.php"
         return values, None, cmd + ["fill", "--values", str(values)]
     if lang == "csharp":
         refapp = Path(cmd[1]).parent.parent
@@ -481,7 +484,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--cddl", type=Path, required=True)
     p.add_argument("--include-dir", type=Path, action="append", default=[])
-    p.add_argument("--langs", default="cpp,csharp,python")
+    p.add_argument("--langs", default="cpp,csharp,python,php")
     p.add_argument("--types", default="")
     p.add_argument("--seed", type=int, default=None, help="first seed (default: a random one, printed)")
     p.add_argument("--count", type=int, default=50, help="values per type")

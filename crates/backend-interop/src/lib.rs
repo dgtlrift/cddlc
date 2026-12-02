@@ -16,6 +16,7 @@
 ///     csharp/InteropTests.cs
 ///     nodejs/interop.test.ts
 ///     python/test_interop.py
+///     php/InteropTest.php
 use cddlc_codegen::{to_pascal_case, to_snake_case, CodegenOptions, GeneratedFile, IndentWriter};
 use cddlc_ir::{
     AliasDef, ArrayDef, Constraint, EnumDef, EnumVariant, FieldDef, IrModule, LiteralValue,
@@ -40,6 +41,7 @@ pub struct InteropLangs {
     pub go: bool,
     pub java: bool,
     pub lua: bool,
+    pub php: bool,
 }
 
 impl InteropLangs {
@@ -55,6 +57,7 @@ impl InteropLangs {
             go: true,
             java: true,
             lua: true,
+            php: true,
         }
     }
 }
@@ -153,6 +156,12 @@ pub fn generate(
             content: emit_lua_harness(&vectors, name, opts),
         });
     }
+    if langs.php {
+        files.push(GeneratedFile {
+            path: format!("{dir}/php/InteropTest.php"),
+            content: emit_php_harness(&vectors, module, opts),
+        });
+    }
     // The reference applications (dgtlrift/cddlc#163, #164).
     files.extend(refapp::files(
         module,
@@ -162,6 +171,9 @@ pub fn generate(
         langs.python,
         opts,
     ));
+    if langs.php {
+        files.push(refapp::php_file(module, &dir, opts));
+    }
 
     files
 }
@@ -1911,4 +1923,126 @@ fn emit_lua_harness(vectors: &[TestVector], schema: &str, opts: &CodegenOptions)
     w.dedent();
     w.line("end)");
     format!("{}\n", w.finish().trim_end())
+}
+
+// ── PHP harness ───────────────────────────────────────────────────────────────
+
+/// PHP: copy into the generated package's `tests/` and run PHPUnit. Each
+/// test decodes a vector, checks its primitive members, and re-encodes it to
+/// the same bytes.
+fn emit_php_harness(vectors: &[TestVector], module: &IrModule, opts: &CodegenOptions) -> String {
+    use backend_php::{
+        class_names, is_backed_enum, php_bytes, php_case, php_float, php_int, php_namespace,
+        php_prop, php_str,
+    };
+    let schema = module.name.as_str();
+    let ns = php_namespace(schema, opts.namespace.as_deref());
+    let classes = class_names(module);
+    let mut w = IndentWriter::new(4);
+    let mut out = String::from("<?php\n\n");
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "// interop test harness (PHP)\n// Copy into the generated package (`{schema}-cbor/tests/`) and run vendor/bin/phpunit.\n\ndeclare(strict_types=1);\n\nnamespace {ns}\\Tests;\n\nuse PHPUnit\\Framework\\TestCase;\n\n"
+    ));
+    w.line("final class InteropTest extends TestCase");
+    w.line("{");
+    w.indent();
+    let mut used = std::collections::HashSet::new();
+    let mut first = true;
+    for v in vectors {
+        let Some(class) = classes.get(&v.cddl_name) else {
+            continue;
+        };
+        let c = format!("\\{ns}\\{class}");
+        let base: String = format!("test {} {}", class, v.description)
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .enumerate()
+            .map(|(i, p)| {
+                if i == 0 {
+                    p.to_owned()
+                } else {
+                    to_pascal_case(p)
+                }
+            })
+            .collect();
+        let mut name = base.clone();
+        let mut i = 2;
+        while !used.insert(name.clone()) {
+            name = format!("{base}{i}");
+            i += 1;
+        }
+        if !first {
+            w.blank();
+        }
+        first = false;
+        let hex = v.cbor_hex();
+        w.line(&format!("public function {name}(): void"));
+        w.line("{");
+        w.indent();
+        w.line(&format!("$got = {c}::decode(hex2bin('{hex}'));"));
+        let backed =
+            matches!(module.get(&v.cddl_name), Some(TypeDef::Enum(e)) if is_backed_enum(e));
+        for f in &v.fields {
+            // An alias vector's one value is the alias itself.
+            let target = if v.shape == VectorShape::Alias {
+                "$got".to_owned()
+            } else {
+                format!("$got->{}", php_prop(&f.name))
+            };
+            match &f.value {
+                FieldVal::Enum { kind, .. } if v.shape == VectorShape::Enum => {
+                    if backed {
+                        w.line(&format!(
+                            "$this->assertSame({}, $got->name);",
+                            php_str(&php_case(kind))
+                        ))
+                    } else {
+                        w.line(&format!(
+                            "$this->assertSame({}, $got->kind);",
+                            php_str(kind)
+                        ))
+                    }
+                }
+                FieldVal::Enum { .. } | FieldVal::Null | FieldVal::Item(_) => {}
+                FieldVal::Uint(n) => w.line(&format!(
+                    "$this->assertSame({}, {target});",
+                    php_int(*n as i128)
+                )),
+                FieldVal::Int(n) => w.line(&format!(
+                    "$this->assertSame({}, {target});",
+                    php_int(*n as i128)
+                )),
+                FieldVal::Bool(b) => w.line(&format!("$this->assertSame({b}, {target});")),
+                FieldVal::Text(t) => {
+                    w.line(&format!("$this->assertSame({}, {target});", php_str(t)))
+                }
+                FieldVal::Bytes(b) => {
+                    w.line(&format!("$this->assertSame({}, {target});", php_bytes(b)))
+                }
+                FieldVal::Float { value, .. } => w.line(&format!(
+                    "$this->assertEqualsWithDelta({}, {target}, 1e-4);",
+                    php_float(*value)
+                )),
+            }
+        }
+        w.line(&format!(
+            "$this->assertSame('{hex}', bin2hex({c}::encode($got)));"
+        ));
+        w.dedent();
+        w.line("}");
+    }
+    if first {
+        w.line("public function testNoVectors(): void");
+        w.line("{");
+        w.line("    $this->addToAssertionCount(1);");
+        w.line("}");
+    }
+    w.dedent();
+    w.line("}");
+    out.push_str(&w.finish());
+    out
 }

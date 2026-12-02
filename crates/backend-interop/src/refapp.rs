@@ -730,3 +730,260 @@ fn csharp_project(pkg: &str, opts: &CodegenOptions) -> String {
 "#
     )
 }
+
+// ── PHP ───────────────────────────────────────────────────────────────────────
+
+/// The PHP application: `<dir>/php/refapp.php`, run from the generated
+/// package's directory (it loads `vendor/autoload.php` beside it; `composer
+/// dump-autoload` makes one without fetching anything).
+pub fn php_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/php/refapp.php"),
+        content: php_app(module, opts),
+    }
+}
+
+fn php_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    let ns = backend_php::php_namespace(&module.name, opts.namespace.as_deref());
+    let classes = backend_php::class_names(module);
+    let mut s = String::from("#!/usr/bin/env php\n<?php\n\n");
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "// Reference application (PHP): decodes, re-encodes and reports (docs/interop.md).\n\n",
+    );
+    s.push_str("declare(strict_types=1);\n\n");
+    s.push_str(&format!("namespace {ns}\\RefApp;\n\n"));
+    s.push_str(&format!("use {ns}\\Runtime as Rt;\n\n"));
+    s.push_str("require __DIR__ . '/vendor/autoload.php';\n\n");
+    s.push_str("const TYPES = [\n");
+    for t in types(module) {
+        if let Some(c) = classes.get(&t) {
+            s.push_str(&format!(
+                "    {} => \\{ns}\\{c}::class,\n",
+                backend_php::php_str(&t)
+            ));
+        }
+    }
+    s.push_str("];\n");
+    s.push_str(PHP_MAIN);
+    s
+}
+
+const PHP_MAIN: &str = r#"
+const USAGE = 'usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]'
+    . ' | batch --type T --in ITEMS.hex [--report FILE] | fill --values VALUES.php [--type T] [--report FILE]';
+
+function json(array $r): string
+{
+    return json_encode($r, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+}
+
+/** The report's `error`: the message, and for a decode error where and why (dgtlrift/cddlc#164). */
+function error_of(\Throwable $e, string $prefix = ''): array
+{
+    $error = ['message' => $prefix . (new \ReflectionClass($e))->getShortName() . ': ' . $e->getMessage()];
+    if ($e instanceof Rt\CddlException) {
+        $error['path'] = $e->path;
+        foreach (['offset', 'found', 'expected'] as $k) {
+            if ($e->$k !== null) {
+                $error[$k] = $e->$k;
+            }
+        }
+        if ($e->attempts) {
+            $error['attempts'] = $e->attempts;
+        }
+    }
+    return $error;
+}
+
+/** Decodes one item and encodes it again: [report, exit code, bytes or null]. */
+function one(string $kind, string $cmd, string $data): array
+{
+    $class = TYPES[$kind];
+    $report = ['language' => 'php', 'type' => $kind, 'command' => $cmd, 'input' => bin2hex($data)];
+    try {
+        $value = $class::decode($data);
+    } catch (\Throwable $e) {
+        $constraint = $e instanceof Rt\CddlException && $e->constraint;
+        $report['outcome'] = $constraint ? 'constraint-violation' : 'decode-error';
+        $report['error'] = error_of($e);
+        return [$report, 1, null];
+    }
+    try {
+        $encoded = $class::encode($value);
+    } catch (\Throwable $e) {
+        $report['outcome'] = 'crash';
+        $report['error'] = error_of($e, 'encode: ');
+        return [$report, 3, null];
+    }
+    $report['output'] = bin2hex($encoded);
+    $report['outcome'] = $encoded === $data ? 'ok' : 'mismatch';
+    return [$report, $report['outcome'] === 'mismatch' && $cmd === 'roundtrip' ? 1 : 0, $encoded];
+}
+
+/**
+ * Whether two values are the same: classes and their public properties,
+ * arrays by key, floats by their bits, items by their encoding with maps in
+ * key order.
+ */
+function same(mixed $a, mixed $b): bool
+{
+    if ($a instanceof Rt\Item || $b instanceof Rt\Item) {
+        return $a instanceof Rt\Item && $b instanceof Rt\Item
+            && Rt\R::encode(Rt\R::canonical($a)) === Rt\R::encode(Rt\R::canonical($b));
+    }
+    if (is_float($a) && is_float($b)) {
+        return pack('E', $a) === pack('E', $b) || (is_nan($a) && is_nan($b));
+    }
+    if (is_object($a) && is_object($b)) {
+        if ($a::class !== $b::class) {
+            return false;
+        }
+        if ($a instanceof \UnitEnum) {
+            return $a === $b;
+        }
+        return same(get_object_vars($a), get_object_vars($b));
+    }
+    if (is_array($a) && is_array($b)) {
+        if (count($a) !== count($b)) {
+            return false;
+        }
+        foreach ($a as $k => $x) {
+            if (!array_key_exists($k, $b) || !same($x, $b[$k])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return $a === $b;
+}
+
+/**
+ * Values built with the generated classes (`cddlc sample --as php`): each
+ * encoded, decoded again, and compared with the value it was built as
+ * (dgtlrift/cddlc#281). One report per value.
+ */
+function fill(string $valuesPath, ?string $only, ?string $reportPath): int
+{
+    $values = require $valuesPath;
+    $lines = [];
+    $code = 0;
+    foreach ($values as $kind => $made) {
+        if (($only !== null && $kind !== $only) || !isset(TYPES[$kind])) {
+            continue;
+        }
+        $class = TYPES[$kind];
+        foreach ($made as [$seed, $make]) {
+            $report = ['language' => 'php', 'type' => $kind, 'command' => 'fill', 'seed' => $seed];
+            try {
+                $value = $make();
+                $encoded = $class::encode($value);
+            } catch (\Throwable $e) {
+                $report['outcome'] = 'encode-error';
+                $report['error'] = error_of($e);
+                $code = max($code, 3);
+                $lines[] = json($report);
+                continue;
+            }
+            $report['output'] = bin2hex($encoded);
+            try {
+                $back = $class::decode($encoded);
+            } catch (\Throwable $e) {
+                $report['outcome'] = 'decode-error';
+                $report['error'] = error_of($e);
+                $code = max($code, 1);
+                $lines[] = json($report);
+                continue;
+            }
+            if (same($value, $back)) {
+                $report['outcome'] = 'ok';
+            } else {
+                $report['outcome'] = 'changed';
+                $report['error'] = [
+                    'message' => substr('built ' . var_export($value, true), 0, 2000),
+                    'decoded' => substr(var_export($back, true), 0, 2000),
+                ];
+                $code = max($code, 1);
+            }
+            $lines[] = json($report);
+        }
+    }
+    write(implode("\n", $lines), $reportPath);
+    return $code;
+}
+
+function write(string $text, ?string $reportPath): void
+{
+    if ($reportPath !== null) {
+        file_put_contents($reportPath, $text);
+    } else {
+        echo $text, "\n";
+    }
+}
+
+function run(string $cmd, array $args): int
+{
+    $kind = $args['--type'] ?? null;
+    $path = $args['--in'] ?? null;
+    $reportPath = $args['--report'] ?? null;
+    if ($cmd === 'fill') {
+        if (!isset($args['--values'])) {
+            fwrite(STDERR, "refapp: fill needs --values <file from cddlc sample --as php>\n");
+            return 2;
+        }
+        return fill($args['--values'], $kind, $reportPath);
+    }
+    if ($kind === null || !isset(TYPES[$kind]) || $path === null) {
+        fwrite(STDERR, "refapp: --type <one of `refapp types`> and --in <file> are required\n");
+        return 2;
+    }
+    if ($cmd === 'batch') {
+        // One item per line, in hex; one report per line, with its index
+        // (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+        $lines = [];
+        $code = 0;
+        $items = preg_split('/\s+/', trim((string) file_get_contents($path)), -1, PREG_SPLIT_NO_EMPTY);
+        foreach ($items as $index => $line) {
+            [$report, $c] = one($kind, 'decode', (string) hex2bin($line));
+            $report['index'] = $index;
+            $lines[] = json($report);
+            $code = max($code, $c);
+        }
+        write(implode("\n", $lines), $reportPath);
+        return $code;
+    }
+    [$report, $code, $encoded] = one($kind, $cmd, (string) file_get_contents($path));
+    if (isset($args['--out']) && $encoded !== null) {
+        file_put_contents($args['--out'], $encoded);
+    }
+    write(json($report), $reportPath);
+    return $code;
+}
+
+function main(array $argv): int
+{
+    if (count($argv) < 2 || !in_array($argv[1], ['types', 'decode', 'roundtrip', 'batch', 'fill'], true)) {
+        fwrite(STDERR, USAGE . "\n");
+        return 2;
+    }
+    if ($argv[1] === 'types') {
+        echo implode("\n", array_keys(TYPES)), "\n";
+        return 0;
+    }
+    $rest = array_slice($argv, 2);
+    if (count($rest) % 2 !== 0) {
+        fwrite(STDERR, "refapp: options take a value\n");
+        return 2;
+    }
+    $args = [];
+    for ($i = 0; $i < count($rest); $i += 2) {
+        $args[$rest[$i]] = $rest[$i + 1];
+    }
+    return run($argv[1], $args);
+}
+
+exit(main($argv));
+"#;
