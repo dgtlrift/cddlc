@@ -197,7 +197,8 @@ Every test in every harness follows the same three-step pattern:
 1. **Decode** the `cbor_hex` bytes using the generated decoder.
 2. **Assert fields** match the values listed in `vectors.json`.
 3. **Re-encode** the decoded value and assert the output bytes are
-   byte-for-byte identical to the original hex.
+   byte-for-byte identical to the original hex. The C++ harness doesn't do
+   this step; the reference-application matrix (below) checks C++'s bytes.
 
 This catches:
 
@@ -213,3 +214,18 @@ Re-run the same `cddlc` command.  The vectors are derived deterministically
 from the schema, so regenerating replaces all files in `<schema>-interop/`
 with values consistent with the new schema.  All harnesses will then test
 against the updated expected bytes.
+
+## Reference applications and the matrix (C++, C#, Python)
+
+For C++, C# and Python, `--interop` also writes a reference application: a CLI
+over the generated library, with the same interface in each language
+(`refapp decode --type T --in x.cbor`). It decodes, encodes again and writes a
+JSON report. A decode error in the report gives the path from the root, the
+byte offset, the item found and what was expected.
+
+`scripts/refapp-matrix.py SCHEMA.cddl` builds the three apps. Each app decodes
+and re-encodes `cddlc sample`'s value of every type, and the other two decode
+each app's bytes. Across the build-test schemas, all three agree byte for byte.
+
+The interface, the report and each language's decode-error API are in
+[`interop.md`](interop.md).

@@ -80,9 +80,25 @@ integer key in a map or an index in an array:
 ```
 
 The C++, C# and Python apps give every field (dgtlrift/cddlc#164), and for the
-same input they agree on the path, offset and item found. `expected` is a
+same input they agree on the path, offset and item found. Truncated bytes are
+an exception: C# and Python report `well-formed CBOR`, while C++ (nanocbor)
+reports the item it read so far. `expected` is a
 type's CDDL text (`uint`) in C++ and C#, and words (`an unsigned integer`) in
 Python.
+
+## Decode errors in the generated libraries
+
+The apps report what each language's generated library gives (dgtlrift/cddlc#164):
+
+| Language | Decode | On failure |
+|---|---|---|
+| Python | `T.decode(data)` | raises `DecodeError` (a `ValueError`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
+| C# | `T.FromCbor(data)` | throws `CborDecodeException` (a `CborContentException`): `Path`, `Offset`, `Found`, `Expected`, `Constraint`, `Attempts` |
+| C++ | `decode_bytes(data, len, value, cb, ctx, &error)` | returns -1 and fills `DecodeError`: `path`, `offset` (`has_offset`), `found`, `expected`, `constraint`, `attempts`, `message()` |
+
+Each language's README has the details. In C++, `CDDLC_NO_DECODE_ERRORS` leaves the
+path out, for targets without `thread_local` storage. The other languages give
+the message their decoder gives.
 
 ## The matrix
 
