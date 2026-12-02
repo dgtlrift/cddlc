@@ -43,3 +43,19 @@ fn an_all_valued_recursive_choice_is_filled() {
     let g = generate("t = { * tstr => v }\nv = a / b\na = { x: v }\nb = { y: v }");
     assert!(g.contains("V::make_A(Box<A>("), "{g}");
 }
+
+#[test]
+fn a_member_defaults_to_a_value_its_constraints_allow() {
+    let g = generate("block = [number: (uint .gt 1), name: tstr .size 3]");
+    assert!(g.contains("uint64_t number{2u};"), "{g}");
+    assert!(g.contains("std::string_view name{\"aaa\"};"), "{g}");
+}
+
+#[test]
+fn an_any_variant_defaults_to_null() {
+    let g = generate("e = any / bstr\nr = { x: e }");
+    assert!(
+        g.contains("Variant value{std::in_place_type<std::string_view>, \"\\xf6\", 1};"),
+        "{g}"
+    );
+}

@@ -182,9 +182,12 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         w.line("=> Convert.ToBase64String(data).Replace('+', '-').Replace('/', '_').TrimEnd('=');");
         w.dedent();
         w.blank();
-        w.line("public static byte[] Decode(string s)");
+        w.line("public static byte[] Decode(string? s)");
         w.line("{");
         w.indent();
+        // Not a string (a JSON null): a JSON error, so a choice tries its
+        // next alternative.
+        w.line("if (s is null) throw new JsonException(\"expected base64url text\");");
         w.line("s = s.Replace('-', '+').Replace('_', '/');");
         w.line("switch (s.Length % 4) { case 2: s += \"==\"; break; case 3: s += \"=\"; break; }");
         w.line("return Convert.FromBase64String(s);");
@@ -1420,14 +1423,14 @@ thread_local! {
     static NULLABLE_TYPES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
 
-/// Whether `name`'s values include null: an alias of `null` (through
-/// aliases), or an enum with a `nil` variant.
+/// Whether `name`'s values include null: an alias of `null` or `any` (through
+/// aliases), or an enum with a `nil` or `any` variant.
 fn accepts_null(name: &str, module: &IrModule) -> bool {
     let mut n = name;
     for _ in 0..16 {
         match module.get(n) {
             Some(TypeDef::Alias(a)) => match &a.ty {
-                TypeRef::Primitive(Primitive::Null) => return true,
+                TypeRef::Primitive(Primitive::Null | Primitive::Any) => return true,
                 TypeRef::Named(next) => n = next.as_str(),
                 _ => return false,
             },
@@ -1435,7 +1438,7 @@ fn accepts_null(name: &str, module: &IrModule) -> bool {
                 return e
                     .variants
                     .iter()
-                    .any(|v| matches!(v.ty, TypeRef::Primitive(Primitive::Null)))
+                    .any(|v| matches!(v.ty, TypeRef::Primitive(Primitive::Null | Primitive::Any)))
             }
             _ => return false,
         }
