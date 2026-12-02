@@ -256,13 +256,15 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("{");
     w.indent();
     w.line("public string FieldName { get; }");
+    w.line("/// <summary>What the value broke: <c>value must be &lt;= 5</c>.</summary>");
+    w.line("public string Description { get; }");
     w.line(&format!(
         "public {exc_name}(string fieldName, string message)"
     ));
     w.indent();
     w.line(": base($\"Validation failed for '{fieldName}': {message}\")");
     w.dedent();
-    w.line("=> FieldName = fieldName;");
+    w.line("{ FieldName = fieldName; Description = message; }");
     w.dedent();
     w.line("}");
     w.blank();
@@ -296,6 +298,14 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     if opts.is_json() {
         emit_json_helpers(&mut w);
     } else {
+        for l in CS_DECODE_ERROR.lines() {
+            if l.is_empty() {
+                w.blank();
+            } else {
+                w.line(l);
+            }
+        }
+        w.blank();
         emit_cbor_helpers(&mut w);
     }
 
@@ -587,6 +597,16 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
     w.line("}");
     w.blank();
 
+    // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+
+    w.line(&format!(
+
+        "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+
+    ));
+
+    w.blank();
+
     w.line(&format!(
         "public static {type_name} Decode(CborReader reader)"
     ));
@@ -633,6 +653,7 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
             }
             w.line("{");
             w.indent();
+            cs_enter(w, "$\"[{read}]\"", &f.ty);
             emit_cs_decode_field(
                 w,
                 &f.ty,
@@ -642,14 +663,16 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
                 &f.occurrence,
                 opts,
             );
+            cs_leave(w);
             w.line("read++;");
             w.dedent();
             w.line("}");
         } else {
             w.line(&format!(
-                "if (!More()) throw new CborContentException({:?});",
-                format!("{type_name}: missing item '{}'", f.name)
+                "if (!More()) throw Cddl_.Fail({:?});",
+                format!("item '{}' ({type_name})", f.name)
             ));
+            cs_enter(w, "$\"[{read}]\"", &f.ty);
             emit_cs_decode_field(
                 w,
                 &f.ty,
@@ -659,12 +682,13 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
                 &f.occurrence,
                 opts,
             );
+            cs_leave(w);
             w.line("read++;");
         }
     }
     w.line(&format!(
-        "if (More()) throw new CborContentException({:?});",
-        format!("{type_name}: too many items")
+        "if (More()) throw Cddl_.Fail({:?});",
+        format!("no more items ({type_name})")
     ));
     w.line("reader.ReadEndArray();");
     w.line(&format!("return new {type_name}"));
@@ -754,6 +778,16 @@ fn emit_record_cbor_repeated(
     w.line("}");
     w.blank();
 
+    // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+
+    w.line(&format!(
+
+        "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+
+    ));
+
+    w.blank();
+
     w.line(&format!(
         "public static {type_name} Decode(CborReader reader)"
     ));
@@ -780,20 +814,27 @@ fn emit_record_cbor_repeated(
     w.line("while (probe.PeekState() != CborReaderState.EndArray) { probe.SkipValue(); count++; }");
     w.line("reader = new CborReader(encoded, reader.ConformanceMode);");
     w.line(&format!(
-        "if (count < {fixed}) throw new CborContentException({:?});",
-        format!("{type_name}: too few items")
+        "if (count < {fixed}) throw Cddl_.Fail({:?});",
+        format!("at least {fixed} items ({type_name})")
     ));
     w.line(&format!("int reps = count - {fixed};"));
     emit_cs_repeat_check(w, type_name, rf, "reps", "CborContentException");
     w.line("reader.ReadStartArray();");
+    w.line("int read = 0;");
     for f in &s.fields {
         let local = cs_local(&f.name);
         if f.occurrence.is_repeated() {
-            w.line(&format!(
-                "for (int k = 0; k < reps; k++) {local}.Add({});",
-                cs_decode_expr(&f.ty, opts)
-            ));
+            w.line("for (int k = 0; k < reps; k++)");
+            w.line("{");
+            w.indent();
+            cs_enter(w, "$\"[{read}]\"", &f.ty);
+            w.line(&format!("{local}.Add({});", cs_decode_expr(&f.ty, opts)));
+            cs_leave(w);
+            w.line("read++;");
+            w.dedent();
+            w.line("}");
         } else {
+            cs_enter(w, "$\"[{read}]\"", &f.ty);
             emit_cs_decode_field(
                 w,
                 &f.ty,
@@ -803,6 +844,8 @@ fn emit_record_cbor_repeated(
                 &f.occurrence,
                 opts,
             );
+            cs_leave(w);
+            w.line("read++;");
         }
     }
     w.line("reader.ReadEndArray();");
@@ -1219,6 +1262,16 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         return;
     }
 
+    // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+
+    w.line(&format!(
+
+        "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+
+    ));
+
+    w.blank();
+
     w.line(&format!(
         "public static {type_name} Decode(CborReader reader)"
     ));
@@ -1294,6 +1347,11 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
             cddlc_ir::FieldKey::Uint(n) => w.line(&format!("case {}L:", (*n).min(i64::MAX as u64))),
         }
         w.indent();
+        cs_enter(
+            w,
+            &format!("{:?}", cddlc_codegen::path_step(&f.key, false)),
+            &f.ty,
+        );
         emit_cs_decode_field(
             w,
             &f.ty,
@@ -1303,6 +1361,7 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
             &f.occurrence,
             opts,
         );
+        cs_leave(w);
         if let Some(i) = required.iter().position(|r| std::ptr::eq(*r, f)) {
             w.line(&format!("have{i} = true;"));
         }
@@ -1317,20 +1376,35 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         Some(r) if typed_rest.is_some() => {
             w.line(&format!(
                 "static {} DecodeKey(CborReader reader) => {};",
-                rest_key_cs(r, opts), cs_decode_expr(&r.key_ty, opts)
+                rest_key_cs(r, opts),
+                cs_decode_expr(&r.key_ty, opts)
             ));
+            cs_enter(w, "Cddl_.Seg(key)", &r.val_ty);
             w.line(&format!(
                 "rest[DecodeKey(new CborReader(keyBytes, reader.ConformanceMode))] = {};",
                 cs_decode_expr(&r.val_ty, opts)
             ));
+            cs_leave(w);
         }
-        Some(r) if int_keys => w.line(&format!(
-            "if (key is string textKey) rest[textKey] = {}; else throw new CborContentException($\"{}: unknown member {{key}}\");",
-            cs_decode_expr(&r.val_ty, opts), to_pascal_case(&s.name)
-        )),
-        Some(r) => w.line(&format!("rest[key] = {};", cs_decode_expr(&r.val_ty, opts))),
+        Some(r) if int_keys => {
+            cs_enter(w, "Cddl_.Seg(key)", &r.val_ty);
+            w.line(&format!(
+                "if (key is string textKey) rest[textKey] = {}; else throw Cddl_.Fail({:?});",
+                cs_decode_expr(&r.val_ty, opts),
+                format!("no other members ({})", to_pascal_case(&s.name))
+            ));
+            cs_leave(w);
+        }
+        Some(r) => {
+            cs_enter(w, "Cddl_.Seg(key)", &r.val_ty);
+            w.line(&format!("rest[key] = {};", cs_decode_expr(&r.val_ty, opts)));
+            cs_leave(w);
+        }
         // A map has only the members its schema gives it (dgtlrift/cddlc#102).
-        None => w.line(&format!("throw new CborContentException($\"{}: unknown member {{key}}\");", to_pascal_case(&s.name))),
+        None => w.line(&format!(
+            "throw Cddl_.Fail({:?}, Cddl_.Seg(key));",
+            format!("no other members ({})", to_pascal_case(&s.name))
+        )),
     }
     w.line("break;");
     w.dedent();
@@ -1342,8 +1416,11 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     w.line("reader.ReadEndMap();");
     for (i, f) in required.iter().enumerate() {
         w.line(&format!(
-            "if (!have{i}) throw new CborContentException(\"{type_name}: missing member {}\");",
-            f.name
+            "if (!have{i}) throw Cddl_.Fail({:?});",
+            format!(
+                "member '{}' ({type_name})",
+                cddlc_codegen::field_key_json(&f.key)
+            )
         ));
     }
     w.blank();
@@ -1457,6 +1534,11 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, ns: &str, opts: &CodegenOptions)
     w.blank();
 
     // Decode: the first variant, in the CDDL's order, that the item matches.
+    // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+    w.line(&format!(
+        "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+    ));
+    w.blank();
     w.line(&format!(
         "public static {type_name} Decode(CborReader reader)"
     ));
@@ -1469,7 +1551,15 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, ns: &str, opts: &CodegenOptions)
             tag.0
         ));
     }
-    w.line(&format!("return ({type_name})Cddl_.Choice(reader,"));
+    let choice: Vec<String> = e
+        .variants
+        .iter()
+        .map(cddlc_codegen::cddl_variant_text)
+        .collect();
+    w.line(&format!(
+        "return ({type_name})Cddl_.Choice(reader, {:?},",
+        choice.join(" / ")
+    ));
     w.indent();
     let n = e.variants.len();
     for (i, v) in e.variants.iter().enumerate() {
@@ -2001,6 +2091,16 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, rec: &StructDef, opts: &C
         w.line("}");
         w.blank();
 
+        // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+
+        w.line(&format!(
+
+            "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+
+        ));
+
+        w.blank();
+
         w.line(&format!(
             "public static {type_name} Decode(CborReader reader)"
         ));
@@ -2016,7 +2116,7 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, rec: &StructDef, opts: &C
         w.line(&format!("var result = new {type_name}();"));
         w.line("var length = reader.ReadStartArray();");
         w.line(&format!(
-            "if (length is int n && n % {width} != 0) throw new CborContentException(\"{type_name}: a partial group\");"
+            "if (length is int n && n % {width} != 0) throw Cddl_.Fail(\"whole groups of {width} items ({type_name})\");"
         ));
         w.line("var count  = length ?? int.MaxValue;");
         w.line(&format!("for (int i = 0; i < count; i += {width})"));
@@ -2028,6 +2128,18 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, rec: &StructDef, opts: &C
             let local = format!("m_{}", to_snake_case(&f.name));
             let def = cs_default_value(&f.ty, &Occurrence::Required, opts);
             w.line(&format!("{ty} {local} = {def};"));
+            cs_enter(
+                w,
+                &format!(
+                    "$\"[{{i + {j}}}]\"",
+                    j = rec
+                        .fields
+                        .iter()
+                        .position(|g| std::ptr::eq(g, f))
+                        .unwrap_or(0)
+                ),
+                &f.ty,
+            );
             emit_cs_decode_field(
                 w,
                 &f.ty,
@@ -2037,6 +2149,7 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, rec: &StructDef, opts: &C
                 &Occurrence::Required,
                 opts,
             );
+            cs_leave(w);
         }
         w.line(&format!("result.Items.Add(new {elem_ty}"));
         w.line("{");
@@ -2137,6 +2250,11 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
         w.blank();
 
         // Decode
+        // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+        w.line(&format!(
+            "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+        ));
+        w.blank();
         w.line(&format!(
             "public static {type_name} Decode(CborReader reader)"
         ));
@@ -2157,7 +2275,9 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
         w.indent();
         w.line("if (length == null && reader.PeekState() == CborReaderState.EndArray) break;");
         let decode_expr = cs_decode_expr(&a.element, opts);
+        cs_enter(w, "$\"[{i}]\"", &a.element);
         w.line(&format!("result.Items.Add({decode_expr});"));
+        cs_leave(w);
         w.dedent();
         w.line("}");
         w.line("reader.ReadEndArray();");
@@ -2270,6 +2390,16 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         w.line("}");
         w.blank();
 
+        // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+
+        w.line(&format!(
+
+            "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+
+        ));
+
+        w.blank();
+
         w.line(&format!(
             "public static {type_name} Decode(CborReader reader)"
         ));
@@ -2288,8 +2418,10 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         w.line("{");
         w.indent();
         w.line(&format!("var key = {};", cs_decode_expr(&m.key_ty, opts)));
+        cs_enter(w, "Cddl_.Seg(key!)", &m.val_ty);
         w.line(&format!("var value = {};", cs_decode_expr(&m.val_ty, opts)));
-        w.line("if (!result.Entries.TryAdd(key, value)) throw new CborContentException(\"Duplicate map key\");");
+        w.line("if (!result.Entries.TryAdd(key, value)) throw Cddl_.Fail(\"no duplicate keys\");");
+        cs_leave(w);
         w.dedent();
         w.line("}");
         w.line("reader.ReadEndMap();");
@@ -2361,6 +2493,11 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
             emit_cs_encode_value(w, &a.ty, "this.Value", &Occurrence::Required, opts);
             w.dedent();
             w.line("}");
+            w.blank();
+            // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+            w.line(&format!(
+                "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+            ));
             w.blank();
             w.line(&format!(
                 "public static {type_name} Decode(CborReader reader)"
@@ -2444,6 +2581,16 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
         emit_cs_encode_value(w, &a.ty, "this._value", &Occurrence::Required, opts);
         w.dedent();
         w.line("}");
+        w.blank();
+
+        // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
+
+        w.line(&format!(
+
+            "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+
+        ));
+
         w.blank();
 
         w.line(&format!(
@@ -2641,6 +2788,41 @@ fn cs_encode_call(p: &Primitive, expr: &str, opts: &CodegenOptions) -> String {
     }
 }
 
+/// The error a generated `FromCbor` throws (dgtlrift/cddlc#164).
+const CS_DECODE_ERROR: &str = r#"/// <summary>
+/// Why a value didn't decode (dgtlrift/cddlc#164): where (<see cref="Path"/> from
+/// the root, <c>$.steps[1].ok</c>; <see cref="Offset"/>, the item's byte offset),
+/// the item <see cref="Found"/> there (diagnostic notation) and what was
+/// <see cref="Expected"/>. <see cref="Constraint"/>: the item was the right type,
+/// but broke a control (<c>.le</c>, <c>.size</c>, ...). <see cref="Attempts"/>:
+/// for a choice, why each alternative didn't decode.
+/// </summary>
+public sealed class CborDecodeException : CborContentException
+{
+    public string Path { get; }
+    public string Expected { get; }
+    public string? Found { get; internal set; }
+    public int? Offset { get; internal set; }
+    public bool Constraint { get; }
+    public IReadOnlyList<string> Attempts { get; }
+    internal IReadOnlyList<string> Steps { get; }
+
+    internal CborDecodeException(IReadOnlyList<string> steps, string expected, bool constraint = false,
+                                 IReadOnlyList<string>? attempts = null, Exception? inner = null)
+        : base(expected, inner)
+    {
+        Steps = steps;
+        Path = "$" + string.Concat(steps);
+        Expected = expected;
+        Constraint = constraint;
+        Attempts = attempts ?? Array.Empty<string>();
+    }
+
+    public override string Message =>
+        $"{Path}: {(Constraint ? Expected : "expected " + Expected)}{(Found is null ? "" : ", found " + Found)}";
+}
+"#;
+
 /// Helpers the generated CBOR code calls: reading a null or undefined as a
 /// value, a tagged value, and an inline choice (each alternative is tried on
 /// the encoded item in turn).
@@ -2679,21 +2861,178 @@ fn emit_cbor_helpers(w: &mut IndentWriter) {
         "        return read(reader);",
         "    }",
         "",
-        "    public static object Choice(CborReader reader, params Func<CborReader, object?>[] alternatives)",
+        "    /// <summary>The first alternative the item decodes as; <paramref name=\"choice\"/>: the",
+        "    /// alternatives as CDDL writes them (<c>circle / result</c>), for the error.</summary>",
+        "    public static object Choice(CborReader reader, string choice, params Func<CborReader, object?>[] alternatives)",
         "    {",
         "        var encoded = reader.ReadEncodedValue();",
-        "        foreach (var alternative in alternatives)",
+        "        var names = choice.Split(\" / \");",
+        "        var depth = Steps.Count;",
+        "        var attempts = new List<string>();",
+        "        for (int i = 0; i < alternatives.Length; i++)",
         "        {",
+        "            var name = i < names.Length ? names[i] : $\"#{i}\";",
         "            try",
         "            {",
         "                var r = new CborReader(encoded);",
-        "                var value = alternative(r);",
+        "                var value = alternative(alternatives[i], r);",
         "                if (r.BytesRemaining == 0) return value!;",
+        "                attempts.Add($\"{name}: bytes left over\");",
         "            }",
-        "            catch (Exception e) when (e is CborContentException or InvalidOperationException",
-        "                                      or OverflowException or FormatException or CborValidationException) { }",
+        "            catch (Exception e) when (IsDecodeError(e))",
+        "            {",
+        "                // Found: located in the item, from the choice's own depth.",
+        "                var x = Explain(e, name);",
+        "                if (x.Found is null && Locate(encoded, x.Steps.Skip(depth).ToList()) is int at)",
+        "                    x.Found = Diag(encoded, at);",
+        "                attempts.Add($\"{name}: {x.Message}\");",
+        "            }",
+        "            Steps.RemoveRange(depth, Steps.Count - depth);",
+        "            Expects.RemoveRange(depth, Expects.Count - depth);",
         "        }",
-        "        throw new CborContentException(\"The value is none of the choice's alternatives\");",
+        "        throw new CborDecodeException(Steps.ToArray(), \"one of \" + choice, false, attempts);",
+        "    }",
+        "",
+        "    static object? alternative(Func<CborReader, object?> f, CborReader r) => f(r);",
+        "",
+        "    // ── Decode errors (dgtlrift/cddlc#164) ──",
+        "    // The path to the item being decoded: each member or item adds its step",
+        "    // and the type it expects, and removes them when done; an error leaves",
+        "    // them, so they say where it happened.",
+        "    [ThreadStatic] static List<string>? steps;",
+        "    [ThreadStatic] static List<string>? expects;",
+        "    static List<string> Steps => steps ??= new();",
+        "    static List<string> Expects => expects ??= new();",
+        "",
+        "    public static void Enter(string step, string expected) { Steps.Add(step); Expects.Add(expected); }",
+        "    public static void Leave() { Steps.RemoveAt(Steps.Count - 1); Expects.RemoveAt(Expects.Count - 1); }",
+        "",
+        "    /// <summary>A map key as a step of a path: <c>.name</c>, <c>[1]</c> or <c>[\"a b\"]</c>.</summary>",
+        "    public static string Seg(object key) => key switch",
+        "    {",
+        "        string s when System.Text.RegularExpressions.Regex.IsMatch(s, @\"\\A[A-Za-z_][A-Za-z0-9_-]*\\z\") => \".\" + s,",
+        "        string s => \"[\\\"\" + s.Replace(\"\\\\\", \"\\\\\\\\\").Replace(\"\\\"\", \"\\\\\\\"\") + \"\\\"]\",",
+        "        _ => $\"[{key}]\",",
+        "    };",
+        "",
+        "    /// <summary>An error at the current path (or a step below it).</summary>",
+        "    public static CborDecodeException Fail(string expected, string? step = null) =>",
+        "        new(step is null ? Steps.ToArray() : Steps.Append(step).ToArray(), expected);",
+        "",
+        "    static bool IsDecodeError(Exception e) => e is CborContentException or InvalidOperationException",
+        "        or OverflowException or FormatException or CborValidationException;",
+        "",
+        "    /// <summary>The error as a CborDecodeException at the current path.</summary>",
+        "    static CborDecodeException Explain(Exception e, string root) => e switch",
+        "    {",
+        "        CborDecodeException d => d,",
+        "        CborValidationException v => new(Steps.ToArray(), v.Description, true, null, e),",
+        "        // The reader's own: the bytes aren't well-formed.",
+        "        CborContentException => new(Steps.ToArray(), \"well-formed CBOR\", false, null, e) { Found = e.Message },",
+        "        _ => new(Steps.ToArray(), Expects.Count > 0 ? Expects[^1] : root, false, null, e),",
+        "    };",
+        "",
+        "    /// <summary>Decodes one item of a type, all of <paramref name=\"data\"/>; an error",
+        "    /// says where and why (a <see cref=\"CborDecodeException\"/>).</summary>",
+        "    public static T Decode<T>(byte[] data, string type, Func<CborReader, T> decode)",
+        "    {",
+        "        Steps.Clear();",
+        "        Expects.Clear();",
+        "        CborDecodeException error;",
+        "        try",
+        "        {",
+        "            var reader = new CborReader(data);",
+        "            var value = decode(reader);",
+        "            if (reader.BytesRemaining == 0) return value;",
+        "            error = new CborDecodeException(Array.Empty<string>(), \"the end of the input\");",
+        "            error.Offset = data.Length - reader.BytesRemaining;",
+        "            error.Found = Diag(data, error.Offset.Value);",
+        "            throw error;",
+        "        }",
+        "        catch (Exception e) when (IsDecodeError(e) && e is not CborDecodeException { Offset: not null })",
+        "        {",
+        "            error = Explain(e, type);",
+        "        }",
+        "        error.Offset = Locate(data, error.Steps);",
+        "        if (error.Offset is int at) error.Found ??= Diag(data, at);",
+        "        throw error;",
+        "    }",
+        "",
+        "    /// <summary>The byte offset of the item a path names: in a map, <c>.name</c> and",
+        "    /// <c>[1]</c> are keys; in an array, <c>[1]</c> is an index.</summary>",
+        "    static int? Locate(ReadOnlyMemory<byte> data, IReadOnlyList<string> path)",
+        "    {",
+        "        try",
+        "        {",
+        "            var r = new CborReader(data, CborConformanceMode.Lax);",
+        "            foreach (var step in path)",
+        "            {",
+        "                while (r.PeekState() == CborReaderState.Tag) r.ReadTag();",
+        "                bool quoted = step.StartsWith(\"[\\\"\");",
+        "                if (r.PeekState() == CborReaderState.StartArray && step[0] == '[' && !quoted)",
+        "                {",
+        "                    r.ReadStartArray();",
+        "                    for (int i = int.Parse(step[1..^1]); i > 0; i--) r.SkipValue();",
+        "                }",
+        "                else if (r.PeekState() == CborReaderState.StartMap)",
+        "                {",
+        "                    object want = step[0] == '.' ? step[1..]",
+        "                        : quoted ? step[2..^2].Replace(\"\\\\\\\"\", \"\\\"\").Replace(\"\\\\\\\\\", \"\\\\\")",
+        "                        : long.Parse(step[1..^1]);",
+        "                    r.ReadStartMap();",
+        "                    while (true)",
+        "                    {",
+        "                        if (r.PeekState() == CborReaderState.EndMap) return null;",
+        "                        object? key = r.PeekState() switch",
+        "                        {",
+        "                            CborReaderState.TextString => r.ReadTextString(),",
+        "                            CborReaderState.UnsignedInteger or CborReaderState.NegativeInteger => r.ReadInt64(),",
+        "                            _ => null,",
+        "                        };",
+        "                        if (key is null) r.SkipValue();",
+        "                        if (Equals(key, want)) break;",
+        "                        r.SkipValue();",
+        "                    }",
+        "                }",
+        "                else return null;",
+        "            }",
+        "            return data.Length - r.BytesRemaining;",
+        "        }",
+        "        catch (Exception e) when (IsDecodeError(e) || e is ArgumentException) { return null; }",
+        "    }",
+        "",
+        "    /// <summary>The item at <paramref name=\"offset\"/>, in short diagnostic notation.</summary>",
+        "    static string? Diag(ReadOnlyMemory<byte> data, int offset)",
+        "    {",
+        "        try { return Diag(new CborReader(data[offset..], CborConformanceMode.Lax)); }",
+        "        catch (Exception e) when (IsDecodeError(e)) { return null; }",
+        "    }",
+        "",
+        "    static string Diag(CborReader r)",
+        "    {",
+        "        var inv = System.Globalization.CultureInfo.InvariantCulture;",
+        "        switch (r.PeekState())",
+        "        {",
+        "            case CborReaderState.UnsignedInteger: return r.ReadUInt64().ToString(inv);",
+        "            case CborReaderState.NegativeInteger: return r.ReadInt64().ToString(inv);",
+        "            case CborReaderState.TextString:",
+        "                var t = r.ReadTextString();",
+        "                var q = (t.Length > 32 ? t[..32] : t).Replace(\"\\\\\", \"\\\\\\\\\").Replace(\"\\\"\", \"\\\\\\\"\");",
+        "                return t.Length > 32 ? $\"\\\"{q}...\\\"\" : $\"\\\"{q}\\\"\";",
+        "            case CborReaderState.ByteString:",
+        "                var b = r.ReadByteString();",
+        "                return \"h'\" + Convert.ToHexString(b, 0, Math.Min(b.Length, 16)).ToLowerInvariant() + (b.Length > 16 ? \"...'\" : \"'\");",
+        "            case CborReaderState.StartArray: return $\"array({r.ReadStartArray()?.ToString(inv) ?? \"_\"})\";",
+        "            case CborReaderState.StartMap: return $\"map({r.ReadStartMap()?.ToString(inv) ?? \"_\"})\";",
+        "            case CborReaderState.Tag: return $\"{(ulong)r.ReadTag()}({Diag(r)})\";",
+        "            case CborReaderState.Boolean: return r.ReadBoolean() ? \"true\" : \"false\";",
+        "            case CborReaderState.Null: return \"null\";",
+        "            case CborReaderState.Undefined: return \"undefined\";",
+        "            case CborReaderState.HalfPrecisionFloat:",
+        "            case CborReaderState.SinglePrecisionFloat:",
+        "            case CborReaderState.DoublePrecisionFloat: return r.ReadDouble().ToString(\"R\", inv);",
+        "            default: return r.PeekState().ToString();",
+        "        }",
         "    }",
         "}",
     ] {
@@ -2811,7 +3150,11 @@ fn cs_decode_expr_from(ty: &TypeRef, reader: &str, opts: &CodegenOptions) -> Str
                 .iter()
                 .map(|a| format!("{r} => (object?){}", cs_decode_expr_from(a, &r, opts)))
                 .collect();
-            let call = format!("Cddl_.Choice({reader}, {})", tries.join(", "));
+            let call = format!(
+                "Cddl_.Choice({reader}, {:?}, {})",
+                cddlc_codegen::cddl_type_text(ty),
+                tries.join(", ")
+            );
             match cs_typeref(ty, opts).as_str() {
                 "object" => call,
                 t => format!("({t}){call}"),
@@ -2984,21 +3327,21 @@ fn cs_constraint_check(c: &Constraint, expr: &str, ty: &TypeRef) -> Option<Strin
     }
 }
 
+/// Before decoding an item: its step of the path and the type it expects,
+/// for a decode error (dgtlrift/cddlc#164); `cs_leave` after.
+fn cs_enter(w: &mut IndentWriter, step: &str, ty: &TypeRef) {
+    w.line(&format!(
+        "Cddl_.Enter({step}, {:?});",
+        cddlc_codegen::cddl_type_text(ty)
+    ));
+}
+
+fn cs_leave(w: &mut IndentWriter) {
+    w.line("Cddl_.Leave();");
+}
+
 fn constraint_description(c: &Constraint) -> String {
-    match c {
-        Constraint::SizeExact(n) => format!("length must be {n}"),
-        Constraint::SizeRange { min, max } => format!("length out of range ({min:?}..{max:?})"),
-        Constraint::ValueRangeInt { min, max, .. } => {
-            format!("value out of range ({min:?}..{max:?})")
-        }
-        Constraint::ValueRangeUint { min, max, .. } => {
-            format!("value out of range ({min:?}..{max:?})")
-        }
-        Constraint::Eq(v) => format!("must equal {}", cs_literal(v)),
-        Constraint::Ne(v) => format!("must not equal {}", cs_literal(v)),
-        Constraint::Bits(b) => format!("only bits {b:?} may be set"),
-        _ => "constraint violated".into(),
-    }
+    cddlc_codegen::constraint_description(c)
 }
 
 fn cs_literal(v: &LiteralValue) -> String {
@@ -3300,6 +3643,25 @@ fn emit_struct_tests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions)
     }
     w.dedent();
     w.line("}");
+
+    // An array where the map belongs: the error says where (the root) and
+    // what was found (dgtlrift/cddlc#164).
+    if !opts.is_json() && s.tagged.is_none() && matches!(s.encoding, cddlc_ir::StructEncoding::Map)
+    {
+        w.blank();
+        w.line("[Fact]");
+        w.line(&format!("public void {test_pfx}_DecodeError_SaysWhere()"));
+        w.line("{");
+        w.indent();
+        w.line(&format!(
+            "var e = Assert.Throws<CborDecodeException>(() => {type_name}.FromCbor(new byte[] {{ 0x80 }}));"
+        ));
+        w.line("Assert.Equal(\"$\", e.Path);");
+        w.line("Assert.Equal(0, e.Offset);");
+        w.line("Assert.Equal(\"array(0)\", e.Found);");
+        w.dedent();
+        w.line("}");
+    }
 
     if !opts.is_json() {
         if let Some(tag) = s.tagged {

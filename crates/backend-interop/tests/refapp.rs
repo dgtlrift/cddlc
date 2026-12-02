@@ -49,7 +49,11 @@ fn apps_for_cpp_csharp_python() {
     assert!(cpp.contains("{\"status\", &roundtrip<Status>},"), "{cpp}");
     let cs = get(&f, "iot-interop/csharp/refapp/Program.cs");
     assert!(
-        cs.contains("[\"sensor-reading\"] = (data => global::Iot.SensorReading.Decode("),
+        cs.contains("[\"sensor-reading\"] = (data => global::Iot.SensorReading.FromCbor(data)"),
+        "{cs}"
+    );
+    assert!(
+        cs.contains("e is global::Iot.CborDecodeException d"),
         "{cs}"
     );
     let proj = get(&f, "iot-interop/csharp/refapp/iot-cbor.RefApp.csproj");

@@ -30,7 +30,7 @@ fn generate(src: &str, format: Format) -> String {
 fn a_map_missing_a_required_member_is_rejected() {
     let cbor = generate("r = { a: tstr, ? b: uint }", Format::Cbor);
     assert!(
-        cbor.contains("if (!have0) throw new CborContentException(\"R: missing member a\");"),
+        cbor.contains("if (!have0) throw Cddl_.Fail(\"member 'a' (R)\");"),
         "{cbor}"
     );
     let json = generate("r = { a: tstr, ? b: uint }", Format::Json);

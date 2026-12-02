@@ -3,6 +3,7 @@
 //! Backend trait and shared emit utilities for `cddlc`.
 
 pub mod backend;
+pub mod describe;
 pub mod emit;
 pub mod regexp;
 
@@ -27,7 +28,9 @@ pub use backend::{
     Language,
 };
 #[rustfmt::skip]
-pub use regexp::{constrained_sample, regexp_sample, SampleValue};
+pub use describe::{
+    cddl_literal_text, cddl_type_text, cddl_variant_text, constraint_description, path_step,
+};
 pub use emit::{
     bits_mask_bytes, bits_mask_u64, c_reserved_renames, capacity_value, check_rest_keys,
     constraint_to_c_check, constraint_to_cpp_check, constraint_to_rust_check, cpp_ident,
@@ -39,3 +42,4 @@ pub use emit::{
     rest_keys_are_text, rust_field_ident, rust_reserved_renames, same_map_shape, to_pascal_case,
     to_screaming_snake, to_snake_case, with_source_docs, DocStyle, IndentWriter,
 };
+pub use regexp::{constrained_sample, regexp_sample, SampleValue};
