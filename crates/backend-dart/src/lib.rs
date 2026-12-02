@@ -279,7 +279,9 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
     w.indent();
     for f in &s.fields {
         let fname = dart_field(&f.name);
-        if matches!(f.occurrence, Occurrence::Optional) {
+        if present_null(&f.ty, &f.occurrence) {
+            w.line(&format!("this.{fname} = false,"));
+        } else if matches!(f.occurrence, Occurrence::Optional) {
             w.line(&format!("this.{fname},"));
         } else {
             w.line(&format!("required this.{fname},"));
@@ -548,6 +550,8 @@ fn emit_record_codec(
         };
         if f.occurrence.is_required() {
             w.line(&format!("{fname}: {conv},"));
+        } else if present_null(&f.ty, &f.occurrence) {
+            w.line(&format!("{fname}: {present},"));
         } else {
             w.line(&format!("{fname}: {present} ? {conv} : null,"));
         }
@@ -598,13 +602,13 @@ fn emit_record_codec(
             if f.occurrence.is_required() {
                 w.line(&format!("items.add({});", value(f, &fname)));
             } else {
-                w.line(&format!("if ({fname} != null) {{"));
+                w.line(&format!("if ({}) {{", is_set(f, &fname)));
                 w.indent();
                 w.line(&format!(
                     "if (gap) throw StateError('{class_name}.{}: set, but an optional member before it isn\\'t');",
                     f.name
                 ));
-                w.line(&format!("items.add({});", value(f, &format!("{fname}!"))));
+                w.line(&format!("items.add({});", value(f, &set_value(f, &fname))));
                 w.dedent();
                 w.line("} else {");
                 w.line("  gap = true;");
@@ -622,15 +626,19 @@ fn emit_record_codec(
     }
     if before.is_none() && !optional.is_empty() {
         w.line("var gap = false;");
-        for f in &optional {
+        for (i, f) in optional.iter().enumerate() {
             let fname = dart_field(&f.name);
-            let v = value(f, &format!("{fname}!"));
-            w.line(&format!("if ({fname} != null) {{"));
+            let v = value(f, &set_value(f, &fname));
+            w.line(&format!("if ({}) {{", is_set(f, &fname)));
             w.indent();
-            w.line(&format!(
-                "if (gap) throw StateError('{class_name}.{}: set, but an optional member before it isn\\'t');",
-                f.name
-            ));
+            // The first has no optional member before it: the check would be
+            // dead code.
+            if i > 0 {
+                w.line(&format!(
+                    "if (gap) throw StateError('{class_name}.{}: set, but an optional member before it isn\\'t');",
+                    f.name
+                ));
+            }
             w.line(&format!("items.add({v});"));
             w.dedent();
             w.line("} else {");
@@ -685,7 +693,9 @@ fn emit_struct_from_json(
     for f in &s.fields {
         let fname = dart_field(&f.name);
         let key = field_key_str(&f.key);
-        if matches!(f.occurrence, Occurrence::Optional) {
+        if present_null(&f.ty, &f.occurrence) {
+            w.line(&format!("{fname}: json.containsKey('{key}'),"));
+        } else if matches!(f.occurrence, Occurrence::Optional) {
             let conv = json_from_expr(&f.ty, &format!("json['{key}']"), module, opts);
             w.line(&format!(
                 "{fname}: json.containsKey('{key}') ? {conv} : null,"
@@ -737,8 +747,8 @@ fn emit_struct_to_json(
         let fname = dart_field(&f.name);
         let key = field_key_str(&f.key);
         if matches!(f.occurrence, Occurrence::Optional) {
-            let val = json_to_expr(&f.ty, &format!("{fname}!"), module, opts);
-            w.line(&format!("if ({fname} != null) '{key}': {val},"));
+            let val = json_to_expr(&f.ty, &set_value(f, &fname), module, opts);
+            w.line(&format!("if ({}) '{key}': {val},", is_set(f, &fname)));
         } else if f.occurrence.is_repeated() {
             let item_val = json_to_expr(&f.ty, "e", module, opts);
             if item_val == "e" {
@@ -796,7 +806,9 @@ fn emit_struct_from_cbor(
     for f in &s.fields {
         let fname = dart_field(&f.name);
         let cbor_key = cbor_map_key(&f.key);
-        if matches!(f.occurrence, Occurrence::Optional) {
+        if present_null(&f.ty, &f.occurrence) {
+            w.line(&format!("{fname}: m.containsKey({cbor_key}),"));
+        } else if matches!(f.occurrence, Occurrence::Optional) {
             let conv = cbor_from_expr(&f.ty, &format!("m[{cbor_key}]!"), module, opts);
             w.line(&format!(
                 "{fname}: m.containsKey({cbor_key}) ? {conv} : null,"
@@ -851,8 +863,8 @@ fn emit_struct_to_cbor(
         let fname = dart_field(&f.name);
         let cbor_key = cbor_map_key(&f.key);
         if matches!(f.occurrence, Occurrence::Optional) {
-            let val = cbor_to_expr(&f.ty, &format!("{fname}!"), module, opts);
-            w.line(&format!("if ({fname} != null) {cbor_key}: {val},"));
+            let val = cbor_to_expr(&f.ty, &set_value(f, &fname), module, opts);
+            w.line(&format!("if ({}) {cbor_key}: {val},", is_set(f, &fname)));
         } else if f.occurrence.is_repeated() {
             let item_val = cbor_to_expr(&f.ty, "e", module, opts);
             w.line(&format!(
@@ -1637,6 +1649,9 @@ fn typeref_to_dart(tr: &TypeRef, _opts: &CodegenOptions) -> String {
 }
 
 fn dart_field_type(tr: &TypeRef, occ: &Occurrence, opts: &CodegenOptions) -> String {
+    if present_null(tr, occ) {
+        return "bool".to_owned();
+    }
     let base = if occ.is_repeated() {
         format!("List<{}>", typeref_to_dart(tr, opts))
     } else {
@@ -1646,6 +1661,32 @@ fn dart_field_type(tr: &TypeRef, occ: &Occurrence, opts: &CodegenOptions) -> Str
         format!("{base}?")
     } else {
         base
+    }
+}
+
+/// An optional nil member (`? gone: nil`): absent, or there with the value
+/// null. `Null?` can't tell the two apart, so it's a `bool`, true when the
+/// null is there, as in Python (dgtlrift/cddlc#268).
+fn present_null(tr: &TypeRef, occ: &Occurrence) -> bool {
+    matches!(occ, Occurrence::Optional) && matches!(tr, TypeRef::Primitive(Primitive::Null))
+}
+
+/// The test that an optional member `fname` is set.
+fn is_set(f: &cddlc_ir::FieldDef, fname: &str) -> String {
+    if present_null(&f.ty, &f.occurrence) {
+        fname.to_owned()
+    } else {
+        format!("{fname} != null")
+    }
+}
+
+/// An optional member's value, to encode: `fname!`, or the null itself (not
+/// the `bool` that says it's there).
+fn set_value(f: &cddlc_ir::FieldDef, fname: &str) -> String {
+    if present_null(&f.ty, &f.occurrence) {
+        "null".to_owned()
+    } else {
+        format!("{fname}!")
     }
 }
 
@@ -1970,6 +2011,9 @@ fn test_table_for(m: &MapDef, opts: &CodegenOptions) -> String {
 }
 
 fn test_default_for(ty: &TypeRef, occ: &Occurrence, opts: &CodegenOptions) -> String {
+    if present_null(ty, occ) {
+        return "false".to_owned();
+    }
     if matches!(occ, Occurrence::Optional) {
         return "null".to_owned();
     }

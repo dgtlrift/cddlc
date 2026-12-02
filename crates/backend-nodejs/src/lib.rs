@@ -1179,7 +1179,8 @@ fn emit_struct_decode_json(
         match &f.occurrence {
             Occurrence::Optional => {
                 w.line(&format!(
-                    "const {local}: {ty} | undefined = m[{key:?}] != null"
+                    "const {local}: {ty} | undefined = m[{key:?}] {}",
+                    optional_present(&f.ty)
                 ));
                 w.indent();
                 let conv = pin_bool_literal(
@@ -1280,11 +1281,9 @@ fn emit_struct_decode_cbor(
         let ty = ts_struct_field_type(f, opts);
         match &f.occurrence {
             Occurrence::Optional => {
-                // Encoder writes CBOR null for absent fields; treat both null and
-                // undefined as "absent" so the ternary correctly returns undefined.
                 w.line(&format!(
-                    "const {local}: {ty} | undefined = m[{:?}] != null",
-                    key
+                    "const {local}: {ty} | undefined = m[{key:?}] {}",
+                    optional_present(&f.ty)
                 ));
                 w.indent();
                 let conv =
@@ -2291,6 +2290,17 @@ thread_local! {
 /// Whether a value of `ty` may be null: a choice of one type and `null`, or
 /// an enum with a `nil` variant. A required member of it may be null, so
 /// only an absent one is missing (dgtlrift/cddlc#224).
+/// The test that an optional map member is there: its key, for a type that
+/// may be null (`? gone: nil`, `? x: int / null`), so a null that's there is
+/// kept (dgtlrift/cddlc#268); a value that isn't null, for any other type.
+fn optional_present(ty: &TypeRef) -> &'static str {
+    if is_or_null(ty) || matches!(ty, TypeRef::Primitive(Primitive::Null)) {
+        "!== undefined"
+    } else {
+        "!= null"
+    }
+}
+
 fn is_or_null(ty: &TypeRef) -> bool {
     match ty {
         TypeRef::Choice(cs) => or_null(cs).is_some(),
