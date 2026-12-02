@@ -71,3 +71,24 @@ fn no_apps_for_other_languages() {
     });
     assert!(!f.iter().any(|(p, _)| p.contains("refapp")));
 }
+
+/// `batch`: one item per line, one report per line with its index
+/// (dgtlrift/cddlc#281), in each language.
+#[test]
+fn apps_have_a_batch_command() {
+    let f = files(InteropLangs {
+        cpp: true,
+        csharp: true,
+        python: true,
+        ..Default::default()
+    });
+    let py = get(&f, "iot-interop/python/refapp.py");
+    assert!(py.contains("if cmd == \"batch\":"), "{py}");
+    assert!(py.contains("report[\"index\"] = index"), "{py}");
+    let cpp = get(&f, "iot-interop/cpp/refapp.cpp");
+    assert!(cpp.contains("if (cmd == \"batch\") {"), "{cpp}");
+    assert!(cpp.contains("\", \\\"index\\\": \""), "{cpp}");
+    let cs = get(&f, "iot-interop/csharp/refapp/Program.cs");
+    assert!(cs.contains("if (cmd == \"batch\")"), "{cs}");
+    assert!(cs.contains("report[\"index\"] = index;"), "{cs}");
+}

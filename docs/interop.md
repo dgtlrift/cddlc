@@ -19,12 +19,16 @@ cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
 refapp types                                            the CDDL type names it knows
 refapp decode    --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp roundtrip --type T --in x.cbor [--out y.cbor] [--report r.json]
+refapp batch     --type T --in items.hex [--report r.jsonl]
 ```
 
 - `--type` is the type's CDDL name (`sensor-reading`), whatever the language calls it.
 - `decode` decodes one item of `T`, encodes the value again and writes the bytes to
   `--out`. A difference in the bytes is reported, but it isn't an error.
 - `roundtrip` does the same, but the bytes must be the same.
+- `batch` decodes and re-encodes many items in one process: one item per line of
+  `--in`, in hex, and one report per line out, each with the item's `index`. It's
+  `decode` for each, and exits with the worst of their codes (dgtlrift/cddlc#281).
 - The report goes to `--report`, or to standard output.
 
 ## Exit codes

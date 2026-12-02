@@ -6,7 +6,12 @@
 //! refapp types                                  the CDDL types it knows
 //! refapp decode    --type T --in x.cbor [--out y.cbor] [--report r.json]
 //! refapp roundtrip --type T --in x.cbor [--out y.cbor] [--report r.json]
+//! refapp batch     --type T --in items.hex [--report r.jsonl]
 //! ```
+//!
+//! `batch` reads one item per line, in hex, and writes one report per line
+//! (with the item's `index`), so a run of many values is one process
+//! (dgtlrift/cddlc#281).
 //!
 //! `decode` decodes the item and encodes it again; `roundtrip` does the same
 //! and fails when the bytes differ. Each writes a report (`docs/interop.md`,
@@ -95,14 +100,13 @@ fn python_app(module: &IrModule, opts: &CodegenOptions) -> String {
 }
 
 const PYTHON_MAIN: &str = r#"
-def run(cmd, args):
-    kind, path, out, report_path = args.get("--type"), args.get("--in"), args.get("--out"), args.get("--report")
-    if kind not in TYPES or path is None:
-        print("refapp: --type <one of `refapp types`> and --in <file> are required", file=sys.stderr)
-        return 2
-    data = open(path, "rb").read()
+USAGE = ("usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
+         " | batch --type T --in ITEMS.hex [--report FILE]")
+
+
+def one(kind, cmd, data):
+    """Decodes one item and encodes it again: (report, exit code, bytes or None)."""
     report = {"language": "python", "type": kind, "command": cmd, "input": data.hex()}
-    code = 0
     try:
         value = TYPES[kind].decode(data)
     except Exception as e:  # the decoder's error, whatever its kind
@@ -116,32 +120,51 @@ def run(cmd, args):
         if getattr(e, "attempts", None):
             error["attempts"] = e.attempts
         report["error"] = error
-        code = 1
-    else:
-        try:
-            encoded = value.encode()
-        except Exception as e:
-            report["outcome"] = "crash"
-            report["error"] = {"message": f"encode: {type(e).__name__}: {e}"}
-            code = 3
-        else:
-            report["output"] = encoded.hex()
-            if out:
-                open(out, "wb").write(encoded)
-            report["outcome"] = "ok" if encoded == data else "mismatch"
-            if report["outcome"] == "mismatch" and cmd == "roundtrip":
-                code = 1
-    text = json.dumps(report)
+        return report, 1, None
+    try:
+        encoded = value.encode()
+    except Exception as e:
+        report["outcome"] = "crash"
+        report["error"] = {"message": f"encode: {type(e).__name__}: {e}"}
+        return report, 3, None
+    report["output"] = encoded.hex()
+    report["outcome"] = "ok" if encoded == data else "mismatch"
+    return report, 1 if report["outcome"] == "mismatch" and cmd == "roundtrip" else 0, encoded
+
+
+def write(text, report_path):
     if report_path:
         open(report_path, "w").write(text)
     else:
         print(text)
+
+
+def run(cmd, args):
+    kind, path, out, report_path = args.get("--type"), args.get("--in"), args.get("--out"), args.get("--report")
+    if kind not in TYPES or path is None:
+        print("refapp: --type <one of `refapp types`> and --in <file> are required", file=sys.stderr)
+        return 2
+    if cmd == "batch":
+        # One item per line, in hex; one report per line, with its index
+        # (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+        lines, code = [], 0
+        for index, line in enumerate(open(path).read().split()):
+            report, c, _ = one(kind, "decode", bytes.fromhex(line))
+            report["index"] = index
+            lines.append(json.dumps(report))
+            code = max(code, c)
+        write("\n".join(lines), report_path)
+        return code
+    report, code, encoded = one(kind, cmd, open(path, "rb").read())
+    if out and encoded is not None:
+        open(out, "wb").write(encoded)
+    write(json.dumps(report), report_path)
     return code
 
 
 def main(argv):
-    if len(argv) < 2 or argv[1] not in ("types", "decode", "roundtrip"):
-        print("usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]", file=sys.stderr)
+    if len(argv) < 2 or argv[1] not in ("types", "decode", "roundtrip", "batch"):
+        print(USAGE, file=sys.stderr)
         return 2
     if argv[1] == "types":
         print("\n".join(TYPES))
@@ -186,7 +209,8 @@ fn cpp_app(module: &IrModule, opts: &CodegenOptions) -> String {
     w.finish()
 }
 
-const CPP_PRELUDE: &str = r#"#include <cstdio>
+const CPP_PRELUDE: &str = r#"#include <algorithm>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -245,29 +269,14 @@ static std::string json_str(const std::string &s) {
     return o + "\"";
 }
 
-int main(int argc, char **argv) {
-    std::string cmd = argc > 1 ? argv[1] : "";
-    if (cmd == "types") {
-        for (const auto &t : TYPES) std::printf("%s\n", t.first.c_str());
-        return 0;
-    }
-    if ((cmd != "decode" && cmd != "roundtrip") || argc % 2) {
-        std::fprintf(stderr, "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]\n");
-        return 2;
-    }
-    std::map<std::string, std::string> args;
-    for (int i = 2; i + 1 < argc; i += 2) args[argv[i]] = argv[i + 1];
-    auto codec = TYPES.find(args["--type"]);
-    if (codec == TYPES.end() || args["--in"].empty()) {
-        std::fprintf(stderr, "refapp: --type <one of `refapp types`> and --in <file> are required\n");
-        return 2;
-    }
-    std::ifstream f(args["--in"], std::ios::binary);
-    std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    std::vector<uint8_t> out;
-    int rc = codec->second(in, out);
+/// Decodes one item and encodes it again: the report, the exit code, and the
+/// bytes written.
+static std::string one(Codec codec, const std::string &kind, const std::string &cmd,
+                       const std::vector<uint8_t> &in, std::vector<uint8_t> &out, int &code) {
+    out.clear();
+    int rc = codec(in, out);
     std::string outcome, error;
-    int code = 0;
+    code = 0;
     if (rc == 1) {
         outcome = rf_decode_error.constraint ? "constraint-violation" : "decode-error";
         error = rf_decode_error.message();
@@ -277,12 +286,8 @@ int main(int argc, char **argv) {
     else {
         outcome = out == in ? "ok" : "mismatch";
         if (outcome == "mismatch" && cmd == "roundtrip") code = 1;
-        if (!args["--out"].empty()) {
-            std::ofstream o(args["--out"], std::ios::binary);
-            o.write(reinterpret_cast<const char *>(out.data()), static_cast<std::streamsize>(out.size()));
-        }
     }
-    std::string report = "{\"language\": \"cpp\", \"type\": " + json_str(args["--type"]) +
+    std::string report = "{\"language\": \"cpp\", \"type\": " + json_str(kind) +
         ", \"command\": " + json_str(cmd) + ", \"input\": " + json_str(hex(in)) +
         ", \"outcome\": " + json_str(outcome);
     if (rc == 0) report += ", \"output\": " + json_str(hex(out));
@@ -301,9 +306,60 @@ int main(int argc, char **argv) {
         }
         report += "}";
     }
-    report += "}";
-    if (args["--report"].empty()) std::printf("%s\n", report.c_str());
-    else { std::ofstream r(args["--report"]); r << report; }
+    return report;
+}
+
+static std::vector<uint8_t> unhex(const std::string &s) {
+    std::vector<uint8_t> b;
+    for (std::size_t i = 0; i + 1 < s.size(); i += 2) b.push_back(static_cast<uint8_t>(std::stoi(s.substr(i, 2), nullptr, 16)));
+    return b;
+}
+
+int main(int argc, char **argv) {
+    std::string cmd = argc > 1 ? argv[1] : "";
+    if (cmd == "types") {
+        for (const auto &t : TYPES) std::printf("%s\n", t.first.c_str());
+        return 0;
+    }
+    if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch") || argc % 2) {
+        std::fprintf(stderr, "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
+                             " | batch --type T --in ITEMS.hex [--report FILE]\n");
+        return 2;
+    }
+    std::map<std::string, std::string> args;
+    for (int i = 2; i + 1 < argc; i += 2) args[argv[i]] = argv[i + 1];
+    auto codec = TYPES.find(args["--type"]);
+    if (codec == TYPES.end() || args["--in"].empty()) {
+        std::fprintf(stderr, "refapp: --type <one of `refapp types`> and --in <file> are required\n");
+        return 2;
+    }
+    std::string text;
+    int code = 0;
+    std::vector<uint8_t> out;
+    if (cmd == "batch") {
+        // One item per line, in hex; one report per line, with its index
+        // (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+        std::ifstream f(args["--in"]);
+        std::string line;
+        std::size_t index = 0;
+        while (f >> line) {
+            int c = 0;
+            std::string r = one(codec->second, args["--type"], "decode", unhex(line), out, c);
+            r += ", \"index\": " + std::to_string(index++) + "}";
+            text += (text.empty() ? "" : "\n") + r;
+            code = std::max(code, c);
+        }
+    } else {
+        std::ifstream f(args["--in"], std::ios::binary);
+        std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        text = one(codec->second, args["--type"], cmd, in, out, code) + "}";
+        if (code != 1 && code != 3 && !args["--out"].empty()) {
+            std::ofstream o(args["--out"], std::ios::binary);
+            o.write(reinterpret_cast<const char *>(out.data()), static_cast<std::streamsize>(out.size()));
+        }
+    }
+    if (args["--report"].empty()) std::printf("%s\n", text.c_str());
+    else { std::ofstream r(args["--report"]); r << text; }
     return code;
 }"#;
 
@@ -346,32 +402,16 @@ fn csharp_app(module: &IrModule, opts: &CodegenOptions) -> String {
 }
 
 const CSHARP_MAIN: &str = r#"
-    static int Main(string[] argv)
+    /// Decodes one item and encodes it again: the report, the exit code, and
+    /// the bytes written.
+    static Dictionary<string, object> One(string kind, string cmd, byte[] input, out int code, out byte[]? output)
     {
-        var cmd = argv.Length > 0 ? argv[0] : "";
-        if (cmd == "types")
-        {
-            foreach (var t in Types.Keys) Console.WriteLine(t);
-            return 0;
-        }
-        if ((cmd != "decode" && cmd != "roundtrip") || argv.Length % 2 == 0)
-        {
-            Console.Error.WriteLine("usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]");
-            return 2;
-        }
-        var args = new Dictionary<string, string>();
-        for (int i = 1; i + 1 < argv.Length; i += 2) args[argv[i]] = argv[i + 1];
-        if (!args.TryGetValue("--type", out var kind) || !Types.ContainsKey(kind) || !args.TryGetValue("--in", out var path))
-        {
-            Console.Error.WriteLine("refapp: --type <one of `refapp types`> and --in <file> are required");
-            return 2;
-        }
-        var input = File.ReadAllBytes(path);
         var report = new Dictionary<string, object>
         {
             ["language"] = "csharp", ["type"] = kind, ["command"] = cmd, ["input"] = Convert.ToHexString(input).ToLowerInvariant(),
         };
-        int code = 0;
+        code = 0;
+        output = null;
         object? value = null;
         try
         {
@@ -393,26 +433,70 @@ const CSHARP_MAIN: &str = r#"
             }
             report["error"] = error;
             code = 1;
+            return report;
         }
-        if (value is not null)
+        try
         {
-            try
-            {
-                var output = Types[kind].Encode(value);
-                report["output"] = Convert.ToHexString(output).ToLowerInvariant();
-                var ok = output.AsSpan().SequenceEqual(input);
-                report["outcome"] = ok ? "ok" : "mismatch";
-                if (!ok && cmd == "roundtrip") code = 1;
-                if (args.TryGetValue("--out", out var outPath)) File.WriteAllBytes(outPath, output);
-            }
-            catch (Exception e)
-            {
-                report["outcome"] = "crash";
-                report["error"] = new Dictionary<string, object> { ["message"] = $"encode: {e.GetType().Name}: {e.Message}" };
-                code = 3;
-            }
+            output = Types[kind].Encode(value);
+            report["output"] = Convert.ToHexString(output).ToLowerInvariant();
+            var ok = output.AsSpan().SequenceEqual(input);
+            report["outcome"] = ok ? "ok" : "mismatch";
+            if (!ok && cmd == "roundtrip") code = 1;
         }
-        var text = JsonSerializer.Serialize(report);
+        catch (Exception e)
+        {
+            report["outcome"] = "crash";
+            report["error"] = new Dictionary<string, object> { ["message"] = $"encode: {e.GetType().Name}: {e.Message}" };
+            code = 3;
+            output = null;
+        }
+        return report;
+    }
+
+    static int Main(string[] argv)
+    {
+        var cmd = argv.Length > 0 ? argv[0] : "";
+        if (cmd == "types")
+        {
+            foreach (var t in Types.Keys) Console.WriteLine(t);
+            return 0;
+        }
+        if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch") || argv.Length % 2 == 0)
+        {
+            Console.Error.WriteLine("usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
+                                    + " | batch --type T --in ITEMS.hex [--report FILE]");
+            return 2;
+        }
+        var args = new Dictionary<string, string>();
+        for (int i = 1; i + 1 < argv.Length; i += 2) args[argv[i]] = argv[i + 1];
+        if (!args.TryGetValue("--type", out var kind) || !Types.ContainsKey(kind) || !args.TryGetValue("--in", out var path))
+        {
+            Console.Error.WriteLine("refapp: --type <one of `refapp types`> and --in <file> are required");
+            return 2;
+        }
+        string text;
+        int code = 0;
+        if (cmd == "batch")
+        {
+            // One item per line, in hex; one report per line, with its index
+            // (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+            var lines = new List<string>();
+            var items = File.ReadAllText(path).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            for (int index = 0; index < items.Length; index++)
+            {
+                var report = One(kind, "decode", Convert.FromHexString(items[index]), out var c, out _);
+                report["index"] = index;
+                lines.Add(JsonSerializer.Serialize(report));
+                code = Math.Max(code, c);
+            }
+            text = string.Join("\n", lines);
+        }
+        else
+        {
+            var report = One(kind, cmd, File.ReadAllBytes(path), out code, out var output);
+            if (output is not null && args.TryGetValue("--out", out var outPath)) File.WriteAllBytes(outPath, output);
+            text = JsonSerializer.Serialize(report);
+        }
         if (args.TryGetValue("--report", out var reportPath)) File.WriteAllText(reportPath, text);
         else Console.WriteLine(text);
         return code;
