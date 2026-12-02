@@ -2341,7 +2341,15 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
         .collect();
     let choice = format!("one of {}", choice.join(" / "));
     let fail_choice = cpp_fail(&choice);
-    let nomatch = if any.is_some() {
+    let named = e.variants.iter().any(|v| {
+        matches!(v.ty, TypeRef::Named(_)) && cpp_variant_payload_in(&e.name, v, opts).is_some()
+    });
+    // A text or integer none of the choice's own literals take may be a named
+    // alternative's (`color = "red" / "blue"`): back to the item's start, and
+    // on to those (dgtlrift/cddlc#298).
+    let nomatch = if named {
+        "*dec = _item; break;"
+    } else if any.is_some() {
         "goto cddlc_any;"
     } else {
         fail_choice.as_str()
@@ -2349,10 +2357,8 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
     if any.is_some() {
         w.line("const nanocbor_value_t _start = *dec;");
     }
-    let named = e.variants.iter().any(|v| {
-        matches!(v.ty, TypeRef::Named(_)) && cpp_variant_payload_in(&e.name, v, opts).is_some()
-    });
     if named {
+        w.line("const nanocbor_value_t _item = *dec;");
         // Why each named alternative didn't decode.
         w.line("const std::size_t _depth = detail::depth();");
         w.line("std::vector<std::string> _attempts;");
