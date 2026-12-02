@@ -371,3 +371,290 @@ pub fn python_module(
     }
     out
 }
+
+// ── C# ────────────────────────────────────────────────────────────────────────
+
+/// What C# needs to name the generated types: the namespace, and the
+/// backend's renames of rules named like a generated member.
+pub struct CsNames {
+    ns: String,
+    renames: std::collections::HashMap<smol_str::SmolStr, smol_str::SmolStr>,
+}
+
+impl CsNames {
+    pub fn new(module: &IrModule) -> Self {
+        CsNames {
+            ns: to_pascal_case(&module.name),
+            renames: cddlc_codegen::csharp_reserved_renames(module),
+        }
+    }
+
+    fn class(&self, name: &str) -> String {
+        let n = self.renames.get(name).map(|s| s.as_str()).unwrap_or(name);
+        format!("global::{}.{}", self.ns, to_pascal_case(n))
+    }
+}
+
+/// A C# text literal.
+fn cs_str(t: &str) -> String {
+    let mut s = String::from("\"");
+    for c in t.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            ' '..='~' => s.push(c),
+            c if (c as u32) <= 0xffff => s.push_str(&format!("\\u{:04x}", c as u32)),
+            c => s.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    s.push('"');
+    s
+}
+
+fn cs_float(x: f64, single: bool) -> String {
+    let (t, suffix) = if single {
+        ("float", "f")
+    } else {
+        ("double", "")
+    };
+    if x.is_nan() {
+        format!("{t}.NaN")
+    } else if x.is_infinite() {
+        format!(
+            "{t}.{}",
+            if x > 0.0 {
+                "PositiveInfinity"
+            } else {
+                "NegativeInfinity"
+            }
+        )
+    } else {
+        format!("{x:?}{suffix}")
+    }
+}
+
+fn cs_long(n: i64) -> String {
+    if n == i64::MIN {
+        "long.MinValue".into()
+    } else {
+        format!("{n}L")
+    }
+}
+
+fn cs_bytes(b: &[u8]) -> String {
+    format!("Convert.FromHexString(\"{}\")", hex(b))
+}
+
+/// A C# expression building `v` as a value of `ty`.
+pub fn csharp(module: &IrModule, names: &CsNames, ty: &TypeRef, v: &Value) -> Result<String> {
+    match ty {
+        TypeRef::Primitive(p) => cs_primitive(p, v),
+        TypeRef::Named(n) => cs_named(module, names, n, v),
+        TypeRef::Tagged(t, inner) => match v {
+            Value::Tag(n, x) if *n == t.0 => csharp(module, names, inner, x),
+            _ => Err(format!("expected tag {}", t.0)),
+        },
+        // An `object` holding the alternative, as the decoder reads it.
+        TypeRef::Choice(alts) => {
+            let a = alts
+                .iter()
+                .find(|a| matches(module, a, &[], v))
+                .ok_or("no alternative matches")?;
+            csharp(module, names, a, v)
+        }
+    }
+}
+
+fn cs_primitive(p: &Primitive, v: &Value) -> Result<String> {
+    Ok(match (p, v) {
+        // The item's CBOR encoding.
+        (Primitive::Any, v) => cs_bytes(&cddlc_validate::sample::to_cbor(v)),
+        (Primitive::Null | Primitive::Undefined, _) => "null".into(),
+        (Primitive::Bool, Value::Bool(b)) => b.to_string(),
+        (Primitive::Uint, Value::Uint(n)) => format!("{n}UL"),
+        (Primitive::Int, Value::Uint(n)) => cs_long(*n as i64),
+        (Primitive::Int, Value::Int(n)) => cs_long(*n),
+        (Primitive::Float16 | Primitive::Float32, Value::Float(x) | Value::SizedFloat(x, _)) => {
+            cs_float(*x, true)
+        }
+        (Primitive::Float64 | Primitive::Float, Value::Float(x) | Value::SizedFloat(x, _)) => {
+            cs_float(*x, false)
+        }
+        (Primitive::Tstr, Value::Text(t)) => cs_str(t),
+        (Primitive::Bstr, Value::Bytes(b)) => cs_bytes(b),
+        (p, v) => return Err(format!("a {p:?} can't hold {v:?}")),
+    })
+}
+
+fn cs_named(module: &IrModule, names: &CsNames, name: &str, v: &Value) -> Result<String> {
+    let def = module
+        .get(name)
+        .ok_or_else(|| format!("no type '{name}'"))?;
+    let cls = names.class(name);
+    let v = untag(def.tag(), v)?;
+    let field = |f: &cddlc_ir::FieldDef, x: &Value| -> Result<String> {
+        // An optional nil member is a DBNull when there (dgtlrift/cddlc#266).
+        if matches!(f.occurrence, Occurrence::Optional)
+            && matches!(f.ty, TypeRef::Primitive(Primitive::Null))
+        {
+            return Ok("DBNull.Value".into());
+        }
+        csharp(module, names, &f.ty, x)
+    };
+    Ok(match def {
+        TypeDef::Struct(s) if s.encoding == StructEncoding::Map => {
+            let Value::Map(entries) = v else {
+                return Err("expected a map".into());
+            };
+            let mut sets = Vec::new();
+            let mut used = vec![false; entries.len()];
+            for f in &s.fields {
+                let key = field_key(&f.key);
+                let Some(i) = entries.iter().position(|(k, _)| *k == key) else {
+                    continue;
+                };
+                used[i] = true;
+                sets.push(format!(
+                    "{} = {}",
+                    to_pascal_case(&f.name),
+                    field(f, &entries[i].1)?
+                ));
+            }
+            if let Some(r) = &s.rest {
+                let rest: Vec<String> = entries
+                    .iter()
+                    .zip(&used)
+                    .filter(|(_, u)| !**u)
+                    .map(|((k, x), _)| {
+                        Ok(format!(
+                            "[{}] = {}",
+                            csharp(module, names, &r.key_ty, k)?,
+                            csharp(module, names, &r.val_ty, x)?
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                sets.push(format!(
+                    "{} = {{ {} }}",
+                    to_pascal_case(&r.name),
+                    rest.join(", ")
+                ));
+            } else if used.iter().any(|u| !u) {
+                return Err("a member the type doesn't have".into());
+            }
+            format!("new {cls} {{ {} }}", sets.join(", "))
+        }
+        TypeDef::Struct(s) => {
+            let Value::Array(items) = v else {
+                return Err("expected an array".into());
+            };
+            let mut sets = Vec::new();
+            for (f, xs) in s.fields.iter().zip(record_items(s, items)?) {
+                let p = to_pascal_case(&f.name);
+                if f.occurrence.is_repeated() {
+                    let list: Vec<String> = xs
+                        .iter()
+                        .map(|x| csharp(module, names, &f.ty, x))
+                        .collect::<Result<_>>()?;
+                    sets.push(format!("{p} = {{ {} }}", list.join(", ")));
+                } else if let Some(x) = xs.first() {
+                    sets.push(format!("{p} = {}", field(f, x)?));
+                }
+            }
+            format!("new {cls} {{ {} }}", sets.join(", "))
+        }
+        TypeDef::Enum(e) => {
+            let x = variant(module, &e.variants, v)?;
+            let vname = format!("{cls}.{}", cddlc_codegen::csharp_variant_name(&x.name));
+            let unit = matches!(x.ty, TypeRef::Primitive(Primitive::Null))
+                || x.constraints.iter().any(
+                    |c| matches!(c, Constraint::Eq(l) if !matches!(l, LiteralValue::Bytes(_))),
+                );
+            if unit {
+                format!("{vname}.Instance")
+            } else {
+                format!("new {vname}({})", csharp(module, names, &x.ty, v)?)
+            }
+        }
+        TypeDef::Array(a) => {
+            let Value::Array(items) = v else {
+                return Err("expected an array".into());
+            };
+            let list: Vec<String> = match (&a.element, a.flat) {
+                (TypeRef::Named(n), true) => {
+                    let width = match module.get(n) {
+                        Some(TypeDef::Struct(s)) => s.fields.len(),
+                        _ => 1,
+                    };
+                    items
+                        .chunks(width)
+                        .map(|g| csharp(module, names, &a.element, &Value::Array(g.to_vec())))
+                        .collect::<Result<_>>()?
+                }
+                _ => items
+                    .iter()
+                    .map(|x| csharp(module, names, &a.element, x))
+                    .collect::<Result<_>>()?,
+            };
+            format!("new {cls} {{ Items = {{ {} }} }}", list.join(", "))
+        }
+        TypeDef::Map(m) => {
+            let Value::Map(entries) = v else {
+                return Err("expected a map".into());
+            };
+            let list: Vec<String> = entries
+                .iter()
+                .map(|(k, x)| {
+                    Ok(format!(
+                        "[{}] = {}",
+                        csharp(module, names, &m.key_ty, k)?,
+                        csharp(module, names, &m.val_ty, x)?
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            format!("new {cls} {{ Entries = {{ {} }} }}", list.join(", "))
+        }
+        // A constrained or tagged alias takes its value in its constructor;
+        // a plain one has a settable Value.
+        TypeDef::Alias(a) if a.constraints.is_empty() && a.tagged.is_none() => {
+            format!(
+                "new {cls} {{ Value = {} }}",
+                csharp(module, names, &a.ty, v)?
+            )
+        }
+        TypeDef::Alias(a) => format!("new {cls}({})", csharp(module, names, &a.ty, v)?),
+    })
+}
+
+/// A C# file of random values for the reference app's `fill`:
+/// `RefAppValues.All`, each (CDDL type, seed, a function building the value).
+/// A value the classes can't hold is a comment, with why.
+pub fn csharp_file(
+    module: &IrModule,
+    values: &[(String, u64, Value)],
+    header: &[String],
+) -> String {
+    let names = CsNames::new(module);
+    let mut out = String::new();
+    for l in header {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out.push_str(
+        "// Random values of each type, built with the generated classes (dgtlrift/cddlc#281).\n",
+    );
+    out.push_str("static class RefAppValues\n{\n");
+    out.push_str("    public static readonly List<(string Type, ulong Seed, Func<object> Make)> All = new()\n    {\n");
+    for (kind, seed, v) in values {
+        match csharp(module, &names, &TypeRef::Named(kind.as_str().into()), v) {
+            Ok(e) => out.push_str(&format!(
+                "        ({}, {seed}UL, () => {e}),\n",
+                cs_str(kind)
+            )),
+            Err(why) => out.push_str(&format!(
+                "        // seed {seed}: can't be written: {why}\n"
+            )),
+        }
+    }
+    out.push_str("    };\n}\n");
+    out
+}

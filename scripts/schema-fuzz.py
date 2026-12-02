@@ -132,7 +132,20 @@ def validate_many(cddlc, schema, includes, kind, outputs, folder):
 
 # Languages whose reference app builds values with the generated types
 # (`cddlc sample --as LANG`, `refapp fill`): the serializer goes first.
-FILL_LANGS = {"python"}
+FILL_LANGS = {"python", "csharp"}
+
+
+def fill_values(lang, cmd, work):
+    """Where a language's values go, how to make them part of its app, and the
+    fill command: Python reads them at run time; C# compiles them in."""
+    if lang == "python":
+        values = work / "values.python.py"
+        return values, None, cmd + ["fill", "--values", str(values)]
+    if lang == "csharp":
+        refapp = Path(cmd[1]).parent.parent
+        rebuild = ["dotnet", "build", str(refapp), "-c", "Release", "--nologo", "-v", "q", "-o", str(refapp / "out")]
+        return refapp / "RefAppValues.cs", rebuild, cmd + ["fill"]
+    raise ValueError(lang)
 
 
 def fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats):
@@ -141,7 +154,7 @@ def fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats):
     validate` and decoded by every other language (dgtlrift/cddlc#281)."""
     for lang in [l for l in apps if l in FILL_LANGS]:
         cmd, env = apps[lang]
-        values = work / f"values.{lang}.py"
+        values, rebuild, fill_cmd = fill_values(lang, cmd, work)
         args = [a.cddlc, "sample", "--cddl", str(schema), "--seed", str(seed), "--count", str(a.count),
                 "--as", lang, "-o", str(values)] + includes
         if len(kinds) == 1:
@@ -149,7 +162,15 @@ def fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats):
         if run(args).returncode or not values.exists():
             continue
         stats["not-expressible"] += values.read_text().count("can't be written")
-        r = run(cmd + ["fill", "--values", str(values)], env=env)
+        if rebuild:
+            b = run(rebuild)
+            if b.returncode:
+                # The values didn't compile: cddlc wrote code the generated
+                # types don't take.
+                finding("build", language=lang, stage="fill", message=(b.stdout + b.stderr)[-4000:],
+                        replay={"values": " ".join(args), "build": " ".join(rebuild)})
+                continue
+        r = run(fill_cmd, env=env)
         by_kind = {}
         for line in r.stdout.splitlines():
             try:
@@ -168,8 +189,7 @@ def fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats):
                 stats["runs"] += 1
                 s = rep.get("seed")
                 base = dict(language=lang, stage="fill", type=kind, seed=s, report=rep,
-                            replay={"values": " ".join(args),
-                                    "fill": f"{' '.join(cmd)} fill --values {values} --type {kind}"})
+                            replay={"values": " ".join(args), "fill": f"{' '.join(fill_cmd)} --type {kind}"})
                 out = bytes.fromhex(rep["output"]) if rep.get("output") else None
                 if out is not None:
                     outputs[str(s)] = out

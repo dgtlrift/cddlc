@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use backend_interop::values::{python, python_module};
+use backend_interop::values::{csharp, csharp_file, python, python_module, CsNames};
 use cddlc_ir::{IrModule, TypeRef};
 use cddlc_validate::Value;
 
@@ -98,5 +98,74 @@ fn a_module_of_values_by_type_and_seed() {
     assert!(
         py.contains("VALUES[\"stamp\"].append((9, lambda: lib.Stamp(value=5)))"),
         "{py}"
+    );
+}
+
+// ── C# ──
+
+#[test]
+fn csharp_objects_choices_and_collections() {
+    let m = lower(SCHEMA);
+    let n = CsNames::new(&m);
+    let v = Value::Map(vec![
+        (Value::Text("id".into()), Value::Uint(7)),
+        (Value::Text("ok".into()), Value::Bool(true)),
+        (Value::Text("gone".into()), Value::Null),
+        (Value::Text("extra".into()), Value::Int(i64::MIN)),
+    ]);
+    assert_eq!(
+        csharp(&m, &n, &named("step"), &v).unwrap(),
+        "new global::V.Step { Id = 7UL, Ok = true, Gone = DBNull.Value, Extra = { [\"extra\"] = long.MinValue } }"
+    );
+    let circle = Value::Map(vec![(Value::Text("r".into()), Value::SizedFloat(1.5, 32))]);
+    assert_eq!(
+        csharp(&m, &n, &named("shape"), &circle).unwrap(),
+        "new global::V.Shape.Circle(new global::V.Circle { R = 1.5f })"
+    );
+    assert_eq!(
+        csharp(&m, &n, &named("shape"), &Value::Text("none".into())).unwrap(),
+        "global::V.Shape.None.Instance"
+    );
+    let t = Value::Map(vec![(Value::Text("k".into()), Value::Uint(1))]);
+    assert_eq!(
+        csharp(&m, &n, &named("labels"), &t).unwrap(),
+        "new global::V.Labels { Entries = { [\"k\"] = 1UL } }"
+    );
+    // A tagged alias takes its value in its constructor.
+    assert_eq!(
+        csharp(
+            &m,
+            &n,
+            &named("stamp"),
+            &Value::Tag(1, Box::new(Value::Uint(5)))
+        )
+        .unwrap(),
+        "new global::V.Stamp(5UL)"
+    );
+}
+
+#[test]
+fn csharp_plain_alias_sets_its_value() {
+    let m = lower("count = uint");
+    let n = CsNames::new(&m);
+    assert_eq!(
+        csharp(&m, &n, &named("count"), &Value::Uint(3)).unwrap(),
+        "new global::V.Count { Value = 3UL }"
+    );
+}
+
+#[test]
+fn csharp_file_lists_the_values() {
+    let m = lower(SCHEMA);
+    let values = vec![(
+        "stamp".to_string(),
+        9,
+        Value::Tag(1, Box::new(Value::Uint(5))),
+    )];
+    let cs = csharp_file(&m, &values, &["// header".to_string()]);
+    assert!(cs.contains("static class RefAppValues"), "{cs}");
+    assert!(
+        cs.contains("(\"stamp\", 9UL, () => new global::V.Stamp(5UL)),"),
+        "{cs}"
     );
 }

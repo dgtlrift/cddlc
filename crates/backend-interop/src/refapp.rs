@@ -504,6 +504,104 @@ const CSHARP_MAIN: &str = r#"
         return report;
     }
 
+    /// Whether two values are the same: by their runtime types and public
+    /// properties, through lists, dictionaries, byte arrays and the nested
+    /// classes of a choice.
+    static bool Same(object? a, object? b)
+    {
+        if (a is null || b is null) return a is null && b is null;
+        if (a.GetType() != b.GetType()) return false;
+        if (a is string || a.GetType().IsPrimitive || a is decimal || a is DBNull) return a.Equals(b);
+        if (a is byte[] x && b is byte[] y) return x.AsSpan().SequenceEqual(y);
+        if (a is System.Collections.IDictionary da && b is System.Collections.IDictionary db)
+        {
+            if (da.Count != db.Count) return false;
+            // Keys by value: a choice-typed key is a class compared by reference.
+            foreach (System.Collections.DictionaryEntry e in da)
+            {
+                bool found = false;
+                foreach (System.Collections.DictionaryEntry f in db)
+                    if (Same(e.Key, f.Key)) { found = Same(e.Value, f.Value); break; }
+                if (!found) return false;
+            }
+            return true;
+        }
+        if (a is System.Collections.IList la && b is System.Collections.IList lb)
+        {
+            if (la.Count != lb.Count) return false;
+            for (int i = 0; i < la.Count; i++) if (!Same(la[i], lb[i])) return false;
+            return true;
+        }
+        foreach (var p in a.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+        {
+            if (p.GetIndexParameters().Length > 0) continue;
+            if (!Same(p.GetValue(a), p.GetValue(b))) return false;
+        }
+        return true;
+    }
+
+    /// Values built with the generated classes (`cddlc sample --as csharp`,
+    /// compiled in as RefAppValues): each encoded, decoded again and compared
+    /// with the value it was built as (dgtlrift/cddlc#281).
+    static int Fill(string? only, out string text)
+    {
+        var holder = typeof(RefApp).Assembly.GetType("RefAppValues");
+        var field = holder?.GetField("All");
+        if (field?.GetValue(null) is not System.Collections.IEnumerable all)
+        {
+            text = "";
+            Console.Error.WriteLine("refapp: no values: build with a RefAppValues.cs from `cddlc sample --as csharp`");
+            return 2;
+        }
+        var lines = new List<string>();
+        int code = 0;
+        foreach (var item in all)
+        {
+            var (kind, seed, make) = ((string, ulong, Func<object>))item;
+            if ((only is not null && kind != only) || !Types.ContainsKey(kind)) continue;
+            var report = new Dictionary<string, object> { ["language"] = "csharp", ["type"] = kind, ["command"] = "fill", ["seed"] = seed };
+            byte[] encoded;
+            object value;
+            try
+            {
+                value = make();
+                encoded = Types[kind].Encode(value);
+            }
+            catch (Exception e)
+            {
+                report["outcome"] = "encode-error";
+                report["error"] = new Dictionary<string, object> { ["message"] = $"{e.GetType().Name}: {e.Message}" };
+                code = Math.Max(code, 3);
+                lines.Add(JsonSerializer.Serialize(report));
+                continue;
+            }
+            report["output"] = Convert.ToHexString(encoded).ToLowerInvariant();
+            try
+            {
+                var back = Types[kind].Decode(encoded);
+                report["outcome"] = Same(value, back) ? "ok" : "changed";
+                if ((string)report["outcome"] == "changed") code = Math.Max(code, 1);
+            }
+            catch (Exception e)
+            {
+                report["outcome"] = "decode-error";
+                var error = new Dictionary<string, object> { ["message"] = $"{e.GetType().Name}: {e.Message}" };
+                if (e is CborDecodeException d)
+                {
+                    error["path"] = d.Path;
+                    error["expected"] = d.Expected;
+                    if (d.Offset is int offset) error["offset"] = offset;
+                    if (d.Found is string found) error["found"] = found;
+                }
+                report["error"] = error;
+                code = Math.Max(code, 1);
+            }
+            lines.Add(JsonSerializer.Serialize(report));
+        }
+        text = string.Join("\n", lines);
+        return code;
+    }
+
     static int Main(string[] argv)
     {
         var cmd = argv.Length > 0 ? argv[0] : "";
@@ -512,14 +610,22 @@ const CSHARP_MAIN: &str = r#"
             foreach (var t in Types.Keys) Console.WriteLine(t);
             return 0;
         }
-        if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch") || argv.Length % 2 == 0)
+        if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch" && cmd != "fill") || argv.Length % 2 == 0)
         {
             Console.Error.WriteLine("usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
-                                    + " | batch --type T --in ITEMS.hex [--report FILE]");
+                                    + " | batch --type T --in ITEMS.hex [--report FILE] | fill [--type T] [--report FILE]");
             return 2;
         }
         var args = new Dictionary<string, string>();
         for (int i = 1; i + 1 < argv.Length; i += 2) args[argv[i]] = argv[i + 1];
+        if (cmd == "fill")
+        {
+            var rc = Fill(args.GetValueOrDefault("--type"), out var filled);
+            if (rc == 2) return 2;
+            if (args.TryGetValue("--report", out var fillReport)) File.WriteAllText(fillReport, filled);
+            else Console.WriteLine(filled);
+            return rc;
+        }
         if (!args.TryGetValue("--type", out var kind) || !Types.ContainsKey(kind) || !args.TryGetValue("--in", out var path))
         {
             Console.Error.WriteLine("refapp: --type <one of `refapp types`> and --in <file> are required");

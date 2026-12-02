@@ -27,6 +27,7 @@ pub enum Command {
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleCode {
     Python,
+    Csharp,
 }
 
 #[derive(Args, Debug)]

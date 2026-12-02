@@ -418,6 +418,10 @@ fn run_sample_code(
         crate::args::SampleCode::Python => {
             backend_interop::values::python_module(ir, &values, &header)
         }
+        crate::args::SampleCode::Csharp => {
+            let header: Vec<String> = header.iter().map(|l| l.replacen('#', "//", 1)).collect();
+            backend_interop::values::csharp_file(ir, &values, &header)
+        }
     };
     match &args.output {
         Some(path) => std::fs::write(path, text)?,

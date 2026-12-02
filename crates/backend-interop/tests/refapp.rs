@@ -109,3 +109,23 @@ fn python_app_has_a_fill_command() {
     assert!(py.contains("if back == value:"), "{py}");
     assert!(py.contains("report[\"outcome\"] = \"changed\""), "{py}");
 }
+
+/// `fill` (C#): values compiled in as RefAppValues, compared with what comes
+/// back by value (dgtlrift/cddlc#281).
+#[test]
+fn csharp_app_has_a_fill_command() {
+    let f = files(InteropLangs {
+        csharp: true,
+        ..Default::default()
+    });
+    let cs = get(&f, "iot-interop/csharp/refapp/Program.cs");
+    assert!(
+        cs.contains("static int Fill(string? only, out string text)"),
+        "{cs}"
+    );
+    assert!(cs.contains("GetType(\"RefAppValues\")"), "{cs}");
+    assert!(
+        cs.contains("static bool Same(object? a, object? b)"),
+        "{cs}"
+    );
+}
