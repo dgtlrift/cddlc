@@ -35,6 +35,8 @@ impl Backend for CppBackend {
         let renamed =
             cddlc_codegen::rename_types(module, &cddlc_codegen::cpp_reserved_renames(module));
         let module = &renamed;
+        // Before anything asks whether a choice is a `std::variant`.
+        RECURSIVE.with(|r| *r.borrow_mut() = recursive_types(module));
         if let Some(msg) = unsupported_recursion(module, opts) {
             return Err(CodegenError::new(msg));
         }
@@ -1060,8 +1062,11 @@ inline DecodeError explain(const char *root) {
 
 /// A choice's alternative didn't decode: why, then back to the choice's depth.
 inline void attempt(std::vector<std::string> &attempts, const char *name, std::size_t depth) {
-    attempts.push_back(std::string(name) + ": " + explain(name).message());
     auto &s = state();
+    DecodeError e = explain(name);
+    // Failed on the item itself, saying nothing more: it wasn't this alternative.
+    if (s.steps.size() == depth && !(s.failed && s.fail_depth == depth)) e.expected = name;
+    attempts.push_back(std::string(name) + ": " + e.message());
     s.steps.resize(depth);
     s.failed = false;
 }
@@ -1102,7 +1107,37 @@ inline int decode_bytes(const uint8_t *data, std::size_t len, T &out, const Call
 
 // ── Recursion (dgtlrift/cddlc#156) ───────────────────────────────────────────
 
+/// The types in a cycle (one that holds itself, through others): a choice
+/// with one of them as an alternative keeps its first alternative's type, as
+/// a `std::variant` can't hold an incomplete type (it's boxed instead).
+fn recursive_types(module: &IrModule) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for (name, def) in &module.types {
+        let children: Vec<&TypeRef> = match def {
+            TypeDef::Struct(s) => s
+                .fields
+                .iter()
+                .map(|f| &f.ty)
+                .chain(s.rest.iter().map(|r| &r.val_ty))
+                .collect(),
+            TypeDef::Enum(e) => e.variants.iter().map(|v| &v.ty).collect(),
+            TypeDef::Array(a) => vec![&a.element],
+            TypeDef::Map(m) => vec![&m.key_ty, &m.val_ty],
+            TypeDef::Alias(a) => vec![&a.ty],
+        };
+        if children
+            .iter()
+            .any(|t| cddlc_codegen::is_indirect(name, t, module))
+        {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
 thread_local! {
+    /// The types in a cycle (`recursive_types`). Set for each `generate`.
+    static RECURSIVE: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
     /// `--dcbor`: floats in their shortest form, as nanocbor writes them;
     /// otherwise at their CDDL width. Set for each `generate`.
     static DCBOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1777,13 +1812,13 @@ fn emit_cpp_encode_field(
         TypeRef::Choice(cs) => match prim_choice(cs, opts) {
             // Whichever alternative the variant holds.
             Some(alts) => {
-                for (i, (p, t)) in alts.iter().enumerate() {
+                for (i, (a, t)) in alts.iter().enumerate() {
                     let kw = if i == 0 { "if" } else { "else if" };
                     w.line(&format!(
                         "{kw} (const auto *_c = std::get_if<{t}>(&{expr})) {{"
                     ));
                     w.indent();
-                    w.line(&format!("{};", cpp_encode_call(p, "(*_c)")));
+                    emit_cpp_encode_field(w, a, "(*_c)", &Occurrence::Required, opts);
                     w.dedent();
                     w.line("}");
                 }
@@ -2609,20 +2644,33 @@ fn emit_cpp_decode_field(
                 w.line("{");
                 w.indent();
                 w.line("bool _matched = false;");
-                for (p, t) in &alts {
+                // Why each alternative didn't decode, for the error.
+                w.line("const std::size_t _depth = detail::depth();");
+                w.line("std::vector<std::string> _attempts;");
+                for (a, t) in &alts {
                     w.line("if (!_matched) {");
                     w.indent();
                     w.line(&format!("nanocbor_value_t _probe = *({dec_expr});"));
                     w.line(&format!("{t} _alt{{}};"));
                     // `_alt`, not `_v`: the member being decoded may be `_v`
                     // itself, which an inner `_v` would shadow.
-                    w.line(&format!("if ({} >= 0) {{ *({dec_expr}) = _probe; {dest} = _alt; _matched = true; }}", cpp_decode_call(p, "_alt", "&_probe")));
+                    let read = match a {
+                        TypeRef::Primitive(p) => cpp_decode_call(p, "_alt", "&_probe"),
+                        _ => "decode(&_probe, _alt, cb, ctx)".to_owned(),
+                    };
+                    w.line(&format!(
+                        "if ({read} >= 0) {{ *({dec_expr}) = _probe; {dest} = std::move(_alt); _matched = true; }}"
+                    ));
+                    w.line(&format!(
+                        "else detail::attempt(_attempts, {:?}, _depth);",
+                        cddlc_codegen::cddl_type_text(a)
+                    ));
                     w.dedent();
                     w.line("}");
                 }
                 w.line(&format!(
-                    "if (!_matched) {}",
-                    cpp_fail(&format!("one of {}", cddlc_codegen::cddl_type_text(ty)))
+                    "if (!_matched) return detail::fail({:?}, false, std::move(_attempts));",
+                    format!("one of {}", cddlc_codegen::cddl_type_text(ty))
                 ));
                 w.dedent();
                 w.line("}");
@@ -3371,20 +3419,25 @@ fn cpp_typeref(ty: &TypeRef, opts: &CodegenOptions) -> String {
 /// A choice of primitives with distinct C++ types (`int / float`), which is a
 /// `std::variant` of them: each alternative and its C++ type. `None` for any
 /// other choice, which keeps its first alternative's type.
-fn prim_choice(cs: &[TypeRef], opts: &CodegenOptions) -> Option<Vec<(Primitive, String)>> {
-    let mut alts: Vec<(Primitive, String)> = Vec::new();
+fn prim_choice(cs: &[TypeRef], opts: &CodegenOptions) -> Option<Vec<(TypeRef, String)>> {
+    let mut alts: Vec<(TypeRef, String)> = Vec::new();
     for c in cs {
-        let TypeRef::Primitive(p) = c else {
-            return None;
+        let t = match c {
+            TypeRef::Primitive(Primitive::Any) => return None,
+            TypeRef::Primitive(p) => cpp_primitive(p, opts).to_owned(),
+            // A named alternative (dgtlrift/cddlc#279), unless it's in a cycle
+            // (it's boxed then) or this is JSON (an `nlohmann::json`).
+            TypeRef::Named(n)
+                if !opts.is_json() && !RECURSIVE.with(|r| r.borrow().contains(n.as_str())) =>
+            {
+                to_pascal_case(n)
+            }
+            _ => return None,
         };
-        if matches!(p, Primitive::Any) {
-            return None;
-        }
-        let t = cpp_primitive(p, opts).to_owned();
         if alts.iter().any(|(_, u)| *u == t) {
             return None;
         }
-        alts.push((p.clone(), t));
+        alts.push((c.clone(), t));
     }
     (alts.len() > 1).then_some(alts)
 }
