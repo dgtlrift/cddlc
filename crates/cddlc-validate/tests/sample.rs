@@ -38,7 +38,14 @@ fn every_reference_type_has_a_valid_sample() {
             let src = std::fs::read_to_string(&path).unwrap();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             check_all(&name, &src, SampleOptions::default());
-            check_all(&name, &src, SampleOptions { minimal: true });
+            check_all(
+                &name,
+                &src,
+                SampleOptions {
+                    minimal: true,
+                    seed: None,
+                },
+            );
             n += 1;
         }
     }
@@ -68,7 +75,15 @@ r = {
         r#"{"kind": "reading", "unit": "celsius", "id": 10, "name": "te", "key": h'000000', "level": -1, 1: false}"#,
     );
     // Minimal: no optional members.
-    assert!(!diag(src, "r", SampleOptions { minimal: true }).contains("unit"));
+    assert!(!diag(
+        src,
+        "r",
+        SampleOptions {
+            minimal: true,
+            seed: None
+        }
+    )
+    .contains("unit"));
 }
 
 #[test]

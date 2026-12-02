@@ -34,6 +34,16 @@ import cbor2
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# Every tag as a plain CBORTag: cbor2 turns some into its own objects (tag 1
+# into a datetime), which fails for an epoch no datetime holds, and drops
+# 55799. The comparison is of the data, not of what cbor2 makes of it.
+_RAW_TAGS = {t: (lambda tag: lambda value, _immutable: cbor2.CBORTag(tag, value))(t)
+             for t in list(range(0, 1100)) + [55799]}
+
+
+def loads(data):
+    return cbor2.loads(data, semantic_decoders=_RAW_TAGS)
+
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
@@ -113,7 +123,7 @@ def classify(report, expected):
     if out == expected:
         return "ok", None
     try:
-        d = first_difference(cbor2.loads(expected), cbor2.loads(out))
+        d = first_difference(loads(expected), loads(out))
     except Exception as e:
         return "different", f"undecodable output: {e}"
     return ("equal-except-encoding", None) if d is None else ("different", d)

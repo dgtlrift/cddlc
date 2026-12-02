@@ -45,6 +45,18 @@ pub struct SampleArgs {
     #[arg(long)]
     pub minimal: bool,
 
+    /// A random value from this seed: any alternative of a choice, optional
+    /// members there or not, repeat counts past the minimum, numbers and text
+    /// at their edges. The same seed gives the same value
+    #[arg(long, value_name = "N")]
+    pub seed: Option<u64>,
+
+    /// How many values to write, from seeds N, N+1, ...: a CBOR sequence, or
+    /// one per line for json and diag. A value that doesn't validate is left
+    /// out, with a warning
+    #[arg(long, value_name = "N", default_value_t = 1, requires = "seed")]
+    pub count: u64,
+
     /// Additional search paths for imported .cddl files (repeatable)
     #[arg(long, value_name = "DIR")]
     pub include_dir: Vec<PathBuf>,
