@@ -1,0 +1,11 @@
+; Reference schema: members named by quoted keys that aren't identifiers in
+; the target languages (dgtlrift/cddlc#271): a space, a leading digit, a dot,
+; and a keyword. Each becomes an identifier; the key stays as written.
+
+quoted-keys = {
+  name:        tstr,
+  ? "odd key": uint,
+  "2nd":       uint,
+  "class":     tstr,
+  "a.b":       bool,
+}
