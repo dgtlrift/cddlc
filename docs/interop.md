@@ -151,6 +151,20 @@ scripts/schema-fuzz.py --cddl /path/outside/repo/product.cddl \
 CDDLC_EXTERNAL_SCHEMAS=/path/a.cddl:/path/b.cddl scripts/test-all.sh
 ```
 
+It needs a built cddlc (`cargo build`), cbor2 >= 6 for the Python that runs it,
+and each language's toolchain. Python with cbor2 is easiest in a virtual
+environment:
+
+```bash
+python3 -m venv ~/.venvs/cddlc && ~/.venvs/cddlc/bin/pip install 'cbor2>=6.0' pytest
+export CDDLC_PYTHON=~/.venvs/cddlc/bin/python
+```
+
+If the Python running the script lacks cbor2 but `CDDLC_PYTHON` has it, the script
+runs again with `CDDLC_PYTHON`; otherwise it prints these commands and exits 2.
+A language whose toolchain is missing is skipped, with the commands that install
+it (from `cddlc-toolchains --check`). `scripts/refapp-matrix.py` does the same.
+
 The schema is only read from the path given; nothing is copied into the source
 tree. The work directory is a new temporary one by default. A work directory
 inside the repository must be under `target/`, which git ignores.
