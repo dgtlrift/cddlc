@@ -104,6 +104,105 @@ def validates(cddlc, schema, includes, kind, data, work):
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
+def validate_many(cddlc, schema, includes, kind, outputs, folder):
+    """`cddlc validate` of many items in one call: {name: (ok, message)}."""
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for name, data in outputs.items():
+        p = folder / f"{name}.cbor"
+        p.write_bytes(data)
+        paths[str(p)] = name
+    if not paths:
+        return {}
+    args = [a for p in paths for a in ("--cbor", p)]
+    r = run([cddlc, "validate", "--cddl", str(schema), "--type", kind] + args + includes)
+    result, current = {}, None
+    for line in r.stdout.splitlines() + r.stderr.splitlines():
+        path, sep, rest = line.partition(": ")
+        if sep and path in paths:
+            current = paths[path]
+            result[current] = (rest.startswith("OK"), rest)
+        elif current is not None and line.startswith("  "):
+            ok, msg = result[current]
+            result[current] = (ok, msg + "; " + line.strip())
+    for name in outputs:
+        result.setdefault(name, (False, "no result from cddlc validate"))
+    return result
+
+
+# Languages whose reference app builds values with the generated types
+# (`cddlc sample --as LANG`, `refapp fill`): the serializer goes first.
+FILL_LANGS = {"python"}
+
+
+def fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats):
+    """Values built with each language's generated types, encoded, decoded and
+    compared with what they were built as; their bytes checked with `cddlc
+    validate` and decoded by every other language (dgtlrift/cddlc#281)."""
+    for lang in [l for l in apps if l in FILL_LANGS]:
+        cmd, env = apps[lang]
+        values = work / f"values.{lang}.py"
+        args = [a.cddlc, "sample", "--cddl", str(schema), "--seed", str(seed), "--count", str(a.count),
+                "--as", lang, "-o", str(values)] + includes
+        if len(kinds) == 1:
+            args += ["--type", kinds[0]]
+        if run(args).returncode or not values.exists():
+            continue
+        stats["not-expressible"] += values.read_text().count("can't be written")
+        r = run(cmd + ["fill", "--values", str(values)], env=env)
+        by_kind = {}
+        for line in r.stdout.splitlines():
+            try:
+                rep = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rep.get("type") in kinds:
+                by_kind.setdefault(rep["type"], []).append(rep)
+        if r.returncode not in (0, 1) and not by_kind:
+            finding("encode", language=lang, stage="fill", message=(r.stderr or r.stdout)[-3000:])
+            continue
+        for kind, reps in by_kind.items():
+            stats["filled"] += len(reps)
+            outputs = {}
+            for rep in reps:
+                stats["runs"] += 1
+                s = rep.get("seed")
+                base = dict(language=lang, stage="fill", type=kind, seed=s, report=rep,
+                            replay={"values": " ".join(args),
+                                    "fill": f"{' '.join(cmd)} fill --values {values} --type {kind}"})
+                out = bytes.fromhex(rep["output"]) if rep.get("output") else None
+                if out is not None:
+                    outputs[str(s)] = out
+                    base.update(output=out.hex(), output_value=diag(out))
+                outcome = rep.get("outcome")
+                if outcome == "encode-error":
+                    finding("encode", **base, message=rep.get("error", {}).get("message"))
+                elif outcome == "decode-error":
+                    finding("decode", **base, message="its own bytes: " + str(rep.get("error", {}).get("message")))
+                elif outcome == "changed":
+                    err = rep.get("error", {})
+                    finding("changed", **base, message=f"{err.get('message')}\ndecoded {err.get('decoded')}")
+            # The bytes the serializer wrote must be valid for the schema.
+            checked = validate_many(a.cddlc, schema, includes, kind, outputs, work / "fill" / lang / kind)
+            for name, (ok, msg) in checked.items():
+                if not ok:
+                    finding("invalid-output", language=lang, stage="fill", type=kind, seed=int(name),
+                            output=outputs[name].hex(), output_value=diag(outputs[name]), message=msg)
+            valid = {n: b for n, b in outputs.items() if checked.get(n, (False,))[0]}
+            # Every other language decodes them.
+            names = sorted(valid, key=int)
+            for other, app in apps.items():
+                if other == lang or not names:
+                    continue
+                reports = batch(app, kind, [valid[n] for n in names], work / "fill" / f"from-{lang}.{other}.{kind}.hex")
+                for j, n in enumerate(names):
+                    stats["runs"] += 1
+                    verdict, detail = rm.classify(reports[j], valid[n])
+                    if verdict not in ("ok", "equal-except-encoding"):
+                        finding("interop", encoder=f"{lang} (fill)", language=other, type=kind, seed=int(n),
+                                input=valid[n].hex(), value=diag(valid[n]), report=reports[j], message=detail)
+
+
 def batch(app, kind, items, path):
     """Each item through one language's app: its reports, by index."""
     path.write_text("\n".join(i.hex() for i in items) + "\n")
@@ -131,6 +230,8 @@ def main():
     p.add_argument("--count", type=int, default=50, help="values per type")
     p.add_argument("--work", type=Path)
     p.add_argument("--redact", action="store_true")
+    p.add_argument("--no-fill", action="store_true",
+                   help="leave out values built with the generated types (the serializer first)")
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))
     a = p.parse_args()
@@ -150,7 +251,8 @@ def main():
     includes = [x for d in a.include_dir for x in ("--include-dir", str(d.resolve()))]
     print(f"schema-fuzz: {schema.name}, {', '.join(langs)}, seed {seed}, {a.count} values per type; work: {work}")
 
-    findings, stats = [], {"values": 0, "runs": 0, "equal-except-encoding": 0, "left-out": 0}
+    findings = []
+    stats = {"values": 0, "runs": 0, "equal-except-encoding": 0, "left-out": 0, "filled": 0, "not-expressible": 0}
 
     def finding(cls, **kw):
         f = {"class": cls, "likely": LIKELY[cls], **kw}
@@ -261,6 +363,10 @@ def main():
                             value=diag(outs[i]), report=reports[j], message=detail,
                             replay=replay(lang, seeds[i], outs[i]))
 
+    # 5. The serializer first: values built with each language's types.
+    if not a.no_fill:
+        fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats)
+
     return write_reports(work, a, schema, seed, findings, stats)
 
 
@@ -292,7 +398,8 @@ def markdown(schema_name, seed, findings, stats, redacted):
     lines = [f"# schema-fuzz: {schema_name}", "",
              f"Seed {seed}; {stats['values']} values, {stats['runs']} runs; "
              f"{stats['equal-except-encoding']} equal except encoding; {stats['left-out']} values left out "
-             f"(no valid value from that seed). **{len(findings)} finding(s).**", ""]
+             f"(no valid value from that seed); {stats.get('filled', 0)} values built with the generated types "
+             f"({stats.get('not-expressible', 0)} they can't hold). **{len(findings)} finding(s).**", ""]
     by_class = {}
     for f in findings:
         by_class.setdefault(f["class"], []).append(f)
@@ -343,7 +450,8 @@ def write_reports(work, a, schema, seed, findings, stats):
     for f in findings:
         counts[f["class"]] = counts.get(f["class"], 0) + 1
     summary = ", ".join(f"{n} {c}" for c, n in sorted(counts.items())) or "no findings"
-    print(f"schema-fuzz: {stats['values']} values, {stats['runs']} runs: {summary}")
+    print(f"schema-fuzz: {stats['values']} values, {stats.get('filled', 0)} built with the generated types, "
+          f"{stats['runs']} runs: {summary}")
     print(f"  report: {work / 'report.md'}")
     return 1 if findings else 0
 

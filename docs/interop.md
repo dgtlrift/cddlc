@@ -20,6 +20,7 @@ refapp types                                            the CDDL type names it k
 refapp decode    --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp roundtrip --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp batch     --type T --in items.hex [--report r.jsonl]
+refapp fill      --values values.py [--type T] [--report r.jsonl]      (Python, for now)
 ```
 
 - `--type` is the type's CDDL name (`sensor-reading`), whatever the language calls it.
@@ -29,6 +30,11 @@ refapp batch     --type T --in items.hex [--report r.jsonl]
 - `batch` decodes and re-encodes many items in one process: one item per line of
   `--in`, in hex, and one report per line out, each with the item's `index`. It's
   `decode` for each, and exits with the worst of their codes (dgtlrift/cddlc#281).
+- `fill` starts from the serializer instead (dgtlrift/cddlc#281). Its values come
+  from `cddlc sample --seed N --count N --as python` and are built with the
+  generated classes. Each is encoded, decoded again and compared with the value
+  it was built as. The report gives the bytes written (`output`) and the outcome:
+  `ok`, `changed`, `decode-error` (of its own bytes) or `encode-error`.
 - The report goes to `--report`, or to standard output.
 
 ## Exit codes
@@ -163,7 +169,12 @@ text at their edges. Then:
 
 1. each language decodes each value and encodes it again (`refapp batch`);
 2. bytes that aren't the original data are checked with `cddlc validate`;
-3. every other language decodes each language's bytes.
+3. every other language decodes each language's bytes;
+4. the serializer first: in each language with `refapp fill` (Python, for now),
+   values from `cddlc sample --as LANG` are built with the generated types, then
+   encoded, decoded and compared with what they were built as. Their bytes are
+   checked with `cddlc validate` and decoded by every other language.
+   `--no-fill` leaves this step out.
 
 Each failure is classified by where it happened:
 

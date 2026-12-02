@@ -24,6 +24,7 @@ use cddlc_ir::{
 use minicbor::encode::Encoder;
 
 pub mod refapp;
+pub mod values;
 
 // ── Public API ────────────────────────────────────────────────────────────────
 

@@ -92,3 +92,20 @@ fn apps_have_a_batch_command() {
     assert!(cs.contains("if (cmd == \"batch\")"), "{cs}");
     assert!(cs.contains("report[\"index\"] = index;"), "{cs}");
 }
+
+/// `fill` (Python): values built with the generated classes, encoded,
+/// decoded and compared with what they were built as (dgtlrift/cddlc#281).
+#[test]
+fn python_app_has_a_fill_command() {
+    let f = files(InteropLangs {
+        python: true,
+        ..Default::default()
+    });
+    let py = get(&f, "iot-interop/python/refapp.py");
+    assert!(
+        py.contains("def fill(values_path, only, report_path):"),
+        "{py}"
+    );
+    assert!(py.contains("if back == value:"), "{py}");
+    assert!(py.contains("report[\"outcome\"] = \"changed\""), "{py}");
+}

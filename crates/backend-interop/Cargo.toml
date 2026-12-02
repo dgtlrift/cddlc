@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 cddlc-ir      = { path = "../cddlc-ir" }
 cddlc-codegen = { path = "../cddlc-codegen" }
+cddlc-validate = { path = "../cddlc-validate" }
 backend-go    = { path = "../backend-go" }
 backend-java  = { path = "../backend-java" }
 backend-lua   = { path = "../backend-lua" }

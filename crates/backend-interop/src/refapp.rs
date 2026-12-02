@@ -101,7 +101,53 @@ fn python_app(module: &IrModule, opts: &CodegenOptions) -> String {
 
 const PYTHON_MAIN: &str = r#"
 USAGE = ("usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
-         " | batch --type T --in ITEMS.hex [--report FILE]")
+         " | batch --type T --in ITEMS.hex [--report FILE] | fill --values VALUES.py [--type T] [--report FILE]")
+
+
+def fill(values_path, only, report_path):
+    """Values built with the generated classes (`cddlc sample --as python`):
+    each encoded, decoded again, and compared with the value it was built as
+    (dgtlrift/cddlc#281). One report per value."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("refapp_values", values_path)
+    values = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(values)
+    lines, code = [], 0
+    for kind, made in values.VALUES.items():
+        if only and kind != only or kind not in TYPES:
+            continue
+        for seed, make in made:
+            report = {"language": "python", "type": kind, "command": "fill", "seed": seed}
+            try:
+                value = make()
+                encoded = value.encode()
+            except Exception as e:
+                report["outcome"] = "encode-error"
+                report["error"] = {"message": f"{type(e).__name__}: {e}"}
+                code = max(code, 3)
+                lines.append(json.dumps(report))
+                continue
+            report["output"] = encoded.hex()
+            try:
+                back = TYPES[kind].decode(encoded)
+            except Exception as e:
+                report["outcome"] = "decode-error"
+                error = {"message": f"{type(e).__name__}: {e}"}
+                for k in ("offset", "path", "found", "expected"):
+                    if getattr(e, k, None) is not None:
+                        error[k] = getattr(e, k)
+                report["error"] = error
+                code = max(code, 1)
+            else:
+                if back == value:
+                    report["outcome"] = "ok"
+                else:
+                    report["outcome"] = "changed"
+                    report["error"] = {"message": f"built {value!r}"[:2000], "decoded": f"{back!r}"[:2000]}
+                    code = max(code, 1)
+            lines.append(json.dumps(report))
+    write("\n".join(lines), report_path)
+    return code
 
 
 def one(kind, cmd, data):
@@ -141,6 +187,11 @@ def write(text, report_path):
 
 def run(cmd, args):
     kind, path, out, report_path = args.get("--type"), args.get("--in"), args.get("--out"), args.get("--report")
+    if cmd == "fill":
+        if not args.get("--values"):
+            print("refapp: fill needs --values <file from cddlc sample --as python>", file=sys.stderr)
+            return 2
+        return fill(args["--values"], kind, report_path)
     if kind not in TYPES or path is None:
         print("refapp: --type <one of `refapp types`> and --in <file> are required", file=sys.stderr)
         return 2
@@ -163,7 +214,7 @@ def run(cmd, args):
 
 
 def main(argv):
-    if len(argv) < 2 or argv[1] not in ("types", "decode", "roundtrip", "batch"):
+    if len(argv) < 2 or argv[1] not in ("types", "decode", "roundtrip", "batch", "fill"):
         print(USAGE, file=sys.stderr)
         return 2
     if argv[1] == "types":
