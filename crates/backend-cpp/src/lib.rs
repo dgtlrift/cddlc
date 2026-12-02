@@ -187,6 +187,10 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("#include <new>");
     w.line("#include <utility>");
     w.line("#include <string_view>");
+    w.line("#include <string>");
+    w.line("#include <type_traits>");
+    w.line("#include <cctype>");
+    w.line("#include <cstdio>");
     w.line("#include <array>");
     w.line("#include <vector>");
     w.line("#include <cstring>");
@@ -350,6 +354,25 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
         w.line("}");
         w.blank();
     }
+
+    // Decode errors (dgtlrift/cddlc#164): each type's CDDL name, for an
+    // error at the root, then the runtime.
+    for (_, def) in &module.types {
+        w.line(&format!(
+            "inline const char *cddl_name(const {} *) {{ return {:?}; }}",
+            to_pascal_case(def.name()),
+            def.name()
+        ));
+    }
+    w.blank();
+    for l in CPP_DECODE_ERRORS.lines() {
+        if l.is_empty() {
+            w.blank();
+        } else {
+            w.line(l);
+        }
+    }
+    w.blank();
 
     w.line(&format!("}} // namespace {ns}"));
     w.blank();
@@ -793,17 +816,289 @@ fn emit_cpp_repeat_check(w: &mut IndentWriter, f: &cddlc_ir::FieldDef, n: &str) 
     let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
     if min > 0 {
         w.line(&format!(
-            "if ({n} < {min}) return -1; // too few '{}' items",
+            "if ({n} < {min}) return detail::fail(\"at least {min} '{}' items\");",
             f.name
         ));
     }
     if let Some(max) = max {
         w.line(&format!(
-            "if ({n} > {max}) return -1; // too many '{}' items",
+            "if ({n} > {max}) return detail::fail(\"at most {max} '{}' items\");",
             f.name
         ));
     }
 }
+
+/// Decode errors that say where and why (dgtlrift/cddlc#164): the header's
+/// `DecodeError`, the path each decoder adds to while it reads, and
+/// `decode_bytes`, which fills the error.
+const CPP_DECODE_ERRORS: &str = r#"/// Why a value didn't decode (dgtlrift/cddlc#164): where (`path` from the root,
+/// `$.steps[1].ok`; `offset`, the item's byte offset), the item `found` there
+/// (diagnostic notation) and what was `expected`. `constraint`: the item was the
+/// right type, but broke a control (`.le`, `.size`, ...). `attempts`: why
+/// each of a choice's alternatives didn't decode.
+struct DecodeError {
+    std::string path{"$"};
+    std::size_t offset{0};
+    bool has_offset{false};
+    std::string found;
+    std::string expected;
+    bool constraint{false};
+    std::vector<std::string> attempts;
+
+    std::string message() const {
+        std::string m = path + ": " + (constraint ? expected : "expected " + expected);
+        if (!found.empty()) m += ", found " + found;
+        return m;
+    }
+};
+
+namespace detail {
+
+// The path to the item being decoded: each member or item adds its step and
+// the type it expects, and removes them when done; an error returns without
+// removing them, so they say where it happened. Off with
+// CDDLC_NO_DECODE_ERRORS, for targets without thread_local storage.
+struct Step {
+    std::string_view key;  // a text key, or
+    long long index;       // an index or integer key, when is_index
+    bool is_index;
+    const char *expected;
+};
+
+struct State {
+    std::vector<Step> steps;
+    const uint8_t *data{nullptr};
+    std::size_t len{0};
+    bool failed{false};  // fail() said why, at depth fail_depth
+    std::size_t fail_depth{0};
+    std::string expected;
+    bool constraint{false};
+    std::vector<std::string> attempts;
+};
+
+inline State &state() {
+#ifndef CDDLC_NO_DECODE_ERRORS
+    thread_local State s;
+#else
+    static State s;  // the cause only: no path is kept
+#endif
+    return s;
+}
+
+#ifndef CDDLC_NO_DECODE_ERRORS
+inline void enter(std::string_view key, const char *expected) { state().steps.push_back({key, 0, false, expected}); }
+inline void enter_index(long long index, const char *expected) { state().steps.push_back({{}, index, true, expected}); }
+inline void leave() { state().steps.pop_back(); }
+#else
+inline void enter(std::string_view, const char *) {}
+inline void enter_index(long long, const char *) {}
+inline void leave() {}
+#endif
+
+/// A table's key as a step: text, or an integer.
+template <class K>
+inline void enter_key(const K &key, const char *expected) {
+    if constexpr (std::is_convertible_v<const K &, std::string_view>) enter(std::string_view(key), expected);
+    else if constexpr (std::is_integral_v<K>) enter_index(static_cast<long long>(key), expected);
+    else enter("?", expected);
+}
+
+/// Fails here, saying what was expected: returns -1, for `return fail(...)`.
+inline int fail(const char *expected, bool constraint = false,
+                std::vector<std::string> attempts = {}) {
+    auto &s = state();
+    s.failed = true;
+    s.fail_depth = s.steps.size();
+    s.expected = expected;
+    s.constraint = constraint;
+    s.attempts = std::move(attempts);
+    return -1;
+}
+
+inline std::string path_text(const std::vector<Step> &steps) {
+    std::string p = "$";
+    for (const auto &s : steps) {
+        if (s.is_index) {
+            p += "[" + std::to_string(s.index) + "]";
+            continue;
+        }
+        bool ident = !s.key.empty() && (std::isalpha(static_cast<unsigned char>(s.key[0])) || s.key[0] == '_');
+        for (char c : s.key) ident = ident && (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-');
+        if (ident) {
+            p += "." + std::string(s.key);
+        } else {
+            p += "[\"";
+            for (char c : s.key) {
+                if (c == '"' || c == '\\') p += '\\';
+                p += c;
+            }
+            p += "\"]";
+        }
+    }
+    return p;
+}
+
+/// The item at `v`, in short diagnostic notation.
+inline std::string diag(nanocbor_value_t v) {
+    switch (nanocbor_get_type(&v)) {
+    case NANOCBOR_TYPE_UINT: { uint64_t x; if (nanocbor_get_uint64(&v, &x) >= 0) return std::to_string(x); break; }
+    case NANOCBOR_TYPE_NINT: { int64_t x; if (nanocbor_get_int64(&v, &x) >= 0) return std::to_string(x); break; }
+    case NANOCBOR_TYPE_TSTR: {
+        const uint8_t *p; size_t l;
+        if (nanocbor_get_tstr(&v, &p, &l) < 0) break;
+        std::string q = "\"";
+        for (size_t i = 0; i < l && i < 32; i++) {
+            char c = static_cast<char>(p[i]);
+            if (c == '"' || c == '\\') q += '\\';
+            q += c;
+        }
+        return q + (l > 32 ? "...\"" : "\"");
+    }
+    case NANOCBOR_TYPE_BSTR: {
+        const uint8_t *p; size_t l;
+        if (nanocbor_get_bstr(&v, &p, &l) < 0) break;
+        static const char *hex = "0123456789abcdef";
+        std::string h = "h'";
+        for (size_t i = 0; i < l && i < 16; i++) { h += hex[p[i] >> 4]; h += hex[p[i] & 15]; }
+        return h + (l > 16 ? "...'" : "'");
+    }
+    case NANOCBOR_TYPE_ARR: {
+        nanocbor_value_t in;
+        if (nanocbor_enter_array(&v, &in) < 0) break;
+        return "array(" + (nanocbor_container_indefinite(&in) ? std::string("_") : std::to_string(nanocbor_array_items_remaining(&in))) + ")";
+    }
+    case NANOCBOR_TYPE_MAP: {
+        nanocbor_value_t in;
+        if (nanocbor_enter_map(&v, &in) < 0) break;
+        return "map(" + (nanocbor_container_indefinite(&in) ? std::string("_") : std::to_string(nanocbor_map_items_remaining(&in))) + ")";
+    }
+    case NANOCBOR_TYPE_TAG: {
+        uint64_t t;
+        if (nanocbor_get_tag64(&v, &t) < 0) break;
+        return std::to_string(t) + "(" + diag(v) + ")";
+    }
+    case NANOCBOR_TYPE_FLOAT: {
+        bool b; double d;
+        nanocbor_value_t c = v;
+        if (nanocbor_get_bool(&c, &b) >= 0) return b ? "true" : "false";
+        c = v;
+        if (nanocbor_get_null(&c) >= 0) return "null";
+        c = v;
+        if (nanocbor_get_undefined(&c) >= 0) return "undefined";
+        c = v;
+        if (nanocbor_get_double(&c, &d) >= 0) { char buf[32]; std::snprintf(buf, sizeof buf, "%.17g", d); return buf; }
+        break;
+    }
+    }
+    return {};
+}
+
+/// The byte offset of the item a path names: in a map, a key; in an array,
+/// an index.
+inline bool locate(const uint8_t *data, std::size_t len, const std::vector<Step> &steps, std::size_t &offset) {
+    nanocbor_value_t v;
+    nanocbor_decoder_init(&v, data, len);
+    for (const auto &s : steps) {
+        uint64_t tag;
+        while (nanocbor_get_type(&v) == NANOCBOR_TYPE_TAG) if (nanocbor_get_tag64(&v, &tag) < 0) return false;
+        nanocbor_value_t in;
+        int type = nanocbor_get_type(&v);
+        if (type == NANOCBOR_TYPE_ARR && s.is_index) {
+            if (nanocbor_enter_array(&v, &in) < 0) return false;
+            for (long long i = 0; i < s.index; i++) if (nanocbor_skip(&in) < 0) return false;
+        } else if (type == NANOCBOR_TYPE_MAP) {
+            if (nanocbor_enter_map(&v, &in) < 0) return false;
+            for (;;) {
+                if (nanocbor_at_end(&in)) return false;
+                int kt = nanocbor_get_type(&in);
+                bool match = false;
+                if (kt == NANOCBOR_TYPE_TSTR && !s.is_index) {
+                    const uint8_t *p; size_t l;
+                    if (nanocbor_get_tstr(&in, &p, &l) < 0) return false;
+                    match = std::string_view(reinterpret_cast<const char *>(p), l) == s.key;
+                } else if ((kt == NANOCBOR_TYPE_UINT || kt == NANOCBOR_TYPE_NINT) && s.is_index) {
+                    int64_t k;
+                    if (nanocbor_get_int64(&in, &k) < 0) return false;
+                    match = k == s.index;
+                } else if (nanocbor_skip(&in) < 0) {
+                    return false;
+                }
+                if (match) break;
+                if (nanocbor_skip(&in) < 0) return false;
+            }
+        } else {
+            return false;
+        }
+        v = in;
+    }
+    offset = static_cast<std::size_t>(v.cur - data);
+    return true;
+}
+
+/// The error at the current path; `root`: what the outermost item should be.
+inline DecodeError explain(const char *root) {
+    auto &s = state();
+    DecodeError e;
+    e.path = path_text(s.steps);
+    if (s.failed && s.fail_depth == s.steps.size()) {
+        e.expected = s.expected;
+        e.constraint = s.constraint;
+        e.attempts = s.attempts;
+    } else {
+        e.expected = s.steps.empty() ? root : s.steps.back().expected;
+    }
+    std::size_t at;
+    if (s.data && locate(s.data, s.len, s.steps, at)) {
+        e.offset = at;
+        e.has_offset = true;
+        nanocbor_value_t v;
+        nanocbor_decoder_init(&v, s.data + at, s.len - at);
+        e.found = diag(v);
+    }
+    return e;
+}
+
+/// A choice's alternative didn't decode: why, then back to the choice's depth.
+inline void attempt(std::vector<std::string> &attempts, const char *name, std::size_t depth) {
+    attempts.push_back(std::string(name) + ": " + explain(name).message());
+    auto &s = state();
+    s.steps.resize(depth);
+    s.failed = false;
+}
+
+inline std::size_t depth() { return state().steps.size(); }
+
+} // namespace detail
+
+/// Decodes one item of `T`, all of `data`; on failure, `error` (if given) says
+/// where and why.
+template <class T>
+inline int decode_bytes(const uint8_t *data, std::size_t len, T &out, const Callbacks &cb, void *ctx,
+                        DecodeError *error = nullptr) {
+    auto &s = detail::state();
+    s.steps.clear();
+    s.failed = false;
+    s.data = data;
+    s.len = len;
+    nanocbor_value_t dec;
+    nanocbor_decoder_init(&dec, data, len);
+    int rc = decode(&dec, out, cb, ctx);
+    if (rc >= 0 && !nanocbor_at_end(&dec)) {
+        if (error) {
+            *error = DecodeError{};
+            error->expected = "the end of the input";
+            error->offset = static_cast<std::size_t>(dec.cur - data);
+            error->has_offset = true;
+            error->found = detail::diag(dec);
+        }
+        rc = -1;
+    } else if (rc < 0 && error) {
+        *error = detail::explain(cddl_name(static_cast<const T *>(nullptr)));
+    }
+    s.data = nullptr;
+    return rc;
+}
+"#;
 
 // ── Recursion (dgtlrift/cddlc#156) ───────────────────────────────────────────
 
@@ -1536,7 +1831,11 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             if let Some(tag) = s.tagged {
                 w.line("{ uint32_t tag;");
                 w.line("  if (nanocbor_get_tag(dec, &tag) < 0) return -1;");
-                w.line(&format!("  if (tag != {}) return -1; }}", tag.0));
+                w.line(&format!(
+                    "  if (tag != {}) {} }}",
+                    tag.0,
+                    cpp_fail(&format!("tag {}", tag.0))
+                ));
             }
             if s.encoding == cddlc_ir::StructEncoding::Array {
                 // A record: the members' values in order; optional ones last.
@@ -1552,6 +1851,8 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     .iter()
                     .filter(|f| f.occurrence.is_required())
                     .count();
+                // The item's index, for a decode error's path.
+                w.line("std::size_t _at = 0;");
                 if before.is_some() || repeated.is_some() {
                     w.line("std::size_t count = 0;");
                     w.line("{ nanocbor_value_t probe = arr; while (!nanocbor_at_end(&probe)) { if (nanocbor_skip(&probe) < 0) return -1; count++; } }");
@@ -1560,7 +1861,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 if let Some(ri) = repeated {
                     let rf = &s.fields[ri];
                     w.line(&format!(
-                        "if (count < {required}) return -1; /* too few items */"
+                        "if (count < {required}) return detail::fail(\"at least {required} items\");"
                     ));
                     w.line(&format!("std::size_t reps = count - {required};"));
                     if !is_heap(opts) {
@@ -1571,7 +1872,8 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                             opts.max_array,
                         );
                         w.line(&format!(
-                            "if (reps > {cap}) return -1; /* more items than its capacity */"
+                            "if (reps > {cap}) return detail::fail(\"at most {cap} '{}' items\");",
+                            rf.name
                         ));
                     }
                     emit_cpp_repeat_check(w, rf, "reps");
@@ -1586,6 +1888,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                         }
                         w.line("for (std::size_t i = 0; i < reps; i++) {");
                         w.indent();
+                        cpp_enter_index(w, "_at", &f.ty);
                         emit_cpp_decode_field(
                             w,
                             &f.ty,
@@ -1595,6 +1898,8 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                             "&arr",
                             opts,
                         );
+                        cpp_leave(w);
+                        w.line("_at++;");
                         w.dedent();
                         w.line("}");
                     } else if matches!(f.occurrence, Occurrence::Optional) {
@@ -1605,6 +1910,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                         }
                         w.indent();
                         w.line(&format!("{} _v{{}};", member_temp_type(s, f, opts)));
+                        cpp_enter_index(w, "_at", &f.ty);
                         emit_cpp_decode_field(
                             w,
                             &f.ty,
@@ -1614,11 +1920,17 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                             "&arr",
                             opts,
                         );
+                        cpp_leave(w);
+                        w.line("_at++;");
                         w.line(&format!("out.{fname} = std::move(_v);"));
                         w.dedent();
                         w.line("}");
                     } else {
-                        w.line("if (nanocbor_at_end(&arr)) return -1; /* missing item */");
+                        w.line(&format!(
+                            "if (nanocbor_at_end(&arr)) {}",
+                            cpp_fail(&format!("item '{}' ({})", f.name, to_pascal_case(&s.name)))
+                        ));
+                        cpp_enter_index(w, "_at", &f.ty);
                         emit_cpp_decode_field(
                             w,
                             &f.ty,
@@ -1628,9 +1940,14 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                             "&arr",
                             opts,
                         );
+                        cpp_leave(w);
+                        w.line("_at++;");
                     }
                 }
-                w.line("if (!nanocbor_at_end(&arr)) return -1; /* too many items */");
+                w.line(&format!(
+                    "if (!nanocbor_at_end(&arr)) {}",
+                    cpp_fail(&format!("no more items ({})", to_pascal_case(&s.name)))
+                ));
                 w.line("nanocbor_leave_container(dec, &arr);");
                 w.line("return NANOCBOR_OK;");
                 w.dedent();
@@ -1685,6 +2002,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 };
                 w.line(&format!("if ({cond}) {{"));
                 w.indent();
+                cpp_enter_key(w, &f.key, &f.ty);
                 if matches!(f.occurrence, Occurrence::Optional) {
                     // Decode into the inner type, then set the optional: nanocbor
                     // writes through a pointer to the inner type, never an optional
@@ -1709,6 +2027,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                         opts,
                     );
                 }
+                cpp_leave(w);
                 if f.occurrence.is_required() {
                     w.line(&format!("have_{fname} = true;"));
                 }
@@ -1740,7 +2059,19 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                             cpp_typeref(&r.val_ty, opts)
                         ));
                     }
+                    if int_keys {
+                        w.line(&format!(
+                            "if (key_is_int) detail::enter_index(key_int, {0:?}); else detail::enter(key, {0:?});",
+                            cddlc_codegen::cddl_type_text(&r.val_ty)
+                        ));
+                    } else {
+                        w.line(&format!(
+                            "detail::enter(key, {:?});",
+                            cddlc_codegen::cddl_type_text(&r.val_ty)
+                        ));
+                    }
                     emit_cpp_decode_field(w, &r.val_ty, "e.second", &[], &r.name, "&map", opts);
+                    cpp_leave(w);
                     if is_heap(opts) {
                         w.line(&format!("out.{rname}.push_back(e);"));
                     } else {
@@ -1758,7 +2089,15 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 // has only the members its schema gives it (dgtlrift/cddlc#102).
                 None => {
                     w.line("if (cb.on_unknown_field) cb.on_unknown_field(ctx, key);");
-                    w.line("return -1;");
+                    if int_keys {
+                        w.line("if (key_is_int) detail::enter_index(key_int, \"\"); else detail::enter(key, \"\");");
+                    } else {
+                        w.line("detail::enter(key, \"\");");
+                    }
+                    w.line(&cpp_fail(&format!(
+                        "no other members ({})",
+                        to_pascal_case(&s.name)
+                    )));
                 }
             }
             w.dedent();
@@ -1767,8 +2106,13 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             w.line("}");
             for f in s.fields.iter().filter(|f| f.occurrence.is_required()) {
                 w.line(&format!(
-                    "if (!have_{}) return -1; /* missing member */",
-                    cddlc_codegen::cpp_ident(&f.name)
+                    "if (!have_{}) {}",
+                    cddlc_codegen::cpp_ident(&f.name),
+                    cpp_fail(&format!(
+                        "member '{}' ({})",
+                        cddlc_codegen::field_key_json(&f.key),
+                        to_pascal_case(&s.name)
+                    ))
                 ));
             }
             w.line("nanocbor_leave_container(dec, &map);");
@@ -1778,7 +2122,11 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             if let Some(tag) = e.tagged {
                 w.line("{ uint32_t tag;");
                 w.line("  if (nanocbor_get_tag(dec, &tag) < 0) return -1;");
-                w.line(&format!("  if (tag != {}) return -1; }}", tag.0));
+                w.line(&format!(
+                    "  if (tag != {}) {} }}",
+                    tag.0,
+                    cpp_fail(&format!("tag {}", tag.0))
+                ));
             }
             emit_cpp_enum_decode(w, e, opts);
         }
@@ -1786,7 +2134,11 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             if let Some(tag) = a.tagged {
                 w.line("{ uint32_t tag;");
                 w.line("  if (nanocbor_get_tag(dec, &tag) < 0) return -1;");
-                w.line(&format!("  if (tag != {}) return -1; }}", tag.0));
+                w.line(&format!(
+                    "  if (tag != {}) {} }}",
+                    tag.0,
+                    cpp_fail(&format!("tag {}", tag.0))
+                ));
             }
             let cap = capacity_value(
                 a.occurrence
@@ -1801,7 +2153,16 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 w.line("while (!nanocbor_at_end(&arr)) {");
                 w.indent();
                 w.line(&format!("{} item{{}};", cpp_typeref(&a.element, opts)));
+                cpp_enter_index(
+                    w,
+                    &format!(
+                        "out.items.size() * {}",
+                        flat_record(a, module).map_or(1, |r| r.fields.len())
+                    ),
+                    &a.element,
+                );
                 emit_cpp_array_item_decode(w, a, module, "item", opts);
+                cpp_leave(w);
                 w.line("out.items.push_back(item);");
                 w.dedent();
                 w.line("}");
@@ -1816,10 +2177,24 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 "while (!nanocbor_at_end(&arr) && out.count < {cap}) {{"
             ));
             w.indent();
+            cpp_enter_index(
+                w,
+                &format!(
+                    "out.count * {}",
+                    flat_record(a, module).map_or(1, |r| r.fields.len())
+                ),
+                &a.element,
+            );
             emit_cpp_array_item_decode(w, a, module, "out.items[out.count]", opts);
+            cpp_leave(w);
             w.line("out.count++;");
             w.dedent();
             w.line("}");
+            // More items than it holds: an error, not items left unread.
+            w.line(&format!(
+                "if (!nanocbor_at_end(&arr)) {}",
+                cpp_fail(&format!("at most {cap} items"))
+            ));
             w.line("nanocbor_leave_container(dec, &arr);");
             w.line("return NANOCBOR_OK;");
         }
@@ -1827,7 +2202,11 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             if let Some(tag) = a.tagged {
                 w.line("{ uint32_t tag;");
                 w.line("  if (nanocbor_get_tag(dec, &tag) < 0) return -1;");
-                w.line(&format!("  if (tag != {}) return -1; }}", tag.0));
+                w.line(&format!(
+                    "  if (tag != {}) {} }}",
+                    tag.0,
+                    cpp_fail(&format!("tag {}", tag.0))
+                ));
             }
             emit_cpp_decode_field(w, &a.ty, "out.value", &a.constraints, "value", "dec", opts);
             w.line("return NANOCBOR_OK;");
@@ -1836,7 +2215,11 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             if let Some(tag) = m.tagged {
                 w.line("{ uint32_t tag;");
                 w.line("  if (nanocbor_get_tag(dec, &tag) < 0) return -1;");
-                w.line(&format!("  if (tag != {}) return -1; }}", tag.0));
+                w.line(&format!(
+                    "  if (tag != {}) {} }}",
+                    tag.0,
+                    cpp_fail(&format!("tag {}", tag.0))
+                ));
             }
             let entry = format!(
                 "std::pair<{}, {}>",
@@ -1859,11 +2242,19 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                         .unwrap_or(&Capacity::Bounded(opts.max_array)),
                     opts.max_array,
                 );
-                w.line(&format!("if (out.count >= {cap}) return -1;"));
+                w.line(&format!(
+                    "if (out.count >= {cap}) {}",
+                    cpp_fail(&format!("at most {cap} entries"))
+                ));
             }
             w.line(&format!("{entry} e{{}};"));
             emit_cpp_decode_field(w, &m.key_ty, "e.first", &[], "key", "&map", opts);
+            w.line(&format!(
+                "detail::enter_key(e.first, {:?});",
+                cddlc_codegen::cddl_type_text(&m.val_ty)
+            ));
             emit_cpp_decode_field(w, &m.val_ty, "e.second", &[], "value", "&map", opts);
+            cpp_leave(w);
             if is_heap(opts) {
                 w.line("out.entries.push_back(e);");
             } else {
@@ -1907,13 +2298,29 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
         .variants
         .iter()
         .find(|v| payload_is(v, &|p| matches!(p, Primitive::Any)));
+    // The alternatives as CDDL writes them, for a decode error (dgtlrift/cddlc#164).
+    let choice: Vec<String> = e
+        .variants
+        .iter()
+        .map(cddlc_codegen::cddl_variant_text)
+        .collect();
+    let choice = format!("one of {}", choice.join(" / "));
+    let fail_choice = cpp_fail(&choice);
     let nomatch = if any.is_some() {
         "goto cddlc_any;"
     } else {
-        "return -1;"
+        fail_choice.as_str()
     };
     if any.is_some() {
         w.line("const nanocbor_value_t _start = *dec;");
+    }
+    let named = e.variants.iter().any(|v| {
+        matches!(v.ty, TypeRef::Named(_)) && cpp_variant_payload_in(&e.name, v, opts).is_some()
+    });
+    if named {
+        // Why each named alternative didn't decode.
+        w.line("const std::size_t _depth = detail::depth();");
+        w.line("std::vector<std::string> _attempts;");
     }
     w.line("switch (nanocbor_get_type(dec)) {");
 
@@ -2085,6 +2492,10 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
             w.line(&make(v, "v"));
             w.dedent();
             w.line("}");
+            w.line(&format!(
+                "detail::attempt(_attempts, {:?}, _depth);",
+                cddlc_codegen::cddl_variant_text(v)
+            ));
             w.dedent();
             w.line("}");
         }
@@ -2104,8 +2515,43 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
             w.dedent();
             w.line("}");
         }
-        None => w.line("return -1;"),
+        None if named => w.line(&format!(
+            "return detail::fail({choice:?}, false, std::move(_attempts));"
+        )),
+        None => w.line(&fail_choice),
     }
+}
+
+/// Before decoding an item: its step of the path and the type it expects,
+/// for a decode error (dgtlrift/cddlc#164); `cpp_leave` after.
+fn cpp_enter_key(w: &mut IndentWriter, key: &cddlc_ir::FieldKey, ty: &TypeRef) {
+    let expected = cddlc_codegen::cddl_type_text(ty);
+    match key {
+        cddlc_ir::FieldKey::Text(t) => {
+            w.line(&format!("detail::enter({:?}, {expected:?});", t.as_str()))
+        }
+        cddlc_ir::FieldKey::Int(n) => w.line(&format!("detail::enter_index({n}LL, {expected:?});")),
+        cddlc_ir::FieldKey::Uint(n) => w.line(&format!(
+            "detail::enter_index({}LL, {expected:?});",
+            (*n).min(i64::MAX as u64)
+        )),
+    }
+}
+
+fn cpp_enter_index(w: &mut IndentWriter, index: &str, ty: &TypeRef) {
+    w.line(&format!(
+        "detail::enter_index(static_cast<long long>({index}), {:?});",
+        cddlc_codegen::cddl_type_text(ty)
+    ));
+}
+
+fn cpp_leave(w: &mut IndentWriter) {
+    w.line("detail::leave();");
+}
+
+/// `return detail::fail("...")`: fails, saying what was expected.
+fn cpp_fail(expected: &str) -> String {
+    format!("return detail::fail({expected:?});")
 }
 
 fn emit_cpp_decode_field(
@@ -2129,7 +2575,10 @@ fn emit_cpp_decode_field(
                         "if (cb.on_error) cb.on_error(ctx, {{ErrorCode::ValidationFailed, {:?}}});",
                         field_name
                     ));
-                    w.line("return -1;");
+                    w.line(&format!(
+                        "return detail::fail({:?}, true);",
+                        cddlc_codegen::constraint_description(c)
+                    ));
                     w.dedent();
                     w.line("}");
                 }
@@ -2145,7 +2594,11 @@ fn emit_cpp_decode_field(
             w.line(&format!(
                 "  if (nanocbor_get_tag({dec_expr}, &tag) < 0) return -1;"
             ));
-            w.line(&format!("  if (tag != {}) return -1;", tag.0));
+            w.line(&format!(
+                "  if (tag != {}) {}",
+                tag.0,
+                cpp_fail(&format!("tag {}", tag.0))
+            ));
             emit_cpp_decode_field(w, inner, dest, constraints, field_name, dec_expr, opts);
             w.line("}");
         }
@@ -2167,7 +2620,10 @@ fn emit_cpp_decode_field(
                     w.dedent();
                     w.line("}");
                 }
-                w.line("if (!_matched) return -1;");
+                w.line(&format!(
+                    "if (!_matched) {}",
+                    cpp_fail(&format!("one of {}", cddlc_codegen::cddl_type_text(ty)))
+                ));
                 w.dedent();
                 w.line("}");
             }
@@ -2471,11 +2927,47 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
         w.blank();
     }
 
+    // An array where a map belongs: the error says where (the root) and what
+    // was found (dgtlrift/cddlc#164).
+    let maps: Vec<&StructDef> = module
+        .types
+        .values()
+        .filter_map(|d| match d {
+            TypeDef::Struct(s)
+                if s.encoding == cddlc_ir::StructEncoding::Map && s.tagged.is_none() =>
+            {
+                Some(s)
+            }
+            _ => None,
+        })
+        .collect();
+    for s in &maps {
+        let fn_name = cddlc_codegen::cpp_ident(&s.name);
+        w.line(&format!("static void test_{fn_name}_decode_error() {{"));
+        w.indent();
+        w.line("const uint8_t empty_array[] = {0x80};");
+        w.line(&format!("{} value{{}};", to_pascal_case(&s.name)));
+        w.line("DecodeError e;");
+        w.line("assert(decode_bytes(empty_array, sizeof empty_array, value, test_cb, nullptr, &e) < 0);");
+        w.line("assert(e.path == \"$\");");
+        w.line("assert(e.has_offset && e.offset == 0);");
+        w.line("assert(e.found == \"array(0)\");");
+        w.dedent();
+        w.line("}");
+        w.blank();
+    }
+
     w.line("int main() {");
     w.indent();
     for (_, def) in &module.types {
         let fn_name = cddlc_codegen::cpp_ident(def.name());
         w.line(&format!("test_{fn_name}_roundtrip();"));
+    }
+    for s in &maps {
+        w.line(&format!(
+            "test_{}_decode_error();",
+            cddlc_codegen::cpp_ident(&s.name)
+        ));
     }
     w.line("std::printf(\"All C++ roundtrip tests passed.\\n\");");
     w.line("return 0;");
