@@ -132,7 +132,8 @@ fn test_emits_all_files_with_all_langs() {
         &CodegenOptions::default(),
     );
     // vectors.json + vectors.cbor + 9 language harnesses
-    assert_eq!(files.len(), 11);
+    // 9 harnesses, the vectors twice, and the apps: C++, C# (2), Python.
+    assert_eq!(files.len(), 15);
 }
 
 #[test]
@@ -164,7 +165,7 @@ fn test_selective_langs() {
     };
     let files = generate(&lowered.module, &langs, &CodegenOptions::default());
     // vectors.json + vectors.cbor + rust + python = 4
-    assert_eq!(files.len(), 4);
+    assert_eq!(files.len(), 5, "vectors, Rust, Python and its app");
     assert!(files.iter().any(|f| f.path.ends_with("interop_test.rs")));
     assert!(files.iter().any(|f| f.path.ends_with("test_interop.py")));
     assert!(!files.iter().any(|f| f.path.ends_with("InteropTests.cs")));
@@ -449,7 +450,7 @@ status = "ok" / "warn"
         &InteropLangs::all(),
         &CodegenOptions::default(),
     );
-    assert_eq!(files.len(), 11);
+    assert_eq!(files.len(), 15);
     let json = files
         .iter()
         .find(|f| f.path.ends_with("vectors.json"))

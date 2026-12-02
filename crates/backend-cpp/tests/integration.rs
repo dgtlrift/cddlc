@@ -335,7 +335,7 @@ fn test_enum_variants_of_every_type() {
         "{src}"
     );
     assert!(
-        src.contains("nanocbor_fmt_double(enc, std::get<double>(val.value));"),
+        src.contains("cddlc_fmt_float64(enc, std::get<double>(val.value));"),
         "{src}"
     );
     assert!(src.contains("nanocbor_fmt_uint(enc, 7u);"), "{src}");

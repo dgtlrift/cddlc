@@ -1,0 +1,69 @@
+//! The reference applications (dgtlrift/cddlc#163, #164): emitted with the
+//! interop output for C++, C# and Python, each knowing every type by its CDDL
+//! name.
+
+use std::path::PathBuf;
+
+use backend_interop::{generate, InteropLangs};
+use cddlc_codegen::CodegenOptions;
+use cddlc_ir::lower;
+use cddlc_parser::parse_cddl;
+
+fn files(langs: InteropLangs) -> Vec<(String, String)> {
+    let src = "sensor-reading = { id: tstr, value: float32 }\nstatus = \"ok\" / \"error\"";
+    let parsed = parse_cddl(src, PathBuf::from("iot.cddl")).expect("parse");
+    let m = lower(&parsed.value, 16, 64).expect("lower").module;
+    generate(&m, &langs, &CodegenOptions::default())
+        .into_iter()
+        .map(|f| (f.path, f.content))
+        .collect()
+}
+
+fn get<'a>(files: &'a [(String, String)], path: &str) -> &'a str {
+    &files
+        .iter()
+        .find(|(p, _)| p == path)
+        .unwrap_or_else(|| panic!("{path}"))
+        .1
+}
+
+#[test]
+fn apps_for_cpp_csharp_python() {
+    let f = files(InteropLangs {
+        cpp: true,
+        csharp: true,
+        python: true,
+        ..Default::default()
+    });
+    let py = get(&f, "iot-interop/python/refapp.py");
+    assert!(py.contains("import iot as lib"), "{py}");
+    assert!(
+        py.contains("\"sensor-reading\": lib.SensorReading,"),
+        "{py}"
+    );
+    let cpp = get(&f, "iot-interop/cpp/refapp.cpp");
+    assert!(
+        cpp.contains("{\"sensor-reading\", &roundtrip<SensorReading>},"),
+        "{cpp}"
+    );
+    assert!(cpp.contains("{\"status\", &roundtrip<Status>},"), "{cpp}");
+    let cs = get(&f, "iot-interop/csharp/refapp/Program.cs");
+    assert!(
+        cs.contains("[\"sensor-reading\"] = (data => global::Iot.SensorReading.Decode("),
+        "{cs}"
+    );
+    let proj = get(&f, "iot-interop/csharp/refapp/iot-cbor.RefApp.csproj");
+    assert!(
+        proj.contains("<ProjectReference Include=\"../src/iot-cbor.csproj\" />"),
+        "{proj}"
+    );
+}
+
+#[test]
+fn no_apps_for_other_languages() {
+    let f = files(InteropLangs {
+        rust: true,
+        ..Default::default()
+    });
+    assert!(!f.iter().any(|(p, _)| p.contains("refapp")));
+}
