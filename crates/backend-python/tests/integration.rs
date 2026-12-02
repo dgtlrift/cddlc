@@ -518,13 +518,14 @@ fn test_semantic_decoders_and_cbor2_version() {
 }
 
 /// Issue #48: float16/float32 fields are written at their own CBOR width
-/// (cbor2 writes every Python float as float64); float64 is left alone.
+/// (cbor2 writes every Python float as float64); float64 through `_f64`, as
+/// cbor2 shortens +-inf and NaN (dgtlrift/cddlc#281).
 #[test]
 fn test_float_fields_keep_their_width() {
     let g = compile("r = { a: float16, b: float32, c: float64 }");
     assert!(g.source.contains("m[\"a\"] = _f16(self.a)"), "{}", g.source);
     assert!(g.source.contains("m[\"b\"] = _f32(self.b)"), "{}", g.source);
-    assert!(g.source.contains("m[\"c\"] = self.c"), "{}", g.source);
+    assert!(g.source.contains("m[\"c\"] = _f64(self.c)"), "{}", g.source);
     assert!(
         g.source.contains("cbor2.dumps(value, default=_default)"),
         "{}",
