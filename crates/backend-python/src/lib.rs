@@ -134,6 +134,13 @@ def _f32(v: float) -> _Float:
     return _Float(v, b"\xfa", ">f")
 
 
+def _f64(v: float) -> Any:
+    """A float64 at its width, as the other languages write it: cbor2 writes a
+    finite float as 8 bytes, but shortens +-inf and NaN to a half."""
+    v = float(v)
+    return v if math.isfinite(v) else _Float(v, b"\xfb", ">d")
+
+
 def _default(encoder: Any, value: Any) -> None:
     if isinstance(value, _Float):
         encoder.write(value.head + struct.pack(value.fmt, value.value))
@@ -412,6 +419,7 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     } else {
         w.line("import cbor2");
         w.line("import json");
+        w.line("import math");
         w.line("import re");
         w.line("import struct");
     }
@@ -1710,6 +1718,12 @@ fn py_to_raw(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> String {
         TypeRef::Primitive(Primitive::Null | Primitive::Undefined) => "None".into(),
         TypeRef::Primitive(Primitive::Float16) if !opts.is_json() => format!("_f16({expr})"),
         TypeRef::Primitive(Primitive::Float32) if !opts.is_json() => format!("_f32({expr})"),
+        // dCBOR writes the shortest form, as cbor2's canonical mode does.
+        TypeRef::Primitive(Primitive::Float64 | Primitive::Float)
+            if !opts.is_json() && !opts.dcbor =>
+        {
+            format!("_f64({expr})")
+        }
         TypeRef::Primitive(_) => expr.to_owned(),
         TypeRef::Named(_) => format!("{expr}._to_raw()"),
         TypeRef::Tagged(tag, inner) if !opts.is_json() => {
