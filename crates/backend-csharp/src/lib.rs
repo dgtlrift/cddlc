@@ -476,10 +476,11 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             w.dedent();
             w.line("}");
         } else {
+            let key = rest_key_cs(r, opts);
             w.line(&format!(
-                "public Dictionary<{}, {}> {pname} {{ get; set; }} = new();",
-                rest_key_cs(r, opts),
-                cs_typeref(&r.val_ty, opts)
+                "public Dictionary<{key}, {}> {pname} {{ get; set; }} = {};",
+                cs_typeref(&r.val_ty, opts),
+                cs_new_dictionary(&key)
             ));
         }
     }
@@ -533,6 +534,23 @@ fn text_rest(r: &cddlc_ir::MapRest) -> bool {
 }
 
 /// The C# type of a map's other entries' keys.
+/// The comparer a dictionary with `key` keys needs, if any: a `byte[]` key
+/// compares by its bytes, not by reference, so a key built again finds its
+/// entry (dgtlrift/cddlc#287). A choice's keys compare by their encoding
+/// (`emit_choice_equality`).
+fn cs_dictionary_comparer(key: &str) -> &'static str {
+    if key == "byte[]" {
+        "Cddl_.Bytes"
+    } else {
+        ""
+    }
+}
+
+/// `new(...)` for a dictionary with `key` keys, with its comparer.
+fn cs_new_dictionary(key: &str) -> String {
+    format!("new({})", cs_dictionary_comparer(key))
+}
+
 fn rest_key_cs(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> String {
     if text_rest(r) {
         "string".into()
@@ -1307,10 +1325,11 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         w.line(&format!("bool have{i} = false;"));
     }
     if let Some(r) = &s.rest {
+        let key = rest_key_cs(r, opts);
         w.line(&format!(
-            "var rest = new Dictionary<{}, {}>();",
-            rest_key_cs(r, opts),
-            cs_typeref(&r.val_ty, opts)
+            "var rest = new Dictionary<{key}, {}>({});",
+            cs_typeref(&r.val_ty, opts),
+            cs_dictionary_comparer(&key)
         ));
     }
     w.blank();
@@ -1537,6 +1556,12 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, ns: &str, opts: &CodegenOptions)
 
     w.line("public abstract void Encode(CborWriter writer);");
     w.blank();
+    emit_choice_equality(
+        w,
+        &type_name,
+        "() => Cddl_.Encoded(Encode)",
+        "() => Cddl_.Encoded(other.Encode)",
+    );
 
     // Decode: the first variant, in the CDDL's order, that the item matches.
     // Decodes all of `data`; an error says where and why (dgtlrift/cddlc#164).
@@ -1744,6 +1769,7 @@ fn emit_enum_json(w: &mut IndentWriter, e: &EnumDef, ns: &str, opts: &CodegenOpt
 
     w.line("public abstract byte[] ToJson();");
     w.blank();
+    emit_choice_equality(w, &type_name, "ToJson", "other.ToJson");
 
     // FromJson: the first variant, in the CDDL's order, that the value matches.
     w.line(&format!("public static {type_name} FromJson(byte[] data)"));
@@ -1832,6 +1858,24 @@ fn cs_json_from_element(ty: &TypeRef, el: &str, opts: &CodegenOptions) -> String
     }
 }
 
+/// A choice's `Equals` and `GetHashCode`: equal when the encodings are, as a
+/// map's keys compare, so a map keyed by a choice finds its entries
+/// (dgtlrift/cddlc#287). Without them, keys compared by reference: a decoded
+/// map's keys never equalled the ones it was built with. `mine` and `theirs`
+/// give this value's and `other`'s encoding.
+fn emit_choice_equality(w: &mut IndentWriter, type_name: &str, mine: &str, theirs: &str) {
+    w.line("/// <summary>Equal when the encodings are: the same item, as a map's keys compare.</summary>");
+    w.line("public override bool Equals(object? obj) =>");
+    w.line(&format!(
+        "    ReferenceEquals(this, obj) || obj is {type_name} other && Cddl_.SameEncoding({mine}, {theirs});"
+    ));
+    w.blank();
+    w.line(&format!(
+        "public override int GetHashCode() => Cddl_.EncodingHash({mine});"
+    ));
+    w.blank();
+}
+
 /// The JSON counterpart of `emit_cbor_helpers`: trying a choice's alternatives.
 fn emit_json_helpers(w: &mut IndentWriter) {
     for l in [
@@ -1846,6 +1890,48 @@ fn emit_json_helpers(w: &mut IndentWriter) {
         "                                      or OverflowException or JsonValidationException) { }",
         "        }",
         "        throw new JsonException(\"The value is none of the choice's alternatives\");",
+        "    }",
+        "",
+        "    /// <summary>Whether two encodings are the same: a choice's equality, as",
+        "    /// a map's keys compare (dgtlrift/cddlc#287). One that fails to encode",
+        "    /// equals nothing.</summary>",
+        "    public static bool SameEncoding(Func<byte[]> a, Func<byte[]> b)",
+        "    {",
+        "        var x = TryEncoding(a);",
+        "        var y = TryEncoding(b);",
+        "        return x is not null && y is not null && x.AsSpan().SequenceEqual(y);",
+        "    }",
+        "",
+        "    /// <summary>A hash of the encoding, to go with <see cref=\"SameEncoding\"/>.</summary>",
+        "    public static int EncodingHash(Func<byte[]> encoding)",
+        "    {",
+        "        var x = TryEncoding(encoding);",
+        "        if (x is null) return 0;",
+        "        var h = new HashCode();",
+        "        h.AddBytes(x);",
+        "        return h.ToHashCode();",
+        "    }",
+        "",
+        "    static byte[]? TryEncoding(Func<byte[]> encoding)",
+        "    {",
+        "        try { return encoding(); }",
+        "        catch (Exception) { return null; }",
+        "    }",
+        "",
+        "    /// <summary>Byte strings compared by their bytes, for a dictionary's keys.</summary>",
+        "    public static readonly IEqualityComparer<byte[]> Bytes = new BytesComparer();",
+        "",
+        "    sealed class BytesComparer : IEqualityComparer<byte[]>",
+        "    {",
+        "        public bool Equals(byte[]? x, byte[]? y) =>",
+        "            ReferenceEquals(x, y) || x is not null && y is not null && x.AsSpan().SequenceEqual(y);",
+        "",
+        "        public int GetHashCode(byte[] obj)",
+        "        {",
+        "            var h = new HashCode();",
+        "            h.AddBytes(obj);",
+        "            return h.ToHashCode();",
+        "        }",
         "    }",
         "",
         "    /// <summary>A key's text, from its JSON: a string's own text, else the raw JSON (`1`).</summary>",
@@ -2322,7 +2408,8 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
     w.indent();
 
     w.line(&format!(
-        "public Dictionary<{key_ty}, {val_ty}> Entries {{ get; }} = new();"
+        "public Dictionary<{key_ty}, {val_ty}> Entries {{ get; }} = {};",
+        cs_new_dictionary(&key_ty)
     ));
     w.blank();
     w.line(&format!("public static {type_name} Default => new();"));
@@ -2836,6 +2923,56 @@ fn emit_cbor_helpers(w: &mut IndentWriter) {
         "internal static class Cddl_",
         "{",
         "    public static object? ReadNull(CborReader reader) { reader.ReadNull(); return null; }",
+        "",
+        "    /// <summary>A value's CBOR, from its Encode.</summary>",
+        "    public static byte[] Encoded(Action<CborWriter> encode)",
+        "    {",
+        "        var w = new CborWriter(CborConformanceMode.Lax);",
+        "        encode(w);",
+        "        return w.Encode();",
+        "    }",
+        "",
+        "    /// <summary>Whether two encodings are the same: a choice's equality, as",
+        "    /// a map's keys compare (dgtlrift/cddlc#287). One that fails to encode",
+        "    /// equals nothing.</summary>",
+        "    public static bool SameEncoding(Func<byte[]> a, Func<byte[]> b)",
+        "    {",
+        "        var x = TryEncoding(a);",
+        "        var y = TryEncoding(b);",
+        "        return x is not null && y is not null && x.AsSpan().SequenceEqual(y);",
+        "    }",
+        "",
+        "    /// <summary>A hash of the encoding, to go with <see cref=\"SameEncoding\"/>.</summary>",
+        "    public static int EncodingHash(Func<byte[]> encoding)",
+        "    {",
+        "        var x = TryEncoding(encoding);",
+        "        if (x is null) return 0;",
+        "        var h = new HashCode();",
+        "        h.AddBytes(x);",
+        "        return h.ToHashCode();",
+        "    }",
+        "",
+        "    static byte[]? TryEncoding(Func<byte[]> encoding)",
+        "    {",
+        "        try { return encoding(); }",
+        "        catch (Exception) { return null; }",
+        "    }",
+        "",
+        "    /// <summary>Byte strings compared by their bytes, for a dictionary's keys.</summary>",
+        "    public static readonly IEqualityComparer<byte[]> Bytes = new BytesComparer();",
+        "",
+        "    sealed class BytesComparer : IEqualityComparer<byte[]>",
+        "    {",
+        "        public bool Equals(byte[]? x, byte[]? y) =>",
+        "            ReferenceEquals(x, y) || x is not null && y is not null && x.AsSpan().SequenceEqual(y);",
+        "",
+        "        public int GetHashCode(byte[] obj)",
+        "        {",
+        "            var h = new HashCode();",
+        "            h.AddBytes(obj);",
+        "            return h.ToHashCode();",
+        "        }",
+        "    }",
         "",
         "    public static void WriteFloat32(CborWriter writer, float value)",
         "    {",

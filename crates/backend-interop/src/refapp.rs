@@ -563,13 +563,12 @@ const CSHARP_MAIN: &str = r#"
         if (a is System.Collections.IDictionary da && b is System.Collections.IDictionary db)
         {
             if (da.Count != db.Count) return false;
-            // Keys by value: a choice-typed key is a class compared by reference.
+            // Each key is found the usual way, by the key type's equality (a
+            // choice's, or a byte string's comparer, dgtlrift/cddlc#287), and
+            // its value compared here.
             foreach (System.Collections.DictionaryEntry e in da)
             {
-                bool found = false;
-                foreach (System.Collections.DictionaryEntry f in db)
-                    if (Same(e.Key, f.Key)) { found = Same(e.Value, f.Value); break; }
-                if (!found) return false;
+                if (!db.Contains(e.Key) || !Same(e.Value, db[e.Key])) return false;
             }
             return true;
         }
