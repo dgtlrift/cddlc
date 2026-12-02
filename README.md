@@ -3,7 +3,7 @@
 `cddlc` parses [RFC 8610 CDDL](https://www.rfc-editor.org/rfc/rfc8610) schema files and generates
 serialization/deserialization code for multiple target languages.  A single `.cddl` schema
 produces a ready-to-build library — with types, encode/decode logic, and roundtrip tests — for
-Rust, C, C++, C#, Node.js/TypeScript, Python, Dart, Go, Java (SE or Jakarta EE), and Lua.
+Rust, C, C++, C#, Node.js/TypeScript, Python, Dart, Go, Java (SE or Jakarta EE), Lua and PHP.
 
 ## Why cddlc?
 
@@ -34,6 +34,7 @@ flowchart TD
     E9["backend-go\ngo.mod + .go + go test tests"]
     E10["backend-java\npom.xml + .java + JUnit tests\n(Java SE or Jakarta EE)"]
     E11["backend-lua\nrockspec + .lua + busted specs"]
+    E12["backend-php\ncomposer.json + .php + PHPUnit tests"]
     E8["backend-interop\nvectors.json + per-language\ninterop harnesses"]
     F["cddlc-cli\nArgument parsing\nImport resolution\nCycle detection\n→ drives the pipeline"]
     G["backend-buildtest\nReference schemas\nBuild validation harness"]
@@ -42,7 +43,7 @@ flowchart TD
     F --> B
     B --> C
     C --> D
-    D --> E1 & E2 & E3 & E4 & E5 & E6 & E7 & E9 & E10 & E11 & E8
+    D --> E1 & E2 & E3 & E4 & E5 & E6 & E7 & E9 & E10 & E11 & E12 & E8
     E1 & E2 & E3 & E4 & E5 & E6 & E7 & E9 & E10 & E11 --> G
 ```
 
@@ -66,6 +67,7 @@ Every crate is in this repository under `crates/`. Until 1.1.0 each was a submod
 | [`backend-go`](crates/backend-go) | Go 1.21+ + fxamacker/cbor (CBOR) or `encoding/json` (JSON) |
 | [`backend-java`](crates/backend-java) | Java 17 records + Jackson; Jakarta EE adds Bean Validation, and JSON-P / JSON-B for JSON |
 | [`backend-lua`](crates/backend-lua) | Lua 5.3+ with an embedded pure-Lua CBOR / JSON codec (no dependencies) |
+| [`backend-php`](crates/backend-php) | PHP 8.1+ Composer package with its own CBOR / JSON codec (no dependencies) and PHPUnit tests |
 | [`backend-interop`](crates/backend-interop) | Canonical CBOR test vectors + per-language decode/roundtrip harnesses |
 | [`backend-buildtest`](crates/backend-buildtest) | Reference schemas; build validation tests (invoke real toolchains) |
 
@@ -101,6 +103,7 @@ cddlc generate my_schema.cddl --lang go       --output generated/
 cddlc generate my_schema.cddl --lang java     --output generated/
 cddlc generate my_schema.cddl --lang java --java-flavor ee --output generated/   # Jakarta EE
 cddlc generate my_schema.cddl --lang lua      --output generated/
+cddlc generate my_schema.cddl --lang php      --output generated/
 ```
 
 Python's module is the schema's name in snake_case (`my_schema.py`). When that's the name of a
@@ -192,7 +195,7 @@ Arguments:
 
 Options:
   -l, --lang <LANG>               Target language [default: rust]
-                                  [values: rust, c, cpp, csharp, nodejs, python, dart, go, java, lua]
+                                  [values: rust, c, cpp, csharp, nodejs, python, dart, go, java, lua, php]
   -o, --output <DIR>              Output directory [default: ./generated]
       --format <FMT>              Serialization format [default: cbor]
                                   [values: cbor, json]
@@ -290,7 +293,7 @@ reading = {
 
 **The schema's boilerplate is carried over.** The comment block at the top of a `.cddl` file (a copyright or license notice, say) is repeated below the header in every generated file, with the `;` replaced by the target's comment syntax:
 
-| CDDL | C | C++, C#, Go, Java, Rust, TypeScript, Dart | Python, CMake, TOML, YAML | Lua | XML (`pom.xml`, `.csproj`) |
+| CDDL | C | C++, C#, Go, Java, Rust, TypeScript, Dart, PHP | Python, CMake, TOML, YAML | Lua | XML (`pom.xml`, `.csproj`, `phpunit.xml.dist`) |
 |---|---|---|---|---|---|
 | `; Copyright (c) 2026 Acme` | ` * Copyright (c) 2026 Acme` inside `/* … */` | `// Copyright (c) 2026 Acme` | `# Copyright (c) 2026 Acme` | `-- Copyright (c) 2026 Acme` | `  Copyright (c) 2026 Acme` inside `<!-- … -->` |
 
@@ -338,8 +341,8 @@ readings = [* sensor-reading]
 | Tables (open maps) | `props = { * tstr => any }`, `{ + uint => tstr }` | Any number of entries of the key and value types |
 | Maps with other entries | `device = { id: uint, * tstr => tstr }`, `{ ? 1 => int, * label => any }` | Named members plus an `extra` member holding the other entries; their keys are text, integers, or a choice of them (`label = int / tstr`) |
 
-| Type aliases | `device-id = tstr .size 16` | With optional constraints |
-| CBOR tags | `#6.1(uint)` | Tag verification on decode, emission on encode |
+| Type aliases | `device-id = tstr .size 16` | With optional constraints | ✓ |
+| CBOR tags | `#6.1(uint)` | Tag verification on decode, emission on encode | ✓ |
 | Generics | `pair<T> = [T, T]`, `pair<A, B> = [A, B]` | Monomorphised at use sites |
 | Sockets | `$value /= uint`, `$$ext //= ( ? note: tstr )` | A type socket is the choice of its `/=` types; a group socket adds its members |
 | Names | `session.status`, `$value`, `@owner` | `.` and `-` separate words, `$` and `@` are dropped: `SessionStatus`, `Value`, `Owner` |
@@ -371,6 +374,7 @@ encoding writes back unchanged; the others hold their CBOR or JSON library's val
 | Java | the runtime's raw value (`Object`) | the runtime's raw value (`Object`) |
 | Node | the value cborg decodes it to (`unknown`) | the value `JSON.parse` gives (`unknown`) |
 | Lua | the runtime's item, written back byte for byte | the runtime's item |
+| PHP | the runtime's `Item`, written back byte for byte | the runtime's `Item` |
 | Dart | package:cbor's `CborValue` | the value `jsonDecode` gives (`dynamic`) |
 
 A library's value comes back as the same value, though not always the same bytes: cbor2, Java and
@@ -379,30 +383,32 @@ how). A choice's `any` alternative takes any item the others don't.
 
 ## Backend Capability Matrix
 
-| Feature | Rust | C | C++ | C# | Node.js | Python | Dart | Go | Java | Lua |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| CBOR encode/decode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| JSON encode/decode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Structs | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Enums (string/int/mixed) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Arrays / typed lists | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Record arrays (`[a: uint, b: tstr]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Records with a repeated member (`[a: uint, * b: tstr, c: bstr]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Repeated groups in arrays (`[* (a: uint, b: tstr)]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Tables (`{ * tstr => V }`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Maps with other entries (`{ id: uint, * tstr => V }`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Feature | Rust | C | C++ | C# | Node.js | Python | Dart | Go | Java | Lua | PHP |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| CBOR encode/decode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| JSON encode/decode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Structs | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Enums (string/int/mixed) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Arrays / typed lists | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Record arrays (`[a: uint, b: tstr]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Records with a repeated member (`[a: uint, * b: tstr, c: bstr]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Repeated groups in arrays (`[* (a: uint, b: tstr)]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Tables (`{ * tstr => V }`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Maps with other entries (`{ id: uint, * tstr => V }`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Type aliases | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | CBOR tags | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Optional fields | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Roundtrip tests | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Inline constraint validation | ✓ | ✓ | ✓ | ✓ | partial | partial | — | ✓ | ✓ | ✓ |
-| dCBOR deterministic encoding | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ |
-| `#![no_std]` support | ✓ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
-| Interop test harness | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ |
+| Optional fields | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Roundtrip tests | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Inline constraint validation | ✓ | ✓ | ✓ | ✓ | partial | partial | — | ✓ | ✓ | ✓ | ✓ |
+| dCBOR deterministic encoding | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ |
+| `#![no_std]` support | ✓ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| Interop test harness | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | — |
 
 In CBOR, Rust, Python, Go, C, C++ and C# tables take integer or text keys. JSON objects
 have text keys, and the TypeScript, Java and Lua value models read a map's keys as text, so
-there tables need `tstr` keys.
+there tables need `tstr` keys. PHP holds a table with integer or text keys as a PHP array, and
+one with any other key type (`int / tstr`, a struct) as a list of `[key, value]` pairs, since a
+PHP array would turn the text key `"1"` into the integer `1`.
 
 A map member with an integer key (`? 1 => int`, as in COSE headers and CWT claims) is written
 with that integer key in CBOR, in every backend. In JSON, where object keys are text, the key is
@@ -412,7 +418,7 @@ A map with named members and other entries gets one more member, `extra` (or `ex
 when a member is already called `extra`), holding the other entries: a map from text key to
 value. Decoding puts every key that no named member has there; encoding writes them after the
 named members. Their keys must differ from the named members' keys: the Python, TypeScript,
-Go, Java, Lua and C# encoders (and C++ JSON) reject one that doesn't; the others write it
+Go, Java, Lua, PHP and C# encoders (and C++ JSON) reject one that doesn't; the others write it
 as is.
 
 The other entries' keys can also be integers, or a choice of integers and text, as in COSE's
@@ -420,7 +426,7 @@ header maps (`header_map = { Generic_Headers, * label => values }`, `label = int
 RFC 9052). An inline choice (`* (int / tstr) => any`, RFC 9203) becomes an enum of its own,
 `<rule>-key`. These keys are CBOR only: JSON objects have text keys, so JSON output refuses
 such a map with an error. In CBOR, Rust, C, C++, C#, Python and Go hold them, keyed by the key
-type; TypeScript, Java, Lua and Dart refuse them for now (#181).
+type; TypeScript, Java, Lua, Dart and PHP refuse them for now (#181).
 
 ---
 
@@ -604,6 +610,9 @@ and the test fails when one starts working, so the list stays current.
 - **Go**: `.regexp` constraints are not checked; `float16` is written at float32 width.
 - **Java**: `float16` is written at float32 width; Jakarta EE `@Size` on text counts UTF-16 chars, not UTF-8 bytes.
 - **Lua**: `float16` is written at float32 width; `.regexp` constraints are not checked; Lua 5.3+ only (no LuaJIT).
+- **PHP**: no interop harness or reference application yet; `.cbor`, `.cborseq` and the text
+  encodings (`.b64u`, `.json`, ...) aren't checked; 64-bit PHP only. A `uint` above `PHP_INT_MAX`
+  is held as its 64-bit pattern, a negative `int` (`sprintf('%u', $n)` prints it).
 - **Rust**: `ciborium` and `cbor4ii` runtime options are listed in the CLI but the backend only fully implements `minicbor`.
   A recursive type (`tree = { ? left: tree }`) holds a `Box` where it would contain itself, so with `--no-std`
   such a schema needs `alloc`. The runtime's own types live in modules of their own,
@@ -704,6 +713,7 @@ cddlc/
 │   ├── backend-go/
 │   ├── backend-java/
 │   ├── backend-lua/
+│   ├── backend-php/
 │   ├── backend-interop/       Cross-language interop vectors
 │   └── backend-buildtest/     Build validation harness
 ├── docs/

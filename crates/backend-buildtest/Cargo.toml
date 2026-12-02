@@ -22,6 +22,7 @@ backend-python = { path = "../backend-python" }
 backend-go     = { path = "../backend-go" }
 backend-java   = { path = "../backend-java" }
 backend-lua    = { path = "../backend-lua" }
+backend-php    = { path = "../backend-php" }
 backend-dart   = { path = "../backend-dart" }
 
 [dev-dependencies]

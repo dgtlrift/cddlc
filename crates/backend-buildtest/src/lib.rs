@@ -687,6 +687,58 @@ pub fn build_lua(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) ->
     build_result(schema_name, out, files.len(), ms)
 }
 
+/// Check and test a generated PHP package: `php -l` on every file, `composer
+/// install` (PHPUnit), then `vendor/bin/phpunit`.
+pub fn build_php(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -> BuildOutcome {
+    if let Err(reason) = toolchain::check(Lang::Php) {
+        return BuildOutcome::Skipped { reason };
+    }
+
+    write_files(work_dir, files).expect("write files");
+
+    let pkg_dir = files
+        .iter()
+        .find(|f| f.path.ends_with("composer.json"))
+        .map(|f| work_dir.join(Path::new(&f.path).parent().unwrap_or(Path::new("."))))
+        .unwrap_or_else(|| work_dir.to_path_buf());
+
+    let t0 = std::time::Instant::now();
+    let failed = |step: &str, out: Output| {
+        let (stdout, stderr) = format_output(&out);
+        BuildOutcome::Failed {
+            schema: schema_name.into(),
+            stdout: format!("[{step}]\n{stdout}"),
+            stderr,
+            exit_code: out.status.code(),
+        }
+    };
+
+    // Every file parses, including types no test reaches.
+    for f in files.iter().filter(|f| f.path.ends_with(".php")) {
+        let lint = run_cmd(Command::new("php").arg("-l").arg(work_dir.join(&f.path)));
+        if !lint.status.success() {
+            return failed(&format!("php -l {}", f.path), lint);
+        }
+    }
+
+    let install = run_cmd(
+        Command::new("composer")
+            .args(["install", "--no-interaction", "--no-progress"])
+            .current_dir(&pkg_dir),
+    );
+    if !install.status.success() {
+        return failed("composer install", install);
+    }
+
+    let out = run_cmd(
+        Command::new("php")
+            .arg("vendor/bin/phpunit")
+            .current_dir(&pkg_dir),
+    );
+    let ms = t0.elapsed().as_millis() as u64;
+    build_result(schema_name, out, files.len(), ms)
+}
+
 // ── Multi-schema runner ───────────────────────────────────────────────────────
 
 /// Run a build test for all reference schemas using one backend + build fn.

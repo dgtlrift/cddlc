@@ -25,10 +25,11 @@ pub enum Lang {
     Java,
     Lua,
     Dart,
+    Php,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 10] = [
+    pub const ALL: [Lang; 11] = [
         Lang::Rust,
         Lang::C,
         Lang::Cpp,
@@ -39,6 +40,7 @@ impl Lang {
         Lang::Java,
         Lang::Lua,
         Lang::Dart,
+        Lang::Php,
     ];
 
     /// The name `scripts/interop.sh` and `cddlc generate -l` use.
@@ -54,6 +56,7 @@ impl Lang {
             Lang::Java => "java",
             Lang::Lua => "lua",
             Lang::Dart => "dart",
+            Lang::Php => "php",
         }
     }
 
@@ -73,6 +76,7 @@ impl Lang {
             Lang::Java => "Java",
             Lang::Lua => "Lua",
             Lang::Dart => "Dart",
+            Lang::Php => "PHP",
         }
     }
 }
@@ -192,6 +196,8 @@ pub enum Need {
     Lua,
     Busted,
     Dart,
+    Php,
+    Composer,
 }
 
 impl Need {
@@ -213,6 +219,10 @@ impl Need {
             Need::Lua => "Lua 5.3 or later (lua)",
             Need::Busted => "busted (the Lua test runner)",
             Need::Dart => "the Dart SDK (dart)",
+            Need::Php => {
+                "PHP 8.1 or later (php), with mbstring and the XML extensions PHPUnit uses"
+            }
+            Need::Composer => "Composer (composer), PHP's package manager",
         }
     }
 }
@@ -319,6 +329,15 @@ fn install(need: Need, host: Host) -> Install {
         (Need::Dart, Pacman) => Cmd("dart is in the AUR: yay -S dart (or https://dart.dev/get-dart)"),
         (Need::Dart, Apk) => Cmd("the Dart SDK needs glibc; Alpine isn't supported: https://dart.dev/get-dart"),
         (Need::Dart, Dnf | Zypper | Unknown) => Cmd("install the Dart SDK: https://dart.dev/get-dart#install-a-zip-file"),
+
+        (Need::Php, Apt | Dnf) => P(&["php-cli", "php-mbstring", "php-xml"]),
+        (Need::Php, Zypper) => P(&["php8", "php8-mbstring", "php8-dom", "php8-xmlwriter", "php8-tokenizer"]),
+        (Need::Php, Pacman | Brew | Choco) => P(&["php"]),
+        (Need::Php, Apk) => P(&["php83", "php83-mbstring", "php83-dom", "php83-xml", "php83-xmlwriter", "php83-tokenizer"]),
+        (Need::Php, Unknown) => Cmd("install PHP 8.1 or later: https://www.php.net/downloads"),
+        (Need::Composer, Zypper) => P(&["php-composer2"]),
+        (Need::Composer, Unknown) => Cmd("install Composer: https://getcomposer.org/download/"),
+        (Need::Composer, _) => P(&["composer"]),
     }
 }
 
@@ -589,6 +608,35 @@ pub fn probe(lang: Lang) -> Result<(), Missing> {
                 need(Need::Dart, missing(Need::Dart))
             }
         }
+        Lang::Php => {
+            match find("php") {
+                None => need(Need::Php, missing(Need::Php)),
+                Some(php) => {
+                    // The version, and the extensions the package and PHPUnit need.
+                    let probe = "echo PHP_VERSION_ID >= 80100 ? 'ok' : PHP_VERSION, ' ', \
+                                 implode(',', array_filter(['mbstring', 'dom', 'xml', 'xmlwriter', 'tokenizer'], \
+                                 fn ($e) => !extension_loaded($e)));";
+                    let out = version_output(&php, &["-r", probe]).unwrap_or_default();
+                    let mut parts = out.trim().splitn(2, ' ');
+                    let version = parts.next().unwrap_or("");
+                    let lacking = parts.next().unwrap_or("").trim();
+                    if version != "ok" {
+                        need(
+                            Need::Php,
+                            format!("{}: found PHP {version}", Need::Php.describe()),
+                        )
+                    } else if !lacking.is_empty() {
+                        need(
+                            Need::Php,
+                            format!("{}: missing {lacking}", Need::Php.describe()),
+                        )
+                    }
+                }
+            }
+            if find("composer").is_none() {
+                need(Need::Composer, missing(Need::Composer))
+            }
+        }
     }
     if needs.is_empty() {
         Ok(())
@@ -741,6 +789,8 @@ mod tests {
             Need::Lua,
             Need::Busted,
             Need::Dart,
+            Need::Php,
+            Need::Composer,
         ];
         for host in [
             Host::Apt,

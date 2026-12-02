@@ -205,6 +205,7 @@ pub enum Language {
     Go,
     Java,
     Lua,
+    Php,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
