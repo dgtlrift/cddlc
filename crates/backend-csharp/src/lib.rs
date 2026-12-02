@@ -379,7 +379,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             if matches!(f.occurrence, Occurrence::Required) {
                 w.line("[JsonRequired]");
             }
-            if matches!(f.occurrence, Occurrence::Optional | Occurrence::Required) {
+            if cs_optional_nil(&f.ty, &f.occurrence) {
+                w.line("[JsonConverter(typeof(PresentNullJsonConverter))]");
+            } else if matches!(f.occurrence, Occurrence::Optional | Occurrence::Required) {
                 if matches!(cs_base(&f.ty), TypeRef::Primitive(Primitive::Bstr)) {
                     w.line("[JsonConverter(typeof(Base64UrlJsonConverter))]");
                 } else if cs_typeref(&f.ty, opts) == "object" {
@@ -978,6 +980,10 @@ fn emit_record_json_converter(
             None => format!("n > {i}"),
         };
         match f.occurrence {
+            // Present: its null is there (dgtlrift/cddlc#266).
+            Occurrence::Optional if cs_optional_nil(&f.ty, &f.occurrence) => w.line(&format!(
+                "{pname} = {present} ? ({el}.ValueKind == JsonValueKind.Null ? DBNull.Value : throw new JsonException(\"expected null\")) : null,"
+            )),
             Occurrence::Optional => w.line(&format!(
                 "{pname} = {present} ? ({ty}){} : null,",
                 cs_json_from_element(&f.ty, &el, opts)
@@ -1783,6 +1789,18 @@ fn emit_json_helpers(w: &mut IndentWriter) {
         "    public override void Write(Utf8JsonWriter writer, byte[] value, JsonSerializerOptions options)",
         "        => writer.WriteStringValue(Base64Url.Encode(value));",
         "}",
+        "",
+        "/// <summary>An optional nil member: present (DBNull.Value) when its null is there.</summary>",
+        "public sealed class PresentNullJsonConverter : JsonConverter<DBNull?>",
+        "{",
+        "    public override bool HandleNull => true;",
+        "",
+        "    public override DBNull? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)",
+        "        => reader.TokenType == JsonTokenType.Null ? DBNull.Value : throw new JsonException(\"expected null\");",
+        "",
+        "    public override void Write(Utf8JsonWriter writer, DBNull? value, JsonSerializerOptions options)",
+        "        => writer.WriteNullValue();",
+        "}",
     ] {
         if l.is_empty() { w.blank(); } else { w.line(l); }
     }
@@ -2583,6 +2601,15 @@ fn emit_cs_encode_typeref(w: &mut IndentWriter, ty: &TypeRef, expr: &str, opts: 
 }
 
 /// A type with its tags taken off.
+/// An optional nil member (`? gone: nil`) is absent or present with the
+/// value null (dgtlrift/cddlc#266): a `DBNull?`, null when absent and
+/// `DBNull.Value` when present, as `null` means absent for every optional
+/// member.
+fn cs_optional_nil(ty: &TypeRef, occ: &Occurrence) -> bool {
+    matches!(occ, Occurrence::Optional)
+        && matches!(cs_base(ty), TypeRef::Primitive(Primitive::Null))
+}
+
 fn cs_base(ty: &TypeRef) -> &TypeRef {
     match ty {
         TypeRef::Tagged(_, inner) => cs_base(inner),
@@ -2687,6 +2714,9 @@ fn emit_cs_decode_field(
     opts: &CodegenOptions,
 ) {
     match occ {
+        Occurrence::Optional if cs_optional_nil(ty, occ) => {
+            w.line(&format!("reader.ReadNull(); {local} = DBNull.Value;"));
+        }
         Occurrence::Optional => {
             w.line(&format!("if (reader.PeekState() == CborReaderState.Null) {{ reader.ReadNull(); {local} = null; }}"));
             w.line("else");
@@ -2986,6 +3016,9 @@ fn cs_literal(v: &LiteralValue) -> String {
 // ── C# type helpers ───────────────────────────────────────────────────────────
 
 fn cs_field_type(ty: &TypeRef, occ: &Occurrence, opts: &CodegenOptions) -> String {
+    if cs_optional_nil(ty, occ) {
+        return "DBNull?".into();
+    }
     let base = cs_typeref(ty, opts);
     match occ {
         Occurrence::Optional => format!("{base}?"),

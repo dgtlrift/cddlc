@@ -96,5 +96,4 @@ a new temporary one). The script exits 0 when every result is `ok` or
 runtime, and each language's toolchain.
 
 Across the build-test schemas, C++, C# and Python agree byte for byte on every
-type but one: an optional nil member (`? gone: nil`), which C# and Python can't
-hold as present (#266).
+type.

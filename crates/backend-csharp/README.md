@@ -50,6 +50,8 @@ public sealed class Device
 
 - Optional members are nullable (`string?`, `long?`). An absent one is left out of the
   map rather than written as `null`.
+- An optional nil member (`? gone: nil`) is a `DBNull?`: `null` when absent,
+  `DBNull.Value` when it's there (its value is always null).
 - A record (`[x: int, y: int]`) is a class too, encoded as an array of its members' values
   in order; in JSON a generated `JsonConverter` writes it as an array.
 - A member whose type is an inline choice of different C# types (`int / float`) is an

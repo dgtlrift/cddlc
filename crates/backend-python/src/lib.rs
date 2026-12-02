@@ -422,6 +422,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         let py_type = py_field_type(&f.ty, &f.occurrence, opts);
         let fname = to_snake_case(&f.name);
         match &f.occurrence {
+            Occurrence::Optional if py_optional_nil(&f.ty, &f.occurrence) => {
+                w.line(&format!("{fname}: bool = False"))
+            }
             Occurrence::Optional => w.line(&format!("{fname}: {py_type} = None")),
             Occurrence::ZeroOrMore { .. }
             | Occurrence::OneOrMore { .. }
@@ -468,6 +471,12 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         let fname = to_snake_case(&f.name);
         let key = py_key(&f.key, opts);
         match &f.occurrence {
+            Occurrence::Optional if py_optional_nil(&f.ty, &f.occurrence) => {
+                w.line(&format!("if self.{fname}:"));
+                w.indent();
+                w.line(&format!("m[{key}] = None"));
+                w.dedent();
+            }
             Occurrence::Optional => {
                 w.line(&format!("if self.{fname} is not None:"));
                 w.indent();
@@ -555,6 +564,11 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         let at = format!("{class_name}.{}", cddlc_codegen::field_key_json(&f.key));
         let local = format!("f_{fname}");
         match &f.occurrence {
+            // Present: its null is there (and must be null).
+            Occurrence::Optional if py_optional_nil(&f.ty, &f.occurrence) => {
+                let conv = py_from_raw(&f.ty, &format!("raw[{key}]"), &at, opts);
+                w.line(&format!("{local} = {key} in raw and {conv} is None"));
+            }
             Occurrence::Optional => {
                 let conv = py_from_raw(&f.ty, &format!("raw[{key}]"), &at, opts);
                 w.line(&format!(
@@ -632,7 +646,11 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
                 w.line("gap = False");
                 gap = true;
             }
-            w.line(&format!("if self.{fname} is not None:"));
+            if py_optional_nil(&f.ty, &f.occurrence) {
+                w.line(&format!("if self.{fname}:"));
+            } else {
+                w.line(&format!("if self.{fname} is not None:"));
+            }
             w.indent();
             w.line("if gap:");
             w.indent();
@@ -708,6 +726,8 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
         if f.occurrence.is_required() {
             w.line(&format!("{local} = {conv}"));
             emit_constraint_checks(w, &f.constraints, &local, &at);
+        } else if py_optional_nil(&f.ty, &f.occurrence) {
+            w.line(&format!("{local} = {present} and {conv} is None"));
         } else {
             w.line(&format!("{local} = {conv} if {present} else None"));
             if !f.constraints.is_empty() {
@@ -1543,7 +1563,17 @@ fn py_from_raw(ty: &TypeRef, expr: &str, at: &str, opts: &CodegenOptions) -> Str
 
 // ── Python type helpers ───────────────────────────────────────────────────────
 
+/// An optional nil member (`? gone: nil`) is absent or present with the
+/// value null (dgtlrift/cddlc#266): a `bool`, True when present, as `None`
+/// means absent for every optional member.
+fn py_optional_nil(ty: &TypeRef, occ: &Occurrence) -> bool {
+    matches!(occ, Occurrence::Optional) && matches!(ty, TypeRef::Primitive(Primitive::Null))
+}
+
 fn py_field_type(ty: &TypeRef, occ: &Occurrence, opts: &CodegenOptions) -> String {
+    if py_optional_nil(ty, occ) {
+        return "bool".into();
+    }
     let base = py_typeref(ty, opts);
     match occ {
         Occurrence::Optional => format!("Optional[{base}]"),
@@ -1977,7 +2007,9 @@ fn py_value(
     depth: usize,
 ) -> String {
     match occ {
+        Occurrence::Optional if !explicit && py_optional_nil(ty, occ) => return "False".into(),
         Occurrence::Optional if !explicit => return "None".into(),
+        Occurrence::Optional if py_optional_nil(ty, occ) => return "True".into(),
         // As many items as the member needs (`+`: one, `2*3`: two).
         Occurrence::ZeroOrMore { .. }
         | Occurrence::OneOrMore { .. }

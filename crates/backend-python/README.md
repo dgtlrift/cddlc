@@ -58,6 +58,8 @@ class Device:
 
 - Fields are keyword-only, so optional fields can come before required ones.
 - An optional field is `Optional[T] = None` and is left out of the map when `None`.
+- An optional nil field (`? gone: nil`) is `bool = False`: True when it's there
+  (its value is always `None`), so a present `null` isn't lost.
 
 ### Enums
 
