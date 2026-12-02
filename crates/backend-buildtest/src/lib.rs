@@ -386,9 +386,10 @@ pub fn build_csharp(work_dir: &Path, files: &[GeneratedFile], schema_name: &str)
 
     write_files(work_dir, files).expect("write files");
 
+    // The solution's directory: it holds the library and its tests.
     let csproj_dir = files
         .iter()
-        .find(|f| f.path.ends_with(".csproj"))
+        .find(|f| f.path.ends_with(".sln"))
         .map(|f| work_dir.join(Path::new(&f.path).parent().unwrap_or(Path::new("."))))
         .unwrap_or_else(|| work_dir.to_path_buf());
 

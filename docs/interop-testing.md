@@ -145,7 +145,7 @@ busted spec/interop_spec.lua
 
 ### C# / .NET
 
-Copy the harness into the library project and run `dotnet test`:
+Copy the harness into the tests project (`tests/`) and run `dotnet test` on the solution:
 
 ```bash
 cp generated/iot_sensor-interop/csharp/InteropTests.cs \

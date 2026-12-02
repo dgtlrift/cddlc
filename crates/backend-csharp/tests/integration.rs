@@ -5,9 +5,11 @@ use cddlc_parser::parse_cddl;
 /// Integration tests for backend-csharp.
 ///
 /// The backend emits 3 files:
-///   files[0] = <module>-cbor.csproj
+///   files[0] = src/<module>-cbor.csproj
 ///   files[1] = src/<Module>.cs
 ///   files[2] = tests/RoundtripTests.cs
+///   files[3] = tests/<module>-cbor.Tests.csproj
+///   files[4] = <module>-cbor.sln
 use std::path::PathBuf;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -28,7 +30,7 @@ fn compile_with_opts(src: &str, opts: CodegenOptions) -> GeneratedCrate {
     let out = CSharpBackend
         .generate(&lowered.module, &opts)
         .expect("generate");
-    assert_eq!(out.files.len(), 3, "expected 3 output files");
+    assert_eq!(out.files.len(), 5, "expected 5 output files");
     GeneratedCrate {
         csproj: out.files[0].content.clone(),
         source: out.files[1].content.clone(),
@@ -39,13 +41,15 @@ fn compile_with_opts(src: &str, opts: CodegenOptions) -> GeneratedCrate {
 // ── Crate structure ───────────────────────────────────────────────────────────
 
 #[test]
-fn test_emits_three_files() {
+fn test_emits_five_files() {
     let opts = CodegenOptions::default();
     let parsed = parse_cddl("x = uint", PathBuf::from("t.cddl")).unwrap();
     let lowered = lower(&parsed.value, 16, 64).unwrap();
     let out = CSharpBackend.generate(&lowered.module, &opts).unwrap();
-    assert_eq!(out.files.len(), 3);
+    assert_eq!(out.files.len(), 5);
     assert!(out.files[0].path.ends_with(".csproj"));
+    assert!(out.files[3].path.ends_with(".Tests.csproj"));
+    assert!(out.files[4].path.ends_with(".sln"));
     assert!(out.files[1].path.ends_with(".cs"));
     assert!(out.files[2].path.ends_with("RoundtripTests.cs"));
 }
@@ -87,10 +91,16 @@ fn test_csproj_system_formats_cbor() {
     assert!(g.csproj.contains("System.Formats.Cbor"));
 }
 
+/// xUnit is the tests' project's, not the library's, which packs on its own.
 #[test]
 fn test_csproj_xunit() {
-    let g = compile("x = uint");
-    assert!(g.csproj.contains("xunit"));
+    let parsed = parse_cddl("x = uint", PathBuf::from("test.cddl")).expect("parse");
+    let lowered = lower(&parsed.value, 16, 64).expect("lower");
+    let out = CSharpBackend
+        .generate(&lowered.module, &CodegenOptions::default())
+        .expect("generate");
+    assert!(!out.files[0].content.contains("xunit"));
+    assert!(out.files[3].content.contains("xunit"));
 }
 
 // ── Source file header ────────────────────────────────────────────────────────
