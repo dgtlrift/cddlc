@@ -103,6 +103,136 @@ def validates(cddlc, schema, includes, kind, data, work):
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
 
+def validate_many(cddlc, schema, includes, kind, outputs, folder):
+    """`cddlc validate` of many items in one call: {name: (ok, message)}."""
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for name, data in outputs.items():
+        p = folder / f"{name}.cbor"
+        p.write_bytes(data)
+        paths[str(p)] = name
+    if not paths:
+        return {}
+    args = [a for p in paths for a in ("--cbor", p)]
+    r = run([cddlc, "validate", "--cddl", str(schema), "--type", kind] + args + includes)
+    result, current = {}, None
+    for line in r.stdout.splitlines() + r.stderr.splitlines():
+        path, sep, rest = line.partition(": ")
+        if sep and path in paths:
+            current = paths[path]
+            result[current] = (rest.startswith("OK"), rest)
+        elif current is not None and line.startswith("  "):
+            ok, msg = result[current]
+            result[current] = (ok, msg + "; " + line.strip())
+    for name in outputs:
+        result.setdefault(name, (False, "no result from cddlc validate"))
+    return result
+
+
+# Languages whose reference app builds values with the generated types
+# (`cddlc sample --as LANG`, `refapp fill`): the serializer goes first.
+FILL_LANGS = {"python", "csharp", "cpp"}
+
+
+def fill_values(lang, cmd, work):
+    """Where a language's values go, how to make them part of its app, and the
+    fill command: Python reads them at run time; C# and C++ compile them in."""
+    if lang == "python":
+        values = work / "values.python.py"
+        return values, None, cmd + ["fill", "--values", str(values)]
+    if lang == "csharp":
+        refapp = Path(cmd[1]).parent.parent
+        rebuild = [["dotnet", "build", str(refapp), "-c", "Release", "--nologo", "-v", "q", "-o", str(refapp / "out")]]
+        return refapp / "RefAppValues.cs", rebuild, cmd + ["fill"]
+    if lang == "cpp":
+        pkg = Path(cmd[0]).parent.parent
+        # refapp.cpp includes the values only when they're there: touched, so
+        # it's compiled again with them.
+        rebuild = [["touch", str(pkg / "test" / "refapp.cpp")],
+                   ["cmake", "--build", str(pkg / "build"), "--target", "refapp"]]
+        return pkg / "test" / "refapp_values.hpp", rebuild, cmd + ["fill"]
+    raise ValueError(lang)
+
+
+def fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats):
+    """Values built with each language's generated types, encoded, decoded and
+    compared with what they were built as; their bytes checked with `cddlc
+    validate` and decoded by every other language (dgtlrift/cddlc#281)."""
+    for lang in [l for l in apps if l in FILL_LANGS]:
+        cmd, env = apps[lang]
+        values, rebuild, fill_cmd = fill_values(lang, cmd, work)
+        args = [a.cddlc, "sample", "--cddl", str(schema), "--seed", str(seed), "--count", str(a.count),
+                "--as", lang, "-o", str(values)] + includes
+        if len(kinds) == 1:
+            args += ["--type", kinds[0]]
+        if run(args).returncode or not values.exists():
+            continue
+        stats["not-expressible"] += values.read_text().count("can't be written")
+        built = True
+        for step in rebuild or []:
+            b = run(step)
+            if b.returncode:
+                # The values didn't compile: cddlc wrote code the generated
+                # types don't take.
+                finding("build", language=lang, stage="fill", message=(b.stdout + b.stderr)[-4000:],
+                        replay={"values": " ".join(args), "build": " ".join(step)})
+                built = False
+                break
+        if not built:
+            continue
+        r = run(fill_cmd, env=env)
+        by_kind = {}
+        for line in r.stdout.splitlines():
+            try:
+                rep = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rep.get("type") in kinds:
+                by_kind.setdefault(rep["type"], []).append(rep)
+        if r.returncode not in (0, 1) and not by_kind:
+            finding("encode", language=lang, stage="fill", message=(r.stderr or r.stdout)[-3000:])
+            continue
+        for kind, reps in by_kind.items():
+            stats["filled"] += len(reps)
+            outputs = {}
+            for rep in reps:
+                stats["runs"] += 1
+                s = rep.get("seed")
+                base = dict(language=lang, stage="fill", type=kind, seed=s, report=rep,
+                            replay={"values": " ".join(args), "fill": f"{' '.join(fill_cmd)} --type {kind}"})
+                out = bytes.fromhex(rep["output"]) if rep.get("output") else None
+                if out is not None:
+                    outputs[str(s)] = out
+                    base.update(output=out.hex(), output_value=diag(out))
+                outcome = rep.get("outcome")
+                if outcome == "encode-error":
+                    finding("encode", **base, message=rep.get("error", {}).get("message"))
+                elif outcome == "decode-error":
+                    finding("decode", **base, message="its own bytes: " + str(rep.get("error", {}).get("message")))
+                elif outcome == "changed":
+                    err = rep.get("error", {})
+                    finding("changed", **base, message=f"{err.get('message')}\ndecoded {err.get('decoded')}")
+            # The bytes the serializer wrote must be valid for the schema.
+            checked = validate_many(a.cddlc, schema, includes, kind, outputs, work / "fill" / lang / kind)
+            for name, (ok, msg) in checked.items():
+                if not ok:
+                    finding("invalid-output", language=lang, stage="fill", type=kind, seed=int(name),
+                            output=outputs[name].hex(), output_value=diag(outputs[name]), message=msg)
+            valid = {n: b for n, b in outputs.items() if checked.get(n, (False,))[0]}
+            # Every other language decodes them.
+            names = sorted(valid, key=int)
+            for other, app in apps.items():
+                if other == lang or not names:
+                    continue
+                reports = batch(app, kind, [valid[n] for n in names], work / "fill" / f"from-{lang}.{other}.{kind}.hex")
+                for j, n in enumerate(names):
+                    stats["runs"] += 1
+                    verdict, detail = rm.classify(reports[j], valid[n])
+                    if verdict not in ("ok", "equal-except-encoding"):
+                        finding("interop", encoder=f"{lang} (fill)", language=other, type=kind, seed=int(n),
+                                input=valid[n].hex(), value=diag(valid[n]), report=reports[j], message=detail)
+
+
 def batch(app, kind, items, path):
     """Each item through one language's app: its reports, by index."""
     path.write_text("\n".join(i.hex() for i in items) + "\n")
@@ -119,6 +249,198 @@ def batch(app, kind, items, path):
         reports.setdefault(i, {"outcome": "crash", "error": {"message": (r.stderr or r.stdout)[-800:] or "no report"}})
     return reports
 
+# ── Shrinking ────────────────────────────────────────────────────────────────
+#
+# A failing value is reduced to a smaller one that still validates and still
+# fails the same way in the same language: what's left is the part that
+# matters. The value is parsed into a small CBOR tree, not cbor2's values, so
+# a float keeps its width (a float32 member's value must stay 4 bytes).
+
+
+def _head(data, pos):
+    ib = data[pos]
+    major, info = ib >> 5, ib & 31
+    if info < 24:
+        return major, info, info, pos + 1
+    if info == 31:
+        return major, info, None, pos + 1
+    n = 1 << (info - 24)
+    return major, info, int.from_bytes(data[pos + 1:pos + 1 + n], "big"), pos + 1 + n
+
+
+def parse(data, pos=0):
+    """(node, end): ("uint"|"nint", n), ("bytes", b), ("text", s), ("array", [..]),
+    ("map", [(k, v)]), ("tag", t, node) or ("raw", bytes) for simple values
+    and floats, kept as written."""
+    major, info, arg, p = _head(data, pos)
+    if major == 0:
+        return ("uint", arg), p
+    if major == 1:
+        return ("nint", arg), p
+    if major in (2, 3):
+        if arg is None:
+            chunks = b""
+            while data[p] != 0xFF:
+                (_, c), p = parse(data, p)
+                chunks += c if isinstance(c, bytes) else c.encode()
+            p += 1
+        else:
+            chunks, p = data[p:p + arg], p + arg
+        return (("bytes", bytes(chunks)) if major == 2 else ("text", bytes(chunks).decode("utf-8", "surrogatepass"))), p
+    if major == 4:
+        items = []
+        while (arg is None and data[p] != 0xFF) or (arg is not None and len(items) < arg):
+            n, p = parse(data, p)
+            items.append(n)
+        return ("array", items), p + (1 if arg is None else 0)
+    if major == 5:
+        entries = []
+        while (arg is None and data[p] != 0xFF) or (arg is not None and len(entries) < arg):
+            k, p = parse(data, p)
+            v, p = parse(data, p)
+            entries.append((k, v))
+        return ("map", entries), p + (1 if arg is None else 0)
+    if major == 6:
+        inner, p = parse(data, p)
+        return ("tag", arg, inner), p
+    return ("raw", bytes(data[pos:p])), p
+
+
+def _enc_head(major, n):
+    if n < 24:
+        return bytes([major << 5 | n])
+    for info, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if n < 1 << (8 * size):
+            return bytes([major << 5 | info]) + n.to_bytes(size, "big")
+    raise ValueError(n)
+
+
+def serialize(node):
+    kind = node[0]
+    if kind == "uint":
+        return _enc_head(0, node[1])
+    if kind == "nint":
+        return _enc_head(1, node[1])
+    if kind == "bytes":
+        return _enc_head(2, len(node[1])) + node[1]
+    if kind == "text":
+        b = node[1].encode("utf-8", "surrogatepass")
+        return _enc_head(3, len(b)) + b
+    if kind == "array":
+        return _enc_head(4, len(node[1])) + b"".join(serialize(n) for n in node[1])
+    if kind == "map":
+        return _enc_head(5, len(node[1])) + b"".join(serialize(k) + serialize(v) for k, v in node[1])
+    if kind == "tag":
+        return _enc_head(6, node[1]) + serialize(node[2])
+    return node[1]
+
+
+def smaller(node):
+    """Each tree one step smaller than `node`."""
+    kind = node[0]
+    if kind in ("uint", "nint"):
+        for n in (0, 1, node[1] // 2):
+            if n < node[1]:
+                yield (kind, n)
+        if kind == "nint":
+            yield ("uint", 0)
+    elif kind in ("bytes", "text"):
+        if node[1]:
+            yield (kind, node[1][:0])
+            yield (kind, node[1][: len(node[1]) // 2])
+    elif kind == "array":
+        items = node[1]
+        for i in range(len(items)):
+            yield ("array", items[:i] + items[i + 1:])
+        for i, n in enumerate(items):
+            for m in smaller(n):
+                yield ("array", items[:i] + [m] + items[i + 1:])
+    elif kind == "map":
+        entries = node[1]
+        for i in range(len(entries)):
+            yield ("map", entries[:i] + entries[i + 1:])
+        for i, (k, v) in enumerate(entries):
+            for m in smaller(v):
+                yield ("map", entries[:i] + [(k, m)] + entries[i + 1:])
+            # A key too, where the map's keys aren't fixed (a table, other
+            # entries): one the map has already is left out.
+            for m in smaller(k):
+                if all(m != other for other, _ in entries):
+                    yield ("map", entries[:i] + [(m, v)] + entries[i + 1:])
+    elif kind == "tag":
+        for m in smaller(node[2]):
+            yield ("tag", node[1], m)
+    elif kind == "raw" and node[1][0] in (0xF9, 0xFA, 0xFB) and any(node[1][1:]):
+        yield ("raw", node[1][:1] + bytes(len(node[1]) - 1))
+
+
+def shrink(data, fails, valid, rounds=80, per_round=400):
+    """The smallest value found that's valid and still `fails`, from `data`,
+    one step at a time: each round, every candidate one step smaller is
+    checked (`valid` and `fails` take a list of byte strings)."""
+    current, _ = parse(data)
+    best = data
+    for _ in range(rounds):
+        seen, cands = set(), []
+        for c in smaller(current):
+            b = serialize(c)
+            if b not in seen and len(b) <= len(best):
+                seen.add(b)
+                cands.append((b, c))
+            if len(cands) >= per_round:
+                break
+        if not cands:
+            break
+        ok = valid([b for b, _ in cands])
+        cands = [x for x, v in zip(cands, ok) if v]
+        if not cands:
+            break
+        still = fails([b for b, _ in cands])
+        failing = [x for x, f in zip(cands, still) if f]
+        if not failing:
+            break
+        best, current = min(failing, key=lambda x: (len(x[0]), x[0]))
+    return best
+
+
+SHRINKABLE = {"decode", "encode", "changed", "invalid-output"}
+
+
+def shrink_findings(a, schema, includes, apps, findings, work, limit=10):
+    """Shrinks up to `limit` single-language findings of the decode-first
+    steps, in place: `shrunk` is the smallest value that fails the same way."""
+    done = 0
+    for f in findings:
+        if done >= limit:
+            break
+        if f["class"] not in SHRINKABLE or f.get("stage") == "fill" or "input" not in f or f.get("language") not in apps:
+            continue
+        lang, kind, cls = f["language"], f["type"], f["class"]
+        folder = work / "shrink" / f"{done}"
+        app = apps[lang]
+
+        def valid(items, kind=kind, folder=folder):
+            res = validate_many(a.cddlc, schema, includes, kind, {str(i): b for i, b in enumerate(items)}, folder)
+            return [res[str(i)][0] for i in range(len(items))]
+
+        def fails(items, kind=kind, app=app, folder=folder, cls=cls):
+            reports = batch(app, kind, items, folder / "candidates.hex")
+            out = []
+            for i, b in enumerate(items):
+                verdict, _ = rm.classify(reports[i], b)
+                if cls == "decode":
+                    out.append(verdict in ("decode-error", "constraint-violation"))
+                elif cls == "encode":
+                    out.append(verdict == "crash")
+                else:  # changed, invalid-output: the bytes came back different
+                    out.append(verdict == "different")
+            return out
+
+        small = shrink(bytes.fromhex(f["input"]), fails, valid)
+        if small != bytes.fromhex(f["input"]):
+            f["shrunk"] = {"input": small.hex(), "value": diag(small), "bytes": len(small)}
+        done += 1
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -130,6 +452,10 @@ def main():
     p.add_argument("--count", type=int, default=50, help="values per type")
     p.add_argument("--work", type=Path)
     p.add_argument("--redact", action="store_true")
+    p.add_argument("--no-shrink", action="store_true",
+                   help="leave failing values as they were, not shrunk to the smallest that fails the same way")
+    p.add_argument("--no-fill", action="store_true",
+                   help="leave out values built with the generated types (the serializer first)")
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))
     if len(sys.argv) == 1:
@@ -158,7 +484,8 @@ def main():
     includes = [x for d in a.include_dir for x in ("--include-dir", str(d.resolve()))]
     print(f"schema-fuzz: {schema.name}, {', '.join(langs)}, seed {seed}, {a.count} values per type; work: {work}")
 
-    findings, stats = [], {"values": 0, "runs": 0, "equal-except-encoding": 0, "left-out": 0}
+    findings = []
+    stats = {"values": 0, "runs": 0, "equal-except-encoding": 0, "left-out": 0, "filled": 0, "not-expressible": 0}
 
     def finding(cls, **kw):
         f = {"class": cls, "likely": LIKELY[cls], **kw}
@@ -269,6 +596,14 @@ def main():
                             value=diag(outs[i]), report=reports[j], message=detail,
                             replay=replay(lang, seeds[i], outs[i]))
 
+    # Each single-language failure of the steps above, at its smallest.
+    if not a.no_shrink:
+        shrink_findings(a, schema, includes, apps, findings, work)
+
+    # 5. The serializer first: values built with each language's types.
+    if not a.no_fill:
+        fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats)
+
     return write_reports(work, a, schema, seed, findings, stats)
 
 
@@ -300,7 +635,8 @@ def markdown(schema_name, seed, findings, stats, redacted):
     lines = [f"# schema-fuzz: {schema_name}", "",
              f"Seed {seed}; {stats['values']} values, {stats['runs']} runs; "
              f"{stats['equal-except-encoding']} equal except encoding; {stats['left-out']} values left out "
-             f"(no valid value from that seed). **{len(findings)} finding(s).**", ""]
+             f"(no valid value from that seed); {stats.get('filled', 0)} values built with the generated types "
+             f"({stats.get('not-expressible', 0)} they can't hold). **{len(findings)} finding(s).**", ""]
     by_class = {}
     for f in findings:
         by_class.setdefault(f["class"], []).append(f)
@@ -327,6 +663,10 @@ def markdown(schema_name, seed, findings, stats, redacted):
                 for k in ("value", "input", "output_value", "output"):
                     if k in f:
                         lines.append(f"- {k}: `{f[k]}`")
+                if "shrunk" in f:
+                    sh = f["shrunk"]
+                    lines.append(f"- smallest value that fails the same way ({sh['bytes']} bytes): `{sh['value']}`")
+                    lines.append(f"- its bytes: `{sh['input']}`")
                 rp = f.get("replay")
                 if isinstance(rp, dict):
                     for k, v in rp.items():
@@ -351,7 +691,8 @@ def write_reports(work, a, schema, seed, findings, stats):
     for f in findings:
         counts[f["class"]] = counts.get(f["class"], 0) + 1
     summary = ", ".join(f"{n} {c}" for c, n in sorted(counts.items())) or "no findings"
-    print(f"schema-fuzz: {stats['values']} values, {stats['runs']} runs: {summary}")
+    print(f"schema-fuzz: {stats['values']} values, {stats.get('filled', 0)} built with the generated types, "
+          f"{stats['runs']} runs: {summary}")
     print(f"  report: {work / 'report.md'}")
     return 1 if findings else 0
 

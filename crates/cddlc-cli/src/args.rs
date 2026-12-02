@@ -23,6 +23,14 @@ pub enum Command {
     Sample(SampleArgs),
 }
 
+/// A language `cddlc sample --as` writes values in.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleCode {
+    Python,
+    Csharp,
+    Cpp,
+}
+
 #[derive(Args, Debug)]
 pub struct SampleArgs {
     /// CDDL schema entry point
@@ -56,6 +64,12 @@ pub struct SampleArgs {
     /// out, with a warning
     #[arg(long, value_name = "N", default_value_t = 1, requires = "seed")]
     pub count: u64,
+
+    /// Write the values as code that builds them with a language's generated
+    /// types, for a reference application's `fill` command: every type's
+    /// values (or --type's), from seeds N .. N+count-1 (dgtlrift/cddlc#281)
+    #[arg(long = "as", value_enum, value_name = "LANG", requires = "seed")]
+    pub as_code: Option<SampleCode>,
 
     /// Additional search paths for imported .cddl files (repeatable)
     #[arg(long, value_name = "DIR")]

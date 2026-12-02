@@ -637,10 +637,11 @@ impl Sampler<'_> {
         let x = if self.next() % 2 == 0 {
             edges[self.below(edges.len())]
         } else {
-            // A multiple of 1/16 below 2^20: exact in every width but float16,
-            // which gets one below 2^10.
+            // A multiple of 1/16: below 2^19 in magnitude, exact in a float32
+            // (24 significant bits) and a float64; below 64 for a float16,
+            // whose 11 significant bits hold no more.
             let range = if *p == Primitive::Float16 {
-                1 << 14
+                1 << 11
             } else {
                 1 << 24
             };

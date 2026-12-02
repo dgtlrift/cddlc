@@ -92,3 +92,62 @@ fn apps_have_a_batch_command() {
     assert!(cs.contains("if (cmd == \"batch\")"), "{cs}");
     assert!(cs.contains("report[\"index\"] = index;"), "{cs}");
 }
+
+/// `fill` (Python): values built with the generated classes, encoded,
+/// decoded and compared with what they were built as (dgtlrift/cddlc#281).
+#[test]
+fn python_app_has_a_fill_command() {
+    let f = files(InteropLangs {
+        python: true,
+        ..Default::default()
+    });
+    let py = get(&f, "iot-interop/python/refapp.py");
+    assert!(
+        py.contains("def fill(values_path, only, report_path):"),
+        "{py}"
+    );
+    assert!(py.contains("if back == value:"), "{py}");
+    assert!(py.contains("report[\"outcome\"] = \"changed\""), "{py}");
+}
+
+/// `fill` (C#): values compiled in as RefAppValues, compared with what comes
+/// back by value (dgtlrift/cddlc#281).
+#[test]
+fn csharp_app_has_a_fill_command() {
+    let f = files(InteropLangs {
+        csharp: true,
+        ..Default::default()
+    });
+    let cs = get(&f, "iot-interop/csharp/refapp/Program.cs");
+    assert!(
+        cs.contains("static int Fill(string? only, out string text)"),
+        "{cs}"
+    );
+    assert!(cs.contains("GetType(\"RefAppValues\")"), "{cs}");
+    assert!(
+        cs.contains("static bool Same(object? a, object? b)"),
+        "{cs}"
+    );
+}
+
+/// `fill` (C++): values compiled in from refapp_values.hpp, compared with
+/// `operator==` after `decode_bytes` (dgtlrift/cddlc#281).
+#[test]
+fn cpp_app_has_a_fill_command() {
+    let f = files(InteropLangs {
+        cpp: true,
+        ..Default::default()
+    });
+    let cpp = get(&f, "iot-interop/cpp/refapp.cpp");
+    assert!(
+        cpp.contains(
+            "static std::string fill_one(const T &value, const char *kind, uint64_t seed) {"
+        ),
+        "{cpp}"
+    );
+    assert!(
+        cpp.contains("#if __has_include(\"refapp_values.hpp\")"),
+        "{cpp}"
+    );
+    assert!(cpp.contains("for (auto make : RF_VALUES) {"), "{cpp}");
+}

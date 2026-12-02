@@ -145,6 +145,7 @@ dependencies = [
  "cddlc-codegen",
  "cddlc-ir",
  "cddlc-parser",
+ "cddlc-validate",
  "minicbor",
  "pretty_assertions",
  "smol_str",

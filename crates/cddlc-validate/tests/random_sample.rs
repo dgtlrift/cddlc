@@ -132,3 +132,24 @@ fn table_keys_are_distinct() {
         }
     }
 }
+
+/// A float16's random values are ones a half holds exactly, so they come
+/// back the same through any encoder.
+#[test]
+fn float16_values_are_exact_halves() {
+    let m = lower("h = float16");
+    for seed in 0..500 {
+        let x = match random(&m, "h", seed) {
+            Value::SizedFloat(x, 16) => x,
+            other => panic!("{other:?}"),
+        };
+        if x.is_finite() && x != 0.0 {
+            let scaled = x.abs() * 16.0;
+            let edge = [65504.0, 6.103515625e-5, 1.5, 2.25].contains(&x.abs());
+            assert!(
+                edge || (scaled.fract() == 0.0 && scaled < 2048.0),
+                "seed {seed}: {x}"
+            );
+        }
+    }
+}

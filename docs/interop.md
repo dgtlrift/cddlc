@@ -20,6 +20,7 @@ refapp types                                            the CDDL type names it k
 refapp decode    --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp roundtrip --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp batch     --type T --in items.hex [--report r.jsonl]
+refapp fill      [--values values.py] [--type T] [--report r.jsonl]
 ```
 
 - `--type` is the type's CDDL name (`sensor-reading`), whatever the language calls it.
@@ -29,6 +30,14 @@ refapp batch     --type T --in items.hex [--report r.jsonl]
 - `batch` decodes and re-encodes many items in one process: one item per line of
   `--in`, in hex, and one report per line out, each with the item's `index`. It's
   `decode` for each, and exits with the worst of their codes (dgtlrift/cddlc#281).
+- `fill` starts from the serializer instead (dgtlrift/cddlc#281). Its values come
+  from `cddlc sample --seed N --count N --as python|csharp|cpp` and are built with
+  the generated types. Python reads them with `--values`. C# and C++ compile
+  them in, as `RefAppValues.cs` in the app's folder or `refapp_values.hpp` beside
+  `refapp.cpp`. C# compares values by their public properties; C++ uses
+  `operator==`. Each is encoded, decoded again and compared with the value
+  it was built as. The report gives the bytes written (`output`) and the outcome:
+  `ok`, `changed`, `decode-error` (of its own bytes) or `encode-error`.
 - The report goes to `--report`, or to standard output.
 
 ## Exit codes
@@ -177,7 +186,12 @@ text at their edges. Then:
 
 1. each language decodes each value and encodes it again (`refapp batch`);
 2. bytes that aren't the original data are checked with `cddlc validate`;
-3. every other language decodes each language's bytes.
+3. every other language decodes each language's bytes;
+4. the serializer first: in each language (C++, C# and Python),
+   values from `cddlc sample --as LANG` are built with the generated types, then
+   encoded, decoded and compared with what they were built as. Their bytes are
+   checked with `cddlc validate` and decoded by every other language.
+   `--no-fill` leaves this step out.
 
 Each failure is classified by where it happened:
 
@@ -201,6 +215,15 @@ language. Where relevant they also give:
 - the bytes written;
 - commands that replay it: the value from its seed, and one language's
   `refapp decode`, to run under a debugger.
+
+A failing value is shrunk to the smallest one that still validates and still
+fails the same way in the same language. Each round tries removing a map entry
+or an array item, emptying or halving text and bytes, moving integers toward 0
+and 1, zeroing floats at their width, and shrinking inside tags, and keeps the
+smallest candidate that's still a failure. The report shows the smallest value
+and its bytes next to the original. This covers findings within one language
+from the decode-first steps (`decode`, `encode`, `changed`, `invalid-output`),
+up to 10 per run; `--no-shrink` turns it off.
 
 `--redact` also writes `report-redacted.md` and `report-redacted.json`. These
 keep the classes, languages, seeds and the shape of each path, but no type or

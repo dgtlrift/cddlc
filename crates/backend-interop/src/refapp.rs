@@ -101,7 +101,53 @@ fn python_app(module: &IrModule, opts: &CodegenOptions) -> String {
 
 const PYTHON_MAIN: &str = r#"
 USAGE = ("usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
-         " | batch --type T --in ITEMS.hex [--report FILE]")
+         " | batch --type T --in ITEMS.hex [--report FILE] | fill --values VALUES.py [--type T] [--report FILE]")
+
+
+def fill(values_path, only, report_path):
+    """Values built with the generated classes (`cddlc sample --as python`):
+    each encoded, decoded again, and compared with the value it was built as
+    (dgtlrift/cddlc#281). One report per value."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("refapp_values", values_path)
+    values = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(values)
+    lines, code = [], 0
+    for kind, made in values.VALUES.items():
+        if only and kind != only or kind not in TYPES:
+            continue
+        for seed, make in made:
+            report = {"language": "python", "type": kind, "command": "fill", "seed": seed}
+            try:
+                value = make()
+                encoded = value.encode()
+            except Exception as e:
+                report["outcome"] = "encode-error"
+                report["error"] = {"message": f"{type(e).__name__}: {e}"}
+                code = max(code, 3)
+                lines.append(json.dumps(report))
+                continue
+            report["output"] = encoded.hex()
+            try:
+                back = TYPES[kind].decode(encoded)
+            except Exception as e:
+                report["outcome"] = "decode-error"
+                error = {"message": f"{type(e).__name__}: {e}"}
+                for k in ("offset", "path", "found", "expected"):
+                    if getattr(e, k, None) is not None:
+                        error[k] = getattr(e, k)
+                report["error"] = error
+                code = max(code, 1)
+            else:
+                if back == value:
+                    report["outcome"] = "ok"
+                else:
+                    report["outcome"] = "changed"
+                    report["error"] = {"message": f"built {value!r}"[:2000], "decoded": f"{back!r}"[:2000]}
+                    code = max(code, 1)
+            lines.append(json.dumps(report))
+    write("\n".join(lines), report_path)
+    return code
 
 
 def one(kind, cmd, data):
@@ -141,6 +187,11 @@ def write(text, report_path):
 
 def run(cmd, args):
     kind, path, out, report_path = args.get("--type"), args.get("--in"), args.get("--out"), args.get("--report")
+    if cmd == "fill":
+        if not args.get("--values"):
+            print("refapp: fill needs --values <file from cddlc sample --as python>", file=sys.stderr)
+            return 2
+        return fill(args["--values"], kind, report_path)
     if kind not in TYPES or path is None:
         print("refapp: --type <one of `refapp types`> and --in <file> are required", file=sys.stderr)
         return 2
@@ -163,7 +214,7 @@ def run(cmd, args):
 
 
 def main(argv):
-    if len(argv) < 2 or argv[1] not in ("types", "decode", "roundtrip", "batch"):
+    if len(argv) < 2 or argv[1] not in ("types", "decode", "roundtrip", "batch", "fill"):
         print(USAGE, file=sys.stderr)
         return 2
     if argv[1] == "types":
@@ -210,7 +261,9 @@ fn cpp_app(module: &IrModule, opts: &CodegenOptions) -> String {
 }
 
 const CPP_PRELUDE: &str = r#"#include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -309,6 +362,32 @@ static std::string one(Codec codec, const std::string &kind, const std::string &
     return report;
 }
 
+/// A value built with the generated types (`cddlc sample --as cpp`): encoded,
+/// decoded again and compared with the value it was built as
+/// (dgtlrift/cddlc#281). Its report.
+template <class T>
+static std::string fill_one(const T &value, const char *kind, uint64_t seed) {
+    std::string report = "{\"language\": \"cpp\", \"type\": " + json_str(kind) +
+        ", \"command\": \"fill\", \"seed\": " + std::to_string(seed);
+    std::vector<uint8_t> buf(1 << 20, 0);
+    nanocbor_encoder_t enc;
+    nanocbor_encoder_init(&enc, buf.data(), buf.size());
+    if (encode(&enc, value) < 0) return report + ", \"outcome\": \"encode-error\", \"error\": {\"message\": \"encode failed\"}}";
+    buf.resize(nanocbor_encoded_len(&enc));
+    report += ", \"output\": " + json_str(hex(buf));
+    T back{};
+    DecodeError e;
+    if (decode_bytes(buf.data(), buf.size(), back, rf_cb, nullptr, &e) != 0)
+        return report + ", \"outcome\": \"decode-error\", \"error\": {\"message\": " + json_str(e.message()) +
+            ", \"path\": " + json_str(e.path) + ", \"expected\": " + json_str(e.expected) + "}}";
+    return report + ", \"outcome\": \"" + (back == value ? "ok" : "changed") + "\"}";
+}
+
+#if __has_include("refapp_values.hpp")
+#include "refapp_values.hpp"
+#define RF_HAVE_VALUES 1
+#endif
+
 static std::vector<uint8_t> unhex(const std::string &s) {
     std::vector<uint8_t> b;
     for (std::size_t i = 0; i + 1 < s.size(); i += 2) b.push_back(static_cast<uint8_t>(std::stoi(s.substr(i, 2), nullptr, 16)));
@@ -321,13 +400,32 @@ int main(int argc, char **argv) {
         for (const auto &t : TYPES) std::printf("%s\n", t.first.c_str());
         return 0;
     }
-    if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch") || argc % 2) {
+    if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch" && cmd != "fill") || argc % 2) {
         std::fprintf(stderr, "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
-                             " | batch --type T --in ITEMS.hex [--report FILE]\n");
+                             " | batch --type T --in ITEMS.hex [--report FILE] | fill [--type T] [--report FILE]\n");
         return 2;
     }
     std::map<std::string, std::string> args;
     for (int i = 2; i + 1 < argc; i += 2) args[argv[i]] = argv[i + 1];
+    if (cmd == "fill") {
+#ifdef RF_HAVE_VALUES
+        // Values compiled in from refapp_values.hpp; one report per value.
+        std::string text;
+        int code = 0;
+        for (auto make : RF_VALUES) {
+            std::string r = make();
+            if (!args["--type"].empty() && r.find("\"type\": " + json_str(args["--type"]) + ",") == std::string::npos) continue;
+            if (r.find("\"outcome\": \"ok\"") == std::string::npos) code = std::max(code, r.find("encode-error") != std::string::npos ? 3 : 1);
+            text += (text.empty() ? "" : "\n") + r;
+        }
+        if (args["--report"].empty()) std::printf("%s\n", text.c_str());
+        else { std::ofstream rf(args["--report"]); rf << text; }
+        return code;
+#else
+        std::fprintf(stderr, "refapp: no values: build with a refapp_values.hpp from `cddlc sample --as cpp`\n");
+        return 2;
+#endif
+    }
     auto codec = TYPES.find(args["--type"]);
     if (codec == TYPES.end() || args["--in"].empty()) {
         std::fprintf(stderr, "refapp: --type <one of `refapp types`> and --in <file> are required\n");
@@ -453,6 +551,104 @@ const CSHARP_MAIN: &str = r#"
         return report;
     }
 
+    /// Whether two values are the same: by their runtime types and public
+    /// properties, through lists, dictionaries, byte arrays and the nested
+    /// classes of a choice.
+    static bool Same(object? a, object? b)
+    {
+        if (a is null || b is null) return a is null && b is null;
+        if (a.GetType() != b.GetType()) return false;
+        if (a is string || a.GetType().IsPrimitive || a is decimal || a is DBNull) return a.Equals(b);
+        if (a is byte[] x && b is byte[] y) return x.AsSpan().SequenceEqual(y);
+        if (a is System.Collections.IDictionary da && b is System.Collections.IDictionary db)
+        {
+            if (da.Count != db.Count) return false;
+            // Keys by value: a choice-typed key is a class compared by reference.
+            foreach (System.Collections.DictionaryEntry e in da)
+            {
+                bool found = false;
+                foreach (System.Collections.DictionaryEntry f in db)
+                    if (Same(e.Key, f.Key)) { found = Same(e.Value, f.Value); break; }
+                if (!found) return false;
+            }
+            return true;
+        }
+        if (a is System.Collections.IList la && b is System.Collections.IList lb)
+        {
+            if (la.Count != lb.Count) return false;
+            for (int i = 0; i < la.Count; i++) if (!Same(la[i], lb[i])) return false;
+            return true;
+        }
+        foreach (var p in a.GetType().GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+        {
+            if (p.GetIndexParameters().Length > 0) continue;
+            if (!Same(p.GetValue(a), p.GetValue(b))) return false;
+        }
+        return true;
+    }
+
+    /// Values built with the generated classes (`cddlc sample --as csharp`,
+    /// compiled in as RefAppValues): each encoded, decoded again and compared
+    /// with the value it was built as (dgtlrift/cddlc#281).
+    static int Fill(string? only, out string text)
+    {
+        var holder = typeof(RefApp).Assembly.GetType("RefAppValues");
+        var field = holder?.GetField("All");
+        if (field?.GetValue(null) is not System.Collections.IEnumerable all)
+        {
+            text = "";
+            Console.Error.WriteLine("refapp: no values: build with a RefAppValues.cs from `cddlc sample --as csharp`");
+            return 2;
+        }
+        var lines = new List<string>();
+        int code = 0;
+        foreach (var item in all)
+        {
+            var (kind, seed, make) = ((string, ulong, Func<object>))item;
+            if ((only is not null && kind != only) || !Types.ContainsKey(kind)) continue;
+            var report = new Dictionary<string, object> { ["language"] = "csharp", ["type"] = kind, ["command"] = "fill", ["seed"] = seed };
+            byte[] encoded;
+            object value;
+            try
+            {
+                value = make();
+                encoded = Types[kind].Encode(value);
+            }
+            catch (Exception e)
+            {
+                report["outcome"] = "encode-error";
+                report["error"] = new Dictionary<string, object> { ["message"] = $"{e.GetType().Name}: {e.Message}" };
+                code = Math.Max(code, 3);
+                lines.Add(JsonSerializer.Serialize(report));
+                continue;
+            }
+            report["output"] = Convert.ToHexString(encoded).ToLowerInvariant();
+            try
+            {
+                var back = Types[kind].Decode(encoded);
+                report["outcome"] = Same(value, back) ? "ok" : "changed";
+                if ((string)report["outcome"] == "changed") code = Math.Max(code, 1);
+            }
+            catch (Exception e)
+            {
+                report["outcome"] = "decode-error";
+                var error = new Dictionary<string, object> { ["message"] = $"{e.GetType().Name}: {e.Message}" };
+                if (e is CborDecodeException d)
+                {
+                    error["path"] = d.Path;
+                    error["expected"] = d.Expected;
+                    if (d.Offset is int offset) error["offset"] = offset;
+                    if (d.Found is string found) error["found"] = found;
+                }
+                report["error"] = error;
+                code = Math.Max(code, 1);
+            }
+            lines.Add(JsonSerializer.Serialize(report));
+        }
+        text = string.Join("\n", lines);
+        return code;
+    }
+
     static int Main(string[] argv)
     {
         var cmd = argv.Length > 0 ? argv[0] : "";
@@ -461,14 +657,22 @@ const CSHARP_MAIN: &str = r#"
             foreach (var t in Types.Keys) Console.WriteLine(t);
             return 0;
         }
-        if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch") || argv.Length % 2 == 0)
+        if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch" && cmd != "fill") || argv.Length % 2 == 0)
         {
             Console.Error.WriteLine("usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
-                                    + " | batch --type T --in ITEMS.hex [--report FILE]");
+                                    + " | batch --type T --in ITEMS.hex [--report FILE] | fill [--type T] [--report FILE]");
             return 2;
         }
         var args = new Dictionary<string, string>();
         for (int i = 1; i + 1 < argv.Length; i += 2) args[argv[i]] = argv[i + 1];
+        if (cmd == "fill")
+        {
+            var rc = Fill(args.GetValueOrDefault("--type"), out var filled);
+            if (rc == 2) return 2;
+            if (args.TryGetValue("--report", out var fillReport)) File.WriteAllText(fillReport, filled);
+            else Console.WriteLine(filled);
+            return rc;
+        }
         if (!args.TryGetValue("--type", out var kind) || !Types.ContainsKey(kind) || !args.TryGetValue("--in", out var path))
         {
             Console.Error.WriteLine("refapp: --type <one of `refapp types`> and --in <file> are required");

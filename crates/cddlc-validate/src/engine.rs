@@ -49,6 +49,21 @@ pub fn validate_named(
     }
 }
 
+/// Whether `value` is a `ty` meeting `constraints` (CBOR: tags required):
+/// which alternative of a choice a value is (dgtlrift/cddlc#281).
+pub fn matches(module: &IrModule, ty: &TypeRef, constraints: &[Constraint], value: &Value) -> bool {
+    let mut ctx = Ctx {
+        module,
+        errors: Vec::new(),
+        depth: 0,
+        require_tags: true,
+    };
+    let mut path = Vec::new();
+    ctx.check_typeref(ty, value, &mut path);
+    ctx.check_constraints(constraints, ty, value, &mut path);
+    ctx.errors.is_empty()
+}
+
 struct Ctx<'m> {
     module: &'m IrModule,
     errors: Vec<ValidationError>,
