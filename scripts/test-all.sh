@@ -66,7 +66,8 @@
 # and Python. Each schema's report is copied to the run's logs
 # (schema-fuzz/fuzz-<name>.report.md and .json). It always runs on this
 # machine, where the schemas are. Asked for by name without the variable, it
-# fuzzes one build-test schema, as a check of the pipeline itself.
+# fuzzes one build-test schema, as a check of the pipeline itself. Either way
+# it first runs the scripts' own unit tests (scripts/tests).
 #
 # Toolchains a group needs and lacks are reported and skipped, as the build
 # tests and interop do (CDDLC_REQUIRE_TOOLS makes them fail). Python uses
@@ -153,6 +154,7 @@ steps_of() {
         lua)     echo "build lua"; echo "build lua_json"; (( i )) && echo "interop lua" ;;
         dart)    echo "build dart"; echo "build dart_json" ;;
         schema-fuzz)
+            echo "scripts"
             if [[ -n "${CDDLC_EXTERNAL_SCHEMAS:-}" ]]; then
                 tr ':' '\n' <<<"$CDDLC_EXTERNAL_SCHEMAS" | sed '/^$/d; s/^/fuzz /'
             else
@@ -176,6 +178,8 @@ run_group() {
         case "$kind" in
             fmt)       cargo fmt --all --check >"$log" 2>&1 ;;
             workspace) TMPDIR="$tmp" cargo test -q --workspace --no-fail-fast >"$log" 2>&1 ;;
+            # The scripts' own unit tests (scripts/tests).
+            scripts)   "${CDDLC_PYTHON:-python3}" -m unittest discover -s scripts/tests >"$log" 2>&1 ;;
             build)     (cd crates/backend-buildtest && TMPDIR="$tmp" "$buildtests" --ignored --exact "test_build_$arg") >"$log" 2>&1 ;;
             interop)   TMPDIR="$tmp" scripts/interop.sh "$arg" "$cddlc" >"$log" 2>&1 ;;
             fuzz)      TMPDIR="$tmp" "${CDDLC_PYTHON:-python3}" scripts/schema-fuzz.py --cddl "$arg" \

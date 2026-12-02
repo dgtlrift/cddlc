@@ -199,6 +199,8 @@ Each failure is classified by where it happened:
 |---|---|---|
 | `generate` | cddlc refused the schema for a language | the schema, or a cddlc limitation |
 | `build` | the generated code didn't compile | the generated code |
+| `start` | the reference app built, but doesn't run (it can't list its types) | the generated code, or its runtime library |
+| `no-types` | no type to fuzz: none that every language has, or none of `--types` | the run's options, or the generated code |
 | `sample` | cddlc couldn't make a valid value of a type | the schema, or cddlc's sampler |
 | `decode` | a valid value didn't decode | the deserializer, or its runtime library |
 | `encode` | a decoded value didn't encode | the serializer, or its runtime library |

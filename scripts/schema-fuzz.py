@@ -24,6 +24,9 @@ replay and diagnose it, in DIR/report.md and DIR/report.json:
 
   generate          cddlc refused the schema, or warned           the schema, or a cddlc limitation
   build             the generated code didn't compile             the generated code
+  start             the reference app built, but doesn't run      the generated code, or its runtime library
+  no-types          no type to fuzz (nothing every language has,  the run's options, or the generated code
+                    or none of --types)
   sample            cddlc couldn't make a valid value of a type   the schema, or cddlc's sampler
   decode            a valid value didn't decode                   the deserializer, or its runtime library
   encode            a decoded value didn't encode                 the serializer, or its runtime library
@@ -63,6 +66,8 @@ _spec.loader.exec_module(rm)
 LIKELY = {
     "generate": "the schema, or a cddlc limitation for this language",
     "build": "the generated code (it doesn't compile)",
+    "start": "the generated code or its runtime library: the reference app built, but doesn't run",
+    "no-types": "the run: no type to fuzz (a --types name that isn't in the schema, or no type every language has)",
     "sample": "the schema (a type with no valid value), or cddlc's sampler",
     "decode": "the deserializer, or its runtime library",
     "encode": "the serializer, or its runtime library",
@@ -75,6 +80,36 @@ LIKELY = {
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def list_types(apps, wanted, finding):
+    """The types to fuzz: those every app lists, of `wanted` if it names any.
+
+    An app that fails to list its types, or lists none, built but doesn't
+    run: a `start` finding, and that language is removed from `apps`. No type
+    left is a `no-types` finding, not a run of 0 values that passes
+    (dgtlrift/cddlc#296)."""
+    known, listed = None, {}
+    for lang, app in list(apps.items()):
+        r = run(app[0] + ["types"], env=app[1])
+        names = set(r.stdout.split())
+        if r.returncode or not names:
+            env = f"PYTHONPATH={app[1]['PYTHONPATH']} " if app[1] else ""
+            why = f"exit code {r.returncode}" if r.returncode else "it listed no types"
+            finding("start", language=lang, message=f"`types`: {why}\n{(r.stderr or r.stdout).strip()[-4000:]}",
+                    replay=f"{env}{' '.join(app[0])} types")
+            del apps[lang]
+            continue
+        listed[lang] = names
+        known = names if known is None else known & names
+    if not apps:
+        return []
+    kinds = sorted(t for t in known if not wanted or t in wanted)
+    if not kinds:
+        asked = f" of those asked for ({', '.join(wanted)})" if wanted else ""
+        each = "; ".join(f"{l}: {', '.join(sorted(n))}" for l, n in listed.items())
+        finding("no-types", message=f"no type{asked} that every language has. Each lists: {each}")
+    return kinds
 
 
 def split_sequence(data):
@@ -505,12 +540,9 @@ def main():
     if not apps:
         return write_reports(work, a, schema, seed, findings, stats)
 
-    known = None
-    for app in apps.values():
-        names = set(run(app[0] + ["types"], env=app[1]).stdout.split())
-        known = names if known is None else known & names
-    wanted = [t for t in a.types.split(",") if t]
-    kinds = sorted(t for t in known if not wanted or t in wanted)
+    kinds = list_types(apps, [t for t in a.types.split(",") if t], finding)
+    if not kinds:
+        return write_reports(work, a, schema, seed, findings, stats)
 
     for kind in kinds:
         # 2. Random values, from cddlc.
@@ -647,7 +679,7 @@ def markdown(schema_name, seed, findings, stats, redacted):
             if f.get("encoder"):
                 who = f"{f['encoder']} -> {who}"
             head = f"{f['type']}, seed {f['seed']}" if "type" in f and "seed" in f else f.get("type", "the schema")
-            lines.append(f"### {head} ({who})")
+            lines.append(f"### {head} ({who})" if who else f"### {head}")
             lines.append("")
             if redacted:
                 for k in ("path", "offset"):
