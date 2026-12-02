@@ -2014,15 +2014,74 @@ fn dart_pkg(s: &str) -> String {
     to_snake_case(s).to_lowercase()
 }
 
-/// Convert a CDDL field name to lowerCamelCase.
+/// Convert a CDDL field name to lowerCamelCase, as a public Dart identifier
+/// (dgtlrift/cddlc#276): a reserved word, or a name `Object` already has,
+/// gets a `_` after it (`class_`), and a leading digit an `m` before it
+/// (`"2nd"` is `m2nd`), as a leading `_` would make the field private. The
+/// key stays as the schema writes it.
 fn dart_field(s: &str) -> String {
     let pascal = to_pascal_case(s);
+    // A leading digit is an underscore and the digit in PascalCase (`_2nd`).
+    let pascal = match pascal.strip_prefix('_') {
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => format!("m{rest}"),
+        _ => pascal,
+    };
     let mut chars = pascal.chars();
-    match chars.next() {
+    let name = match chars.next() {
         None => String::new(),
+        Some(f) if f.is_ascii_digit() => format!("m{pascal}"),
         Some(f) => f.to_lowercase().collect::<String>() + chars.as_str(),
+    };
+    if DART_RESERVED.contains(&name.as_str()) {
+        format!("{name}_")
+    } else {
+        name
     }
 }
+
+/// Dart's reserved words, which can't name a field, and the members of
+/// `Object`, which a field would clash with.
+const DART_RESERVED: &[&str] = &[
+    "assert",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "else",
+    "enum",
+    "extends",
+    "false",
+    "final",
+    "finally",
+    "for",
+    "if",
+    "in",
+    "is",
+    "new",
+    "null",
+    "rethrow",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "hashCode",
+    "runtimeType",
+    "toString",
+    "noSuchMethod",
+];
 
 /// Return the wire key string for a field key (for use in JSON / CBOR string key).
 fn field_key_str(key: &FieldKey) -> String {
