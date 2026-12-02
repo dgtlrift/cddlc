@@ -581,7 +581,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     for f in &s.fields {
         cddlc_codegen::emit_doc_lines(w, f.doc.as_deref(), cddlc_codegen::DocStyle::Line("#"));
         let py_type = py_field_type(&f.ty, &f.occurrence, opts);
-        let fname = to_snake_case(&f.name);
+        let fname = py_field(&f.name);
         match &f.occurrence {
             Occurrence::Optional if py_optional_nil(&f.ty, &f.occurrence) => {
                 w.line(&format!("{fname}: bool = False"))
@@ -600,7 +600,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         w.line("# The map's other entries.");
         w.line(&format!(
             "{}: dict[{}, {}] = field(default_factory=dict)",
-            to_snake_case(&r.name),
+            py_field(&r.name),
             py_typeref(&r.key_ty, opts),
             py_typeref(&r.val_ty, opts)
         ));
@@ -629,7 +629,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     w.indent();
     w.line("m: dict[Any, Any] = {}");
     for f in &fields {
-        let fname = to_snake_case(&f.name);
+        let fname = py_field(&f.name);
         let key = py_key(&f.key, opts);
         match &f.occurrence {
             Occurrence::Optional if py_optional_nil(&f.ty, &f.occurrence) => {
@@ -664,7 +664,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         }
     }
     if let Some(r) = &s.rest {
-        let rname = to_snake_case(&r.name);
+        let rname = py_field(&r.name);
         w.line(&format!("for key, value in self.{rname}.items():"));
         w.indent();
         w.line("if key in m:");
@@ -721,7 +721,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     }
     let mut args = Vec::new();
     for f in &s.fields {
-        let fname = to_snake_case(&f.name);
+        let fname = py_field(&f.name);
         let key = py_key(&f.key, opts);
         let at = py_member_at(&f.key, opts);
         let local = format!("f_{fname}");
@@ -767,7 +767,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         args.push(format!("{fname}={local}"));
     }
     if let Some(r) = &s.rest {
-        let rname = to_snake_case(&r.name);
+        let rname = py_field(&r.name);
         let named: Vec<String> = s.fields.iter().map(|f| py_key(&f.key, opts)).collect();
         let key = py_from_raw(&r.key_ty, "key", "at + _seg(key)", opts);
         let val = py_from_raw(&r.val_ty, "value", "at + _seg(key)", opts);
@@ -799,7 +799,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
     w.line("a: list[Any] = []");
     let mut gap = false;
     for f in &s.fields {
-        let fname = to_snake_case(&f.name);
+        let fname = py_field(&f.name);
         let value = py_to_raw(&f.ty, &format!("self.{fname}"), opts);
         if f.occurrence.is_required() {
             w.line(&format!("a.append({value})"));
@@ -870,7 +870,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
     // (dgtlrift/cddlc#134).
     let before = cddlc_codegen::record_optionals_before(s);
     for (i, f) in s.fields.iter().enumerate() {
-        let fname = to_snake_case(&f.name);
+        let fname = py_field(&f.name);
         let local = format!("f_{fname}");
         let index = match &before {
             Some(b) if b[i] > 0 => {
@@ -902,7 +902,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
         args.push(format!("{fname}={local}"));
     }
     if let Some(r) = &s.rest {
-        let rname = to_snake_case(&r.name);
+        let rname = py_field(&r.name);
         let named: Vec<String> = s
             .fields
             .iter()
@@ -971,14 +971,14 @@ fn emit_record_raw_repeated(
     opts: &CodegenOptions,
 ) {
     let rf = &s.fields[ri];
-    let rname = to_snake_case(&rf.name);
+    let rname = py_field(&rf.name);
     let fixed = s.fields.len() - 1;
     w.line("def _to_raw(self) -> Any:");
     w.indent();
     emit_py_repeat_check(w, class_name, rf, &format!("len(self.{rname})"), None);
     w.line("a: list[Any] = []");
     for f in &s.fields {
-        let fname = to_snake_case(&f.name);
+        let fname = py_field(&f.name);
         if f.occurrence.is_repeated() {
             w.line(&format!(
                 "a.extend({} for item in self.{fname})",
@@ -1017,7 +1017,7 @@ fn emit_record_raw_repeated(
     emit_py_repeat_check(w, class_name, rf, "reps", Some("at"));
     let mut args = Vec::new();
     for (i, f) in s.fields.iter().enumerate() {
-        let fname = to_snake_case(&f.name);
+        let fname = py_field(&f.name);
         let local = format!("f_{fname}");
         if f.occurrence.is_repeated() {
             let at = py_index_at("at", &format!("{i} + _j"));
@@ -1787,6 +1787,12 @@ fn py_optional_nil(ty: &TypeRef, occ: &Occurrence) -> bool {
     matches!(occ, Occurrence::Optional) && matches!(ty, TypeRef::Primitive(Primitive::Null))
 }
 
+/// A member's field name (dgtlrift/cddlc#271): see
+/// `cddlc_codegen::python_field_ident`.
+fn py_field(name: &str) -> String {
+    cddlc_codegen::python_field_ident(name)
+}
+
 fn py_field_type(ty: &TypeRef, occ: &Occurrence, opts: &CodegenOptions) -> String {
     if py_optional_nil(ty, occ) {
         return "bool".into();
@@ -2170,7 +2176,7 @@ fn py_struct_value(
                 explicit,
                 depth + 1,
             );
-            format!("{}={v}", to_snake_case(&f.name))
+            format!("{}={v}", py_field(&f.name))
         })
         .collect();
     // One other entry in the explicit value, or when the map needs one.
@@ -2230,7 +2236,7 @@ fn py_struct_value(
                     depth + 1,
                 ),
             };
-            args.push(format!("{}={{{key}: {v}}}", to_snake_case(&r.name)));
+            args.push(format!("{}={{{key}: {v}}}", py_field(&r.name)));
         }
     }
     format!("{}({})", to_pascal_case(&s.name), args.join(", "))

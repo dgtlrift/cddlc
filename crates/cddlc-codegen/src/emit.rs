@@ -51,9 +51,21 @@ impl IndentWriter {
 // A CDDL name (RFC 8610 `id`) can hold `$` and `@` (socket names: `$val`,
 // `$$ext`), `.` (`session.Status`) and `-`, none of which most targets allow in an
 // identifier (dgtlrift/cddlc#123). `.` and `-` separate words; `$` and `@` are dropped.
+// A member named by a quoted key can hold anything (`"odd key"`, `"2nd"`): any
+// other character that isn't a letter or digit separates words too, and a name
+// that starts with a digit gets a leading `_` (dgtlrift/cddlc#271).
 
 fn is_word_separator(c: char) -> bool {
-    matches!(c, '-' | '_' | '.')
+    !c.is_alphanumeric()
+}
+
+/// `_` before a name that starts with a digit, which no target allows.
+fn no_leading_digit(s: String) -> String {
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{s}")
+    } else {
+        s
+    }
 }
 
 fn is_dropped(c: char) -> bool {
@@ -62,24 +74,48 @@ fn is_dropped(c: char) -> bool {
 
 /// Convert a CDDL identifier to snake_case (Rust fields, C variables).
 pub fn to_snake_case(s: &str) -> String {
-    s.chars()
-        .filter(|&c| !is_dropped(c))
-        .map(|c| if c == '-' || c == '.' { '_' } else { c })
-        .collect()
+    no_leading_digit(
+        s.chars()
+            .filter(|&c| !is_dropped(c))
+            .map(|c| if is_word_separator(c) { '_' } else { c })
+            .collect(),
+    )
 }
 
 /// Convert a CDDL identifier to PascalCase (Rust types, C# types).
 pub fn to_pascal_case(s: &str) -> String {
     let s: String = s.chars().filter(|&c| !is_dropped(c)).collect();
-    s.split(is_word_separator)
-        .map(|word| {
-            let mut chars = word.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
-            }
-        })
-        .collect()
+    no_leading_digit(
+        s.split(is_word_separator)
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    None => String::new(),
+                    Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Python's keywords, and the methods every generated Python class has: a
+/// member named like one gets a `_` (`class_`), as it couldn't be a field
+/// (dgtlrift/cddlc#271).
+const PYTHON_RESERVED: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield", "encode", "decode",
+];
+
+/// A member's Python field name: snake_case, then a `_` if Python reserves it.
+pub fn python_field_ident(name: &str) -> String {
+    let f = to_snake_case(name);
+    if PYTHON_RESERVED.contains(&f.as_str()) {
+        format!("{f}_")
+    } else {
+        f
+    }
 }
 
 /// Convert a CDDL identifier to SCREAMING_SNAKE_CASE (C enum constants).

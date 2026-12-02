@@ -1532,7 +1532,8 @@ fn emit_python_harness(vectors: &[TestVector], schema: &str, opts: &CodegenOptio
             w.blank();
 
             for f in &v.fields {
-                let fname = &f.name;
+                // As the Python backend names it (dgtlrift/cddlc#271).
+                let fname = cddlc_codegen::python_field_ident(&f.name);
                 match &f.value {
                     FieldVal::Uint(n) => w.line(&format!("assert decoded.{fname} == {n}")),
                     FieldVal::Int(n) => w.line(&format!("assert decoded.{fname} == {n}")),
