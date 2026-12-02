@@ -4,27 +4,89 @@
   "title": "cddlc reference application report",
   "description": "What a reference application writes for `decode` or `roundtrip` (docs/interop.md).",
   "type": "object",
-  "required": ["language", "type", "command", "input", "outcome"],
+  "required": [
+    "language",
+    "type",
+    "command",
+    "input",
+    "outcome"
+  ],
   "properties": {
-    "language": { "type": "string", "examples": ["cpp", "csharp", "python"] },
-    "type": { "type": "string", "description": "The type's CDDL name." },
-    "command": { "enum": ["decode", "roundtrip"] },
-    "input": { "$ref": "#/$defs/hex", "description": "The bytes read." },
-    "outcome": { "enum": ["ok", "mismatch", "decode-error", "constraint-violation", "crash"] },
-    "output": { "$ref": "#/$defs/hex", "description": "The bytes encoded, when the value decoded and encoded." },
+    "language": {
+      "type": "string",
+      "examples": [
+        "cpp",
+        "csharp",
+        "python"
+      ]
+    },
+    "type": {
+      "type": "string",
+      "description": "The type's CDDL name."
+    },
+    "command": {
+      "enum": [
+        "decode",
+        "roundtrip"
+      ]
+    },
+    "input": {
+      "$ref": "#/$defs/hex",
+      "description": "The bytes read."
+    },
+    "outcome": {
+      "enum": [
+        "ok",
+        "mismatch",
+        "decode-error",
+        "constraint-violation",
+        "crash"
+      ]
+    },
+    "output": {
+      "$ref": "#/$defs/hex",
+      "description": "The bytes encoded, when the value decoded and encoded."
+    },
     "error": {
       "type": "object",
-      "required": ["message"],
+      "required": [
+        "message"
+      ],
       "properties": {
-        "message": { "type": "string" },
-        "offset": { "type": "integer", "minimum": 0, "description": "The byte offset of the item that failed (dgtlrift/cddlc#164)." },
-        "path": { "type": "string", "description": "The path into the value, such as `$.steps[1].ok`." },
-        "found": { "type": "string", "description": "The item found, in diagnostic notation." },
-        "expected": { "type": "string", "description": "What the decoder expected." }
+        "message": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The byte offset of the item that failed (dgtlrift/cddlc#164)."
+        },
+        "path": {
+          "type": "string",
+          "description": "The path from the root to the item that failed: `.name` or `[\"a b\"]` for a text key, `[1]` for an integer key or an array index, as `$.steps[1].ok`."
+        },
+        "found": {
+          "type": "string",
+          "description": "The item found, in diagnostic notation."
+        },
+        "expected": {
+          "type": "string",
+          "description": "What the decoder expected."
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "For a choice: why each alternative didn't decode."
+        }
       }
     }
   },
   "$defs": {
-    "hex": { "type": "string", "pattern": "^([0-9a-f]{2})*$" }
+    "hex": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{2})*$"
+    }
   }
 }

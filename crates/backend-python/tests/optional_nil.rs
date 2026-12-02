@@ -21,7 +21,7 @@ fn present_null_is_a_flag() {
     assert!(all.contains("if self.gone:"), "{all}");
     assert!(all.contains("m[\"gone\"] = None"), "{all}");
     assert!(
-        all.contains("f_gone = \"gone\" in raw and _null(raw[\"gone\"], \"M.gone\") is None"),
+        all.contains("f_gone = \"gone\" in raw and _null(raw[\"gone\"], at + \".gone\") is None"),
         "{all}"
     );
     assert!(all.contains("b: bool = False"), "{all}");

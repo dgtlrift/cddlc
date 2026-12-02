@@ -106,6 +106,23 @@ any item the others don't.
 - `float16` and `float32` values are written at their own CBOR width; cbor2
   would otherwise write every Python float as a float64.
 
+## Decode errors
+
+`decode()` raises a `DecodeError` (a `ValueError`) that says where and why
+(dgtlrift/cddlc#164):
+
+```python
+try:
+    Plan.decode(data)
+except DecodeError as e:
+    e.path        # "$.steps[1].id": from the root; [1] is an index or an integer key
+    e.offset      # 28: the item's byte offset (CBOR; None in JSON)
+    e.found       # '"x"': the item, in diagnostic notation
+    e.expected    # "an unsigned integer"
+    e.constraint  # True when the item broke a control (.le, .size, ...)
+    e.attempts    # for a choice: why each alternative didn't decode
+```
+
 ## Install and test generated code
 
 ```bash

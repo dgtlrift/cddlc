@@ -151,14 +151,82 @@ def _tag(tag: int, value: Any) -> Any:
 
 def _untag(raw: Any, tag: int, at: str) -> Any:
     if not isinstance(raw, cbor2.CBORTag) or raw.tag != tag:
-        raise ValueError(f"{at}: expected CBOR tag {tag}")
+        raise DecodeError(at, f"tag {tag}", _diag(raw))
     return raw.value
 
 
 def _bytes(v: Any, at: str) -> bytes:
     if not isinstance(v, bytes):
-        raise ValueError(f"{at}: expected bytes, got {type(v).__name__}")
-    return v"#;
+        raise DecodeError(at, "a byte string", _diag(v))
+    return v
+
+
+_FORMAT = "CBOR"
+
+
+def _head(data: bytes, pos: int) -> tuple[int, Optional[int], int]:
+    """A CBOR item's major type, argument (None: indefinite length) and the
+    offset after its head."""
+    ib = data[pos]
+    info = ib & 31
+    if info < 24:
+        return ib >> 5, info, pos + 1
+    if info == 31:
+        return ib >> 5, None, pos + 1
+    n = 1 << (info - 24)
+    return ib >> 5, int.from_bytes(data[pos + 1:pos + 1 + n], "big"), pos + 1 + n
+
+
+def _skip(data: bytes, pos: int) -> int:
+    """The offset after the CBOR item at `pos`."""
+    major, arg, pos = _head(data, pos)
+    if major == 6:
+        return _skip(data, pos)
+    if major in (2, 3, 4, 5) and arg is None:
+        while data[pos] != 0xFF:
+            pos = _skip(data, pos)
+        return pos + 1
+    if major in (2, 3):
+        return pos + arg
+    for _ in range(arg if major == 4 else arg * 2 if major == 5 else 0):
+        pos = _skip(data, pos)
+    return pos
+
+
+_SEG = re.compile(r'\.([A-Za-z_][A-Za-z0-9_-]*)|\[(-?[0-9]+)\]|\[("(?:[^"\\]|\\.)*")\]')
+
+
+def _offset(data: bytes, path: str) -> Optional[int]:
+    """The byte offset of the item at `path` (`$.steps[1].ok`) in `data`: in a
+    map, `.name` and `[1]` are keys; in an array, `[1]` is an index."""
+    try:
+        pos = 0
+        for m in _SEG.finditer(path, 1):
+            major, arg, inner = _head(data, pos)
+            while major == 6:
+                major, arg, inner = _head(data, inner)
+            name, num, quoted = m.groups()
+            if major == 4 and num is not None:
+                for _ in range(int(num)):
+                    inner = _skip(data, inner)
+                pos = inner
+            elif major == 5:
+                want = name if name is not None else int(num) if num is not None else json.loads(quoted)
+                n = 0
+                while (arg is None and data[inner] != 0xFF) or (arg is not None and n < arg):
+                    end = _skip(data, inner)
+                    if cbor2.loads(data[inner:end]) == want:
+                        pos = end
+                        break
+                    inner = _skip(data, end)
+                    n += 1
+                else:
+                    return None
+            else:
+                return None
+        return pos
+    except (IndexError, ValueError, cbor2.CBORDecodeError):
+        return None"#;
 
 /// JSON helpers: bytes are base64url strings without padding.
 const JSON_HELPERS: &str = r#"def _loads(data: bytes) -> Any:
@@ -175,8 +243,16 @@ def _b64e(b: bytes) -> str:
 
 def _bytes(v: Any, at: str) -> bytes:
     if not isinstance(v, str):
-        raise ValueError(f"{at}: expected base64url text, got {type(v).__name__}")
-    return base64.urlsafe_b64decode(v + "=" * (-len(v) % 4))"#;
+        raise DecodeError(at, "base64url text", _diag(v))
+    return base64.urlsafe_b64decode(v + "=" * (-len(v) % 4))
+
+
+_FORMAT = "JSON"
+
+
+def _offset(data: bytes, path: str) -> Optional[int]:
+    """Byte offsets are given for CBOR only."""
+    return None"#;
 
 /// Type checks shared by both formats.
 const CHECK_HELPERS: &str = r#"def _bits_ok(v: Any, m: bytes) -> bool:
@@ -188,33 +264,112 @@ const CHECK_HELPERS: &str = r#"def _bits_ok(v: Any, m: bytes) -> bool:
     return v & ~int.from_bytes(m, "little") == 0
 
 
+class DecodeError(ValueError):
+    """Why a value didn't decode (dgtlrift/cddlc#164): where (`path` from the
+    root, `$.steps[1].ok`; `offset`, the item's byte offset, in CBOR), the item
+    `found` there (diagnostic notation) and what was `expected`. `constraint`:
+    the item was the right type, but broke a control (`.le`, `.size`, ...).
+    `attempts`: for a choice, why each alternative didn't decode."""
+
+    def __init__(
+        self,
+        path: str,
+        expected: str,
+        found: Optional[str] = None,
+        *,
+        constraint: bool = False,
+        attempts: Optional[list[str]] = None,
+    ) -> None:
+        self.path = path
+        self.expected = expected
+        self.found = found
+        self.constraint = constraint
+        self.attempts = attempts or []
+        self.offset: Optional[int] = None
+        got = f", found {found}" if found is not None else ""
+        what = expected if constraint else f"expected {expected}"
+        super().__init__(f"{path}: {what}{got}")
+
+
+def _diag(v: Any) -> str:
+    """A short diagnostic notation (RFC 8949 section 8) of a decoded item."""
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        q = v[:32].replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{q}..."' if len(v) > 32 else f'"{q}"'
+    if isinstance(v, (bytes, bytearray)):
+        return "h'" + bytes(v[:16]).hex() + ("...'" if len(v) > 16 else "'")
+    if isinstance(v, list):
+        return f"array({len(v)})"
+    if isinstance(v, dict):
+        return f"map({len(v)})"
+    tag = getattr(v, "tag", None)
+    if tag is not None:
+        return f"{tag}({_diag(v.value)})"
+    return type(v).__name__
+
+
+def _seg(key: Any) -> str:
+    """A map key as a step of a path: `.name`, `[1]` or `["a b"]`."""
+    if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
+        return "." + key
+    if isinstance(key, int) and not isinstance(key, bool):
+        return f"[{key}]"
+    if isinstance(key, str):
+        return "[" + json.dumps(key) + "]"
+    return "[" + _diag(key) + "]"
+
+
+def _decode(cls: Any, data: bytes) -> Any:
+    try:
+        raw = _loads(data)
+    except Exception as e:  # cbor2's or json's error: the bytes aren't well-formed
+        raise DecodeError("$", f"well-formed {_FORMAT}", str(e)) from e
+    try:
+        return cls._from_raw(raw, "$")
+    except DecodeError as e:
+        e.offset = _offset(data, e.path)
+        raise
+
+
 def _int(v: Any, at: str) -> int:
     if isinstance(v, bool) or not isinstance(v, int):
-        raise ValueError(f"{at}: expected an integer, got {type(v).__name__}")
+        raise DecodeError(at, "an integer", _diag(v))
+    return v
+
+
+def _uint(v: Any, at: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise DecodeError(at, "an unsigned integer", _diag(v))
     return v
 
 
 def _float(v: Any, at: str) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
-        raise ValueError(f"{at}: expected a number, got {type(v).__name__}")
+        raise DecodeError(at, "a number", _diag(v))
     return float(v)
 
 
 def _bool(v: Any, at: str) -> bool:
     if not isinstance(v, bool):
-        raise ValueError(f"{at}: expected a bool, got {type(v).__name__}")
+        raise DecodeError(at, "a bool", _diag(v))
     return v
 
 
 def _str(v: Any, at: str) -> str:
     if not isinstance(v, str):
-        raise ValueError(f"{at}: expected text, got {type(v).__name__}")
+        raise DecodeError(at, "text", _diag(v))
     return v
 
 
 def _null(v: Any, at: str) -> None:
     if v is not None:
-        raise ValueError(f"{at}: expected null, got {type(v).__name__}")
+        raise DecodeError(at, "null", _diag(v))
     return None"#;
 
 fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
@@ -237,8 +392,11 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     if opts.is_json() {
         w.line("import base64");
         w.line("import json");
+        w.line("import re");
     } else {
         w.line("import cbor2");
+        w.line("import json");
+        w.line("import re");
         w.line("import struct");
     }
     w.line("from dataclasses import dataclass, field");
@@ -347,7 +505,7 @@ fn emit_encode_decode(w: &mut IndentWriter, class_name: &str) {
         "def decode(cls, data: bytes) -> \"{class_name}\":"
     ));
     w.indent();
-    w.line("return cls._from_raw(_loads(data))");
+    w.line("return _decode(cls, data)");
     w.dedent();
 }
 
@@ -368,24 +526,27 @@ fn return_tagged(
 fn untag_raw(
     w: &mut IndentWriter,
     tag: Option<cddlc_ir::CborTag>,
-    class_name: &str,
+    _class_name: &str,
     opts: &CodegenOptions,
 ) {
     if let Some(t) = tag {
         if !opts.is_json() {
-            w.line(&format!("raw = _untag(raw, {}, {class_name:?})", t.0));
+            w.line(&format!("raw = _untag(raw, {}, at)", t.0));
         }
     }
 }
 
-/// Raises `ValueError` unless `expr` meets each constraint.
+/// Raises `DecodeError` unless `expr` meets each constraint; `at` is the
+/// path's expression.
 fn emit_constraint_checks(w: &mut IndentWriter, constraints: &[Constraint], expr: &str, at: &str) {
     for c in constraints {
         if let Some(check) = py_constraint_check(c, expr) {
-            let msg = format!("{at}: {}", py_constraint_description(c));
+            let desc = py_constraint_description(c);
             w.line(&format!("if not ({check}):"));
             w.indent();
-            w.line(&format!("raise ValueError({msg:?})"));
+            w.line(&format!(
+                "raise DecodeError({at}, {desc:?}, _diag({expr}), constraint=True)"
+            ));
             w.dedent();
         }
     }
@@ -528,14 +689,14 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     // _from_raw
     w.line("@classmethod");
     w.line(&format!(
-        "def _from_raw(cls, raw: Any) -> \"{class_name}\":"
+        "def _from_raw(cls, raw: Any, at: str = \"$\") -> \"{class_name}\":"
     ));
     w.indent();
     untag_raw(w, s.tagged, &class_name, opts);
     w.line("if not isinstance(raw, dict):");
     w.indent();
     w.line(&format!(
-        "raise ValueError(\"{class_name}: expected a map\")"
+        "raise DecodeError(at, \"a map ({class_name})\", _diag(raw))"
     ));
     w.dedent();
     // A map has only the members its schema gives it (RFC 8610 §3.5;
@@ -552,8 +713,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         ));
         w.line("if unknown:");
         w.indent();
+        w.line("k = sorted(unknown, key=str)[0]");
         w.line(&format!(
-            "raise ValueError(f\"{class_name}: unknown member(s) {{sorted(map(str, unknown))}}\")"
+            "raise DecodeError(at + _seg(k), \"no other members ({class_name})\", _diag(raw[k]))"
         ));
         w.dedent();
     }
@@ -561,7 +723,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     for f in &s.fields {
         let fname = to_snake_case(&f.name);
         let key = py_key(&f.key, opts);
-        let at = format!("{class_name}.{}", cddlc_codegen::field_key_json(&f.key));
+        let at = py_member_at(&f.key, opts);
         let local = format!("f_{fname}");
         match &f.occurrence {
             // Present: its null is there (and must be null).
@@ -584,16 +746,16 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             Occurrence::ZeroOrMore { .. }
             | Occurrence::OneOrMore { .. }
             | Occurrence::Bounded { .. } => {
-                let conv = py_from_raw(&f.ty, "item", &at, opts);
+                let conv = py_from_raw(&f.ty, "item", &py_index_at(&at, "_i"), opts);
                 w.line(&format!(
-                    "{local} = [{conv} for item in raw.get({key}, [])]"
+                    "{local} = [{conv} for _i, item in enumerate(raw.get({key}, []))]"
                 ));
             }
             Occurrence::Required => {
                 w.line(&format!("if {key} not in raw:"));
                 w.indent();
                 w.line(&format!(
-                    "raise ValueError(\"{class_name}: missing field '{}'\")",
+                    "raise DecodeError(at, \"member '{}' ({class_name})\", _diag(raw))",
                     cddlc_codegen::field_key_json(&f.key)
                 ));
                 w.dedent();
@@ -607,8 +769,8 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     if let Some(r) = &s.rest {
         let rname = to_snake_case(&r.name);
         let named: Vec<String> = s.fields.iter().map(|f| py_key(&f.key, opts)).collect();
-        let key = py_from_raw(&r.key_ty, "key", &format!("{class_name} key"), opts);
-        let val = py_from_raw(&r.val_ty, "value", &format!("{class_name} value"), opts);
+        let key = py_from_raw(&r.key_ty, "key", "at + _seg(key)", opts);
+        let val = py_from_raw(&r.val_ty, "value", "at + _seg(key)", opts);
         w.line(&format!(
             "f_{rname} = {{{key}: {val} for key, value in raw.items() if key not in ({}{})}}",
             named.join(", "),
@@ -678,14 +840,14 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
         .count();
     w.line("@classmethod");
     w.line(&format!(
-        "def _from_raw(cls, raw: Any) -> \"{class_name}\":"
+        "def _from_raw(cls, raw: Any, at: str = \"$\") -> \"{class_name}\":"
     ));
     w.indent();
     untag_raw(w, s.tagged, class_name, opts);
     w.line("if not isinstance(raw, list):");
     w.indent();
     w.line(&format!(
-        "raise ValueError(\"{class_name}: expected an array\")"
+        "raise DecodeError(at, \"an array ({class_name})\", _diag(raw))"
     ));
     w.dedent();
     w.line(&format!(
@@ -694,7 +856,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
     ));
     w.indent();
     w.line(&format!(
-        "raise ValueError(f\"{class_name}: expected {} items, got {{len(raw)}}\")",
+        "raise DecodeError(at, \"{} items ({class_name})\", _diag(raw))",
         if required == s.fields.len() {
             required.to_string()
         } else {
@@ -709,7 +871,6 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
     let before = cddlc_codegen::record_optionals_before(s);
     for (i, f) in s.fields.iter().enumerate() {
         let fname = to_snake_case(&f.name);
-        let at = format!("{class_name}.{}", f.name);
         let local = format!("f_{fname}");
         let index = match &before {
             Some(b) if b[i] > 0 => {
@@ -718,6 +879,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
             }
             _ => i.to_string(),
         };
+        let at = py_index_at("at", &index);
         let conv = py_from_raw(&f.ty, &format!("raw[{index}]"), &at, opts);
         let present = match &before {
             Some(b) => format!("len(raw) > {}", required + b[i]),
@@ -746,8 +908,8 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
             .iter()
             .map(|f| format!("{:?}", f.name.as_str()))
             .collect();
-        let key = py_from_raw(&r.key_ty, "key", &format!("{class_name} key"), opts);
-        let val = py_from_raw(&r.val_ty, "value", &format!("{class_name} value"), opts);
+        let key = py_from_raw(&r.key_ty, "key", "at + _seg(key)", opts);
+        let val = py_from_raw(&r.val_ty, "value", "at + _seg(key)", opts);
         w.line(&format!(
             "f_{rname} = {{{key}: {val} for key, value in raw.items() if key not in ({}{})}}",
             named.join(", "),
@@ -762,7 +924,14 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
 
 /// Raises unless a repeated member's item count, `n`, is within its bounds
 /// (dgtlrift/cddlc#134).
-fn emit_py_repeat_check(w: &mut IndentWriter, class_name: &str, f: &cddlc_ir::FieldDef, n: &str) {
+/// `at`: the path's expression when decoding, or None when encoding.
+fn emit_py_repeat_check(
+    w: &mut IndentWriter,
+    class_name: &str,
+    f: &cddlc_ir::FieldDef,
+    n: &str,
+    at: Option<&str>,
+) {
     let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
     let mut conds = Vec::new();
     if min > 0 {
@@ -777,10 +946,16 @@ fn emit_py_repeat_check(w: &mut IndentWriter, class_name: &str, f: &cddlc_ir::Fi
     for (cond, msg) in conds {
         w.line(&format!("if {cond}:"));
         w.indent();
-        w.line(&format!(
-            "raise ValueError(\"{class_name}.{}: {msg}\")",
-            f.name
-        ));
+        match at {
+            Some(at) => w.line(&format!(
+                "raise DecodeError({at}, \"{} {msg} ({class_name})\", _diag(raw))",
+                f.name
+            )),
+            None => w.line(&format!(
+                "raise ValueError(\"{class_name}.{}: {msg}\")",
+                f.name
+            )),
+        }
         w.dedent();
     }
 }
@@ -800,7 +975,7 @@ fn emit_record_raw_repeated(
     let fixed = s.fields.len() - 1;
     w.line("def _to_raw(self) -> Any:");
     w.indent();
-    emit_py_repeat_check(w, class_name, rf, &format!("len(self.{rname})"));
+    emit_py_repeat_check(w, class_name, rf, &format!("len(self.{rname})"), None);
     w.line("a: list[Any] = []");
     for f in &s.fields {
         let fname = to_snake_case(&f.name);
@@ -822,36 +997,36 @@ fn emit_record_raw_repeated(
 
     w.line("@classmethod");
     w.line(&format!(
-        "def _from_raw(cls, raw: Any) -> \"{class_name}\":"
+        "def _from_raw(cls, raw: Any, at: str = \"$\") -> \"{class_name}\":"
     ));
     w.indent();
     untag_raw(w, s.tagged, class_name, opts);
     w.line("if not isinstance(raw, list):");
     w.indent();
     w.line(&format!(
-        "raise ValueError(\"{class_name}: expected an array\")"
+        "raise DecodeError(at, \"an array ({class_name})\", _diag(raw))"
     ));
     w.dedent();
     w.line(&format!("if len(raw) < {fixed}:"));
     w.indent();
     w.line(&format!(
-        "raise ValueError(f\"{class_name}: expected at least {fixed} items, got {{len(raw)}}\")"
+        "raise DecodeError(at, \"at least {fixed} items ({class_name})\", _diag(raw))"
     ));
     w.dedent();
     w.line(&format!("reps = len(raw) - {fixed}"));
-    emit_py_repeat_check(w, class_name, rf, "reps");
+    emit_py_repeat_check(w, class_name, rf, "reps", Some("at"));
     let mut args = Vec::new();
     for (i, f) in s.fields.iter().enumerate() {
         let fname = to_snake_case(&f.name);
-        let at = format!("{class_name}.{}", f.name);
         let local = format!("f_{fname}");
         if f.occurrence.is_repeated() {
+            let at = py_index_at("at", &format!("{i} + _j"));
             let conv = py_from_raw(&f.ty, "item", &at, opts);
             w.line(&format!(
-                "{local} = [{conv} for item in raw[{i}:{i} + reps]]"
+                "{local} = [{conv} for _j, item in enumerate(raw[{i}:{i} + reps])]"
             ));
             if !f.constraints.is_empty() {
-                w.line(&format!("for item in {local}:"));
+                w.line(&format!("for _j, item in enumerate({local}):"));
                 w.indent();
                 emit_constraint_checks(w, &f.constraints, "item", &at);
                 w.dedent();
@@ -862,6 +1037,7 @@ fn emit_record_raw_repeated(
             } else {
                 format!("{} + reps", i - 1)
             };
+            let at = py_index_at("at", &index);
             w.line(&format!(
                 "{local} = {}",
                 py_from_raw(&f.ty, &format!("raw[{index}]"), &at, opts)
@@ -1015,11 +1191,11 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     // _from_raw: literals first, then the variant whose Python type matches.
     w.line("@classmethod");
     w.line(&format!(
-        "def _from_raw(cls, raw: Any) -> \"{class_name}\":"
+        "def _from_raw(cls, raw: Any, at: str = \"$\") -> \"{class_name}\":"
     ));
     w.indent();
     untag_raw(w, e.tagged, &class_name, opts);
-    let at = class_name.clone();
+    w.line("attempts: list[str] = []");
     let payload = |f: &dyn Fn(&Primitive) -> bool| {
         e.variants
             .iter()
@@ -1138,14 +1314,15 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         w.line("try:");
         w.indent();
         w.line(&format!(
-            "return cls(kind={:?}, value={}._from_raw(raw))",
+            "return cls(kind={:?}, value={}._from_raw(raw, at))",
             to_pascal_case(&v.name),
             to_pascal_case(n)
         ));
         w.dedent();
-        w.line("except (ValueError, TypeError, KeyError):");
+        // Why each alternative didn't decode, for the error.
+        w.line("except (ValueError, TypeError, KeyError) as e:");
         w.indent();
-        w.line("pass");
+        w.line(&format!("attempts.append(f\"{}: {{e}}\")", v.name));
         w.dedent();
     }
     // An `any` variant takes what the others don't (dgtlrift/cddlc#178).
@@ -1159,7 +1336,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
             to_pascal_case(&v.name)
         )),
         None => w.line(&format!(
-            "raise ValueError(f\"{at}: no variant matches {{raw!r}}\")"
+            "raise DecodeError(at, \"one of {class_name}'s alternatives\", _diag(raw), attempts=attempts)"
         )),
     }
     w.dedent();
@@ -1220,35 +1397,37 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
 
     w.line("@classmethod");
     w.line(&format!(
-        "def _from_raw(cls, raw: Any) -> \"{class_name}\":"
+        "def _from_raw(cls, raw: Any, at: str = \"$\") -> \"{class_name}\":"
     ));
     w.indent();
     untag_raw(w, a.tagged, &class_name, opts);
     w.line("if not isinstance(raw, list):");
     w.indent();
     w.line(&format!(
-        "raise ValueError(\"{class_name}: expected an array\")"
+        "raise DecodeError(at, \"an array ({class_name})\", _diag(raw))"
     ));
     w.dedent();
     if let Some(n) = flat {
         w.line(&format!("if len(raw) % {n} != 0:"));
         w.indent();
         w.line(&format!(
-            "raise ValueError(\"{class_name}: a partial group\")"
+            "raise DecodeError(at, \"whole groups of {n} items ({class_name})\", _diag(raw))"
         ));
         w.dedent();
         let conv = py_from_raw(
             &a.element,
             &format!("raw[i:i + {n}]"),
-            &format!("{class_name} item"),
+            &py_index_at("at", "i"),
             opts,
         );
         w.line(&format!(
             "return cls(items=[{conv} for i in range(0, len(raw), {n})])"
         ));
     } else {
-        let conv = py_from_raw(&a.element, "item", &format!("{class_name} item"), opts);
-        w.line(&format!("return cls(items=[{conv} for item in raw])"));
+        let conv = py_from_raw(&a.element, "item", &py_index_at("at", "_i"), opts);
+        w.line(&format!(
+            "return cls(items=[{conv} for _i, item in enumerate(raw)])"
+        ));
     }
     w.dedent();
     w.blank();
@@ -1292,18 +1471,18 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
 
     w.line("@classmethod");
     w.line(&format!(
-        "def _from_raw(cls, raw: Any) -> \"{class_name}\":"
+        "def _from_raw(cls, raw: Any, at: str = \"$\") -> \"{class_name}\":"
     ));
     w.indent();
     untag_raw(w, m.tagged, &class_name, opts);
     w.line("if not isinstance(raw, dict):");
     w.indent();
     w.line(&format!(
-        "raise ValueError(\"{class_name}: expected a map\")"
+        "raise DecodeError(at, \"a map ({class_name})\", _diag(raw))"
     ));
     w.dedent();
-    let key = py_from_raw(&m.key_ty, "key", &format!("{class_name} key"), opts);
-    let val = py_from_raw(&m.val_ty, "value", &format!("{class_name} value"), opts);
+    let key = py_from_raw(&m.key_ty, "key", "at + _seg(key)", opts);
+    let val = py_from_raw(&m.val_ty, "value", "at + _seg(key)", opts);
     w.line(&format!(
         "return cls(entries={{{key}: {val} for key, value in raw.items()}})"
     ));
@@ -1338,7 +1517,9 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
     {
         w.line("def __post_init__(self) -> None:");
         w.indent();
-        emit_constraint_checks(w, &a.constraints, "self.value", &class_name);
+        // Made directly: the value is the root. Decoding checks first, with
+        // the item's path.
+        emit_constraint_checks(w, &a.constraints, "self.value", "\"$\"");
         w.dedent();
         w.blank();
     }
@@ -1351,14 +1532,16 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
 
     w.line("@classmethod");
     w.line(&format!(
-        "def _from_raw(cls, raw: Any) -> \"{class_name}\":"
+        "def _from_raw(cls, raw: Any, at: str = \"$\") -> \"{class_name}\":"
     ));
     w.indent();
     untag_raw(w, a.tagged, &class_name, opts);
     w.line(&format!(
-        "return cls(value={})",
-        py_from_raw(&a.ty, "raw", &class_name, opts)
+        "value = {}",
+        py_from_raw(&a.ty, "raw", "at", opts)
     ));
+    emit_constraint_checks(w, &a.constraints, "value", "at");
+    w.line("return cls(value=value)");
     w.dedent();
     w.blank();
     emit_encode_decode(w, &class_name);
@@ -1528,27 +1711,61 @@ fn py_to_raw(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> String {
 }
 
 /// A Python expression converting the raw `expr` to a value, checking its type.
+/// A member's path, as a Python expression: its key as a step after `at`
+/// (`at + ".id"`, `at + "[1]"`), as the runtime's `_seg` writes it.
+fn py_member_at(key: &cddlc_ir::FieldKey, opts: &CodegenOptions) -> String {
+    let text = |t: &str| {
+        let ident = t
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if ident {
+            format!(".{t}")
+        } else {
+            format!("[\"{}\"]", t.replace('\\', "\\\\").replace('"', "\\\""))
+        }
+    };
+    let seg = match key {
+        cddlc_ir::FieldKey::Text(t) => text(t),
+        cddlc_ir::FieldKey::Int(n) if !opts.is_json() => format!("[{n}]"),
+        cddlc_ir::FieldKey::Uint(n) if !opts.is_json() => format!("[{n}]"),
+        _ => text(&cddlc_codegen::field_key_json(key)),
+    };
+    format!("at + {seg:?}")
+}
+
+/// An item's path, as a Python expression: index `i` (an expression) after
+/// `at` (an expression).
+fn py_index_at(at: &str, i: &str) -> String {
+    match i.parse::<usize>() {
+        Ok(n) => format!("{at} + \"[{n}]\""),
+        Err(_) => format!("{at} + \"[\" + str({i}) + \"]\""),
+    }
+}
+
+/// `at`: a Python expression giving the item's path from the root
+/// (`at + ".id"`), for its decode error (dgtlrift/cddlc#164).
 fn py_from_raw(ty: &TypeRef, expr: &str, at: &str, opts: &CodegenOptions) -> String {
     match ty {
         TypeRef::Primitive(p) => match p {
-            Primitive::Uint | Primitive::Int => format!("_int({expr}, {at:?})"),
-            Primitive::Bool => format!("_bool({expr}, {at:?})"),
+            Primitive::Uint => format!("_uint({expr}, {at})"),
+            Primitive::Int => format!("_int({expr}, {at})"),
+            Primitive::Bool => format!("_bool({expr}, {at})"),
             Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float => {
-                format!("_float({expr}, {at:?})")
+                format!("_float({expr}, {at})")
             }
-            Primitive::Tstr => format!("_str({expr}, {at:?})"),
-            Primitive::Bstr => format!("_bytes({expr}, {at:?})"),
+            Primitive::Tstr => format!("_str({expr}, {at})"),
+            Primitive::Bstr => format!("_bytes({expr}, {at})"),
             // The value as cbor2 or json decoded it (dgtlrift/cddlc#178).
             Primitive::Any => expr.to_owned(),
-            Primitive::Null | Primitive::Undefined => format!("_null({expr}, {at:?})"),
+            Primitive::Null | Primitive::Undefined => format!("_null({expr}, {at})"),
         },
-        TypeRef::Named(n) => format!("{}._from_raw({expr})", to_pascal_case(n)),
-        TypeRef::Tagged(tag, inner) if !opts.is_json() => py_from_raw(
-            inner,
-            &format!("_untag({expr}, {}, {at:?})", tag.0),
-            at,
-            opts,
-        ),
+        TypeRef::Named(n) => format!("{}._from_raw({expr}, {at})", to_pascal_case(n)),
+        TypeRef::Tagged(tag, inner) if !opts.is_json() => {
+            py_from_raw(inner, &format!("_untag({expr}, {}, {at})", tag.0), at, opts)
+        }
         TypeRef::Tagged(_, inner) => py_from_raw(inner, expr, at, opts),
         TypeRef::Choice(cs) if or_null(cs).is_some() => {
             let t = or_null(cs).unwrap();
@@ -1631,6 +1848,7 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("import pytest");
     w.line(&format!("from {mod_name} import ("));
     w.indent();
+    w.line("DecodeError,");
     for (_, def) in &module.types {
         w.line(&format!("{},", to_pascal_case(def.name())));
     }
@@ -1681,6 +1899,30 @@ fn emit_struct_tests(
         ));
         w.line(&format!("decoded = {class_name}.decode(original.encode())"));
         w.line("assert decoded == original");
+        w.dedent();
+        w.blank();
+    }
+
+    // An array where the map belongs: the error says where (the root) and
+    // what was found and expected (dgtlrift/cddlc#164).
+    if matches!(s.encoding, cddlc_ir::StructEncoding::Map) && s.tagged.is_none() {
+        let (bytes, offset) = if opts.is_json() {
+            ("b\"[]\"", "None")
+        } else {
+            ("bytes([0x80])", "0")
+        };
+        w.line("def test_decode_error_says_where(self):");
+        w.indent();
+        w.line("with pytest.raises(DecodeError) as e:");
+        w.indent();
+        w.line(&format!("{class_name}.decode({bytes})"));
+        w.dedent();
+        w.line("assert e.value.path == \"$\"");
+        w.line(&format!("assert e.value.offset == {offset}"));
+        w.line("assert e.value.found == \"array(0)\"");
+        w.line(&format!(
+            "assert e.value.expected == \"a map ({class_name})\""
+        ));
         w.dedent();
         w.blank();
     }
