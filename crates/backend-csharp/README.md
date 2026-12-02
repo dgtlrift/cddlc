@@ -1,6 +1,6 @@
 # backend-csharp
 
-Generates a complete C# / .NET 8 library — a `.csproj`, source files, and an xUnit test
+Generates a complete C# / .NET 8 library — a library project, an xUnit test project and a solution of the two
 project — from an `IrModule`.  The generated code uses `System.Formats.Cbor` (inbox in
 .NET 6+) for CBOR and `System.Text.Json` for JSON.
 
@@ -17,12 +17,14 @@ flowchart LR
 ## Generated output layout
 
 ```
-<output>/
-  <Module>.csproj          # SDK-style project targeting net8.0
-  <Module>.cs              # all types with encode/decode methods
-  Tests/
-    <Module>Tests.csproj   # xUnit test project
-    <Module>Tests.cs       # roundtrip test for every type
+<output>/<module>-cbor/
+  <module>-cbor.sln                  # the library and its tests
+  src/
+    <module>-cbor.csproj             # the library: net8.0, packable as a NuGet package
+    <Module>.cs                      # all types with encode/decode methods
+  tests/
+    <module>-cbor.Tests.csproj       # xUnit, referencing the library
+    RoundtripTests.cs                # roundtrip test for every type
 ```
 
 ## What is generated per IR type
@@ -111,10 +113,14 @@ deterministic output compatible with COSE and similar protocols.
 ## Build and test
 
 ```bash
-cd <output>/
-dotnet build
-dotnet test Tests/
+cd <output>/<module>-cbor/
+dotnet test                     # builds both projects and runs the tests
+dotnet pack -c Release -o out   # out/<module>-cbor.0.1.0.nupkg: the library alone
 ```
+
+The package is named after the module (`<module>-cbor`, or `-json`), at version
+0.1.0; set `<PackageId>`, `<Version>` and the rest in `src/<module>-cbor.csproj`
+to publish it.
 
 Requires .NET 8 SDK or later.
 
@@ -123,8 +129,6 @@ Requires .NET 8 SDK or later.
 - **`.regexp`** is checked with .NET's `Regex`, matching the whole text, unless a
   `@regex-hook` names a function to call instead. .NET's grammar is close to the
   XSD one CDDL names, but not the same.
-- **No NuGet packaging**: the library and its tests share one project, so it
-  doesn't pack on its own.
 - **`System.Formats.Cbor` requirement**: requires .NET 6+; no fallback for .NET Framework
   or older .NET Core targets.
 - **Mutable properties**: all properties use `{ get; set; }`; a `--immutable` option for

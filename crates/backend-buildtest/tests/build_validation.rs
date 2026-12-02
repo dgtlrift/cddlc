@@ -84,7 +84,11 @@ fn test_all_schemas_generate_csharp() {
         }
         let files = backend_buildtest::generate_schema(name, src, &CSharpBackend, &opts)
             .unwrap_or_else(|e| panic!("schema '{name}' failed: {e}"));
-        assert_eq!(files.len(), 3, "schema '{name}': expected 3 files");
+        assert_eq!(
+            files.len(),
+            5,
+            "schema '{name}': expected 5 files (library, tests, solution)"
+        );
     }
 }
 

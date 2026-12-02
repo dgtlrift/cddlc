@@ -27,7 +27,7 @@ flowchart TD
     E1["backend-rust\nCargo.toml + lib.rs + tests"]
     E2["backend-c\nCMakeLists + .h + .c + tests"]
     E3["backend-cpp\nCMakeLists + .hpp + .cpp + tests"]
-    E4["backend-csharp\n.csproj + .cs + xUnit tests"]
+    E4["backend-csharp\nlibrary + xUnit tests + .sln"]
     E5["backend-nodejs\npackage.json + .ts + Jest tests"]
     E6["backend-python\npyproject.toml + .py + pytest tests"]
     E7["backend-dart\npubspec.yaml + .dart + tests"]
