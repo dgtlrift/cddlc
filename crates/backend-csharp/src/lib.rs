@@ -145,6 +145,8 @@ fn emit_tests_csproj(crate_dir: &str, opts: &CodegenOptions) -> String {
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <!-- Runs on a newer .NET when 8.0 isn't installed (an SDK 9 or 10 alone). -->
+    <RollForward>Major</RollForward>
   </PropertyGroup>
 
   <ItemGroup>
