@@ -25,10 +25,13 @@ fn cbor_present_null() {
     let cs = source(Format::Cbor);
     assert!(cs.contains("public DBNull? Gone { get; set; }"), "{cs}");
     assert!(
-        cs.contains("reader.ReadNull(); gone = DBNull.Value;"),
+        cs.contains("reader.ReadNull(); m_gone = DBNull.Value;"),
         "{cs}"
     );
-    assert!(cs.contains("reader.ReadNull(); b = DBNull.Value;"), "{cs}");
+    assert!(
+        cs.contains("reader.ReadNull(); m_b = DBNull.Value;"),
+        "{cs}"
+    );
 }
 
 #[test]
