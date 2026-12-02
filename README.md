@@ -152,10 +152,14 @@ for testing generated code with data no one chose (dgtlrift/cddlc#281).
 ```
 
 The example uses the schema's literals and `.default`s, and the smallest size or count and the
-value nearest zero that its constraints allow. It includes optional members (`--minimal` leaves
-them out), and a recursive type ends at a few levels. The example is checked with `validate` before
-it is written: one that doesn't validate (a `.regexp` cddlc can't satisfy) is still written, with a
+value nearest zero that its constraints allow. A `.regexp`'s text is built from its pattern, in
+ASCII where the pattern allows it. It includes optional members (`--minimal` leaves them out), and a
+recursive type ends at a few levels. The example is checked with `validate` before it is written:
+one that doesn't validate (a `.regexp` with a `.size` it can't meet) is still written, with a
 warning listing why, and a non-zero exit.
+
+`validate` matches a `.regexp` against the whole text, as RFC 8610 §3.8.3 says: `tstr .regexp
+"[a-z]+"` doesn't accept `"a1b"`. The generated code that checks `.regexp` does the same.
 
 ---
 

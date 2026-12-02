@@ -908,7 +908,10 @@ impl<'m> Ctx<'m> {
             );
             return;
         };
-        let re = match regex::Regex::new(pattern) {
+        // XSD regular expressions match the whole text (RFC 8610 §3.8.3), as
+        // the generated code does: `[a-z]+` doesn't accept "a1b"
+        // (dgtlrift/cddlc#257).
+        let re = match crate::regexp_text::whole(pattern) {
             Ok(re) => re,
             Err(e) => {
                 self.err(

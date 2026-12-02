@@ -668,7 +668,8 @@ fn sample_writes_an_example_that_validate_accepts() {
 fn sample_warns_and_fails_when_its_example_does_not_validate() {
     let dir = tempdir();
     let schema = dir.join("s.cddl");
-    fs::write(&schema, "r = { code: tstr .regexp \"[A-Z]{3}\" }\n").unwrap();
+    // Three letters can't be five bytes: no text meets both.
+    fs::write(&schema, "r = { code: tstr .regexp \"[A-Z]{3}\" .size 5 }\n").unwrap();
     let (stdout, err, ok) = run(&["sample", "--cddl", schema.to_str().unwrap()]);
     assert!(!ok);
     assert!(stdout.contains("\"code\""), "{stdout}");
