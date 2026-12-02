@@ -261,7 +261,9 @@ fn cpp_app(module: &IrModule, opts: &CodegenOptions) -> String {
 }
 
 const CPP_PRELUDE: &str = r#"#include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -360,6 +362,32 @@ static std::string one(Codec codec, const std::string &kind, const std::string &
     return report;
 }
 
+/// A value built with the generated types (`cddlc sample --as cpp`): encoded,
+/// decoded again and compared with the value it was built as
+/// (dgtlrift/cddlc#281). Its report.
+template <class T>
+static std::string fill_one(const T &value, const char *kind, uint64_t seed) {
+    std::string report = "{\"language\": \"cpp\", \"type\": " + json_str(kind) +
+        ", \"command\": \"fill\", \"seed\": " + std::to_string(seed);
+    std::vector<uint8_t> buf(1 << 20, 0);
+    nanocbor_encoder_t enc;
+    nanocbor_encoder_init(&enc, buf.data(), buf.size());
+    if (encode(&enc, value) < 0) return report + ", \"outcome\": \"encode-error\", \"error\": {\"message\": \"encode failed\"}}";
+    buf.resize(nanocbor_encoded_len(&enc));
+    report += ", \"output\": " + json_str(hex(buf));
+    T back{};
+    DecodeError e;
+    if (decode_bytes(buf.data(), buf.size(), back, rf_cb, nullptr, &e) != 0)
+        return report + ", \"outcome\": \"decode-error\", \"error\": {\"message\": " + json_str(e.message()) +
+            ", \"path\": " + json_str(e.path) + ", \"expected\": " + json_str(e.expected) + "}}";
+    return report + ", \"outcome\": \"" + (back == value ? "ok" : "changed") + "\"}";
+}
+
+#if __has_include("refapp_values.hpp")
+#include "refapp_values.hpp"
+#define RF_HAVE_VALUES 1
+#endif
+
 static std::vector<uint8_t> unhex(const std::string &s) {
     std::vector<uint8_t> b;
     for (std::size_t i = 0; i + 1 < s.size(); i += 2) b.push_back(static_cast<uint8_t>(std::stoi(s.substr(i, 2), nullptr, 16)));
@@ -372,13 +400,32 @@ int main(int argc, char **argv) {
         for (const auto &t : TYPES) std::printf("%s\n", t.first.c_str());
         return 0;
     }
-    if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch") || argc % 2) {
+    if ((cmd != "decode" && cmd != "roundtrip" && cmd != "batch" && cmd != "fill") || argc % 2) {
         std::fprintf(stderr, "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
-                             " | batch --type T --in ITEMS.hex [--report FILE]\n");
+                             " | batch --type T --in ITEMS.hex [--report FILE] | fill [--type T] [--report FILE]\n");
         return 2;
     }
     std::map<std::string, std::string> args;
     for (int i = 2; i + 1 < argc; i += 2) args[argv[i]] = argv[i + 1];
+    if (cmd == "fill") {
+#ifdef RF_HAVE_VALUES
+        // Values compiled in from refapp_values.hpp; one report per value.
+        std::string text;
+        int code = 0;
+        for (auto make : RF_VALUES) {
+            std::string r = make();
+            if (!args["--type"].empty() && r.find("\"type\": " + json_str(args["--type"]) + ",") == std::string::npos) continue;
+            if (r.find("\"outcome\": \"ok\"") == std::string::npos) code = std::max(code, r.find("encode-error") != std::string::npos ? 3 : 1);
+            text += (text.empty() ? "" : "\n") + r;
+        }
+        if (args["--report"].empty()) std::printf("%s\n", text.c_str());
+        else { std::ofstream rf(args["--report"]); rf << text; }
+        return code;
+#else
+        std::fprintf(stderr, "refapp: no values: build with a refapp_values.hpp from `cddlc sample --as cpp`\n");
+        return 2;
+#endif
+    }
     auto codec = TYPES.find(args["--type"]);
     if (codec == TYPES.end() || args["--in"].empty()) {
         std::fprintf(stderr, "refapp: --type <one of `refapp types`> and --in <file> are required\n");

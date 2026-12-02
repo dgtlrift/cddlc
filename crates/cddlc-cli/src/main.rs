@@ -422,6 +422,11 @@ fn run_sample_code(
             let header: Vec<String> = header.iter().map(|l| l.replacen('#', "//", 1)).collect();
             backend_interop::values::csharp_file(ir, &values, &header)
         }
+        crate::args::SampleCode::Cpp => {
+            let header: Vec<String> = header.iter().map(|l| l.replacen('#', "//", 1)).collect();
+            // The capacity the values are lowered with, as `cddlc generate`'s default.
+            backend_interop::values::cpp_header(ir, &values, &header, 16)
+        }
     };
     match &args.output {
         Some(path) => std::fs::write(path, text)?,

@@ -4,7 +4,9 @@
 
 use std::path::PathBuf;
 
-use backend_interop::values::{csharp, csharp_file, python, python_module, CsNames};
+use backend_interop::values::{
+    cpp_header, csharp, csharp_file, python, python_module, CppCtx, CsNames,
+};
 use cddlc_ir::{IrModule, TypeRef};
 use cddlc_validate::Value;
 
@@ -168,4 +170,83 @@ fn csharp_file_lists_the_values() {
         cs.contains("(\"stamp\", 9UL, () => new global::V.Stamp(5UL)),"),
         "{cs}"
     );
+}
+
+// ── C++ ──
+
+fn cpp(m: &IrModule, ty: &str, v: &Value) -> String {
+    let mut out = String::new();
+    CppCtx::new(m, 16)
+        .build(&mut out, "v", &named(ty), v)
+        .expect("writes");
+    out
+}
+
+#[test]
+fn cpp_statements_fill_each_member() {
+    let m = lower(SCHEMA);
+    let v = Value::Map(vec![
+        (Value::Text("id".into()), Value::Uint(7)),
+        (
+            Value::Text("ok".into()),
+            Value::Array(vec![Value::Int(i64::MIN)]),
+        ),
+        (Value::Text("note".into()), Value::Text("a\0".into())),
+        (Value::Text("gone".into()), Value::Null),
+        (Value::Text("x".into()), Value::Int(-1)),
+    ]);
+    let s = cpp(&m, "step", &v);
+    assert!(s.contains("v.id = UINT64_C(7);"), "{s}");
+    assert!(
+        s.contains("{ Result _t1{};\n_t1.code = INT64_MIN;\nv.ok = std::move(_t1); }"),
+        "{s}"
+    );
+    assert!(
+        s.contains("v.note.emplace();\n(*v.note) = std::string_view(\"\\141\\000\", 2);"),
+        "{s}"
+    );
+    assert!(s.contains("v.gone = std::monostate{};"), "{s}");
+    assert!(
+        s.contains("v.extra[0].first = std::string_view(\"\\170\", 1);"),
+        "{s}"
+    );
+    assert!(s.contains("v.extra_count = 1;"), "{s}");
+}
+
+#[test]
+fn cpp_choices_arrays_and_boxes() {
+    let m = lower(SCHEMA);
+    assert_eq!(
+        cpp(&m, "shape", &Value::Uint(3)),
+        "v = Shape::make_Uint(UINT64_C(3));\n"
+    );
+    assert_eq!(
+        cpp(&m, "shape", &Value::Text("none".into())),
+        "v = Shape::make_None();\n"
+    );
+    assert_eq!(cpp(&m, "steps", &Value::Array(vec![])), "v.count = 0;\n");
+    let r = lower("tree = { value: int, ? left: tree }");
+    let leaf = Value::Map(vec![(Value::Text("value".into()), Value::Uint(1))]);
+    let t = Value::Map(vec![
+        (Value::Text("value".into()), Value::Uint(2)),
+        (Value::Text("left".into()), leaf),
+    ]);
+    let s = cpp(&r, "tree", &t);
+    assert!(s.contains("v.left = Box<Tree>(std::move(_t1)); }"), "{s}");
+}
+
+#[test]
+fn cpp_header_lists_the_values() {
+    let m = lower(SCHEMA);
+    let values = vec![(
+        "stamp".to_string(),
+        9,
+        Value::Tag(1, Box::new(Value::Uint(5))),
+    )];
+    let h = cpp_header(&m, &values, &["// header".to_string()], 16);
+    assert!(
+        h.contains("static const std::vector<std::string (*)()> RF_VALUES = {"),
+        "{h}"
+    );
+    assert!(h.contains("Stamp v{};\n        v.value = UINT64_C(5);\n        return fill_one(v, \"stamp\", UINT64_C(9));"), "{h}");
 }

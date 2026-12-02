@@ -132,19 +132,26 @@ def validate_many(cddlc, schema, includes, kind, outputs, folder):
 
 # Languages whose reference app builds values with the generated types
 # (`cddlc sample --as LANG`, `refapp fill`): the serializer goes first.
-FILL_LANGS = {"python", "csharp"}
+FILL_LANGS = {"python", "csharp", "cpp"}
 
 
 def fill_values(lang, cmd, work):
     """Where a language's values go, how to make them part of its app, and the
-    fill command: Python reads them at run time; C# compiles them in."""
+    fill command: Python reads them at run time; C# and C++ compile them in."""
     if lang == "python":
         values = work / "values.python.py"
         return values, None, cmd + ["fill", "--values", str(values)]
     if lang == "csharp":
         refapp = Path(cmd[1]).parent.parent
-        rebuild = ["dotnet", "build", str(refapp), "-c", "Release", "--nologo", "-v", "q", "-o", str(refapp / "out")]
+        rebuild = [["dotnet", "build", str(refapp), "-c", "Release", "--nologo", "-v", "q", "-o", str(refapp / "out")]]
         return refapp / "RefAppValues.cs", rebuild, cmd + ["fill"]
+    if lang == "cpp":
+        pkg = Path(cmd[0]).parent.parent
+        # refapp.cpp includes the values only when they're there: touched, so
+        # it's compiled again with them.
+        rebuild = [["touch", str(pkg / "test" / "refapp.cpp")],
+                   ["cmake", "--build", str(pkg / "build"), "--target", "refapp"]]
+        return pkg / "test" / "refapp_values.hpp", rebuild, cmd + ["fill"]
     raise ValueError(lang)
 
 
@@ -162,14 +169,18 @@ def fill_stage(a, schema, includes, seed, apps, kinds, work, finding, stats):
         if run(args).returncode or not values.exists():
             continue
         stats["not-expressible"] += values.read_text().count("can't be written")
-        if rebuild:
-            b = run(rebuild)
+        built = True
+        for step in rebuild or []:
+            b = run(step)
             if b.returncode:
                 # The values didn't compile: cddlc wrote code the generated
                 # types don't take.
                 finding("build", language=lang, stage="fill", message=(b.stdout + b.stderr)[-4000:],
-                        replay={"values": " ".join(args), "build": " ".join(rebuild)})
-                continue
+                        replay={"values": " ".join(args), "build": " ".join(step)})
+                built = False
+                break
+        if not built:
+            continue
         r = run(fill_cmd, env=env)
         by_kind = {}
         for line in r.stdout.splitlines():

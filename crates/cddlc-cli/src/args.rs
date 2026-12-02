@@ -28,6 +28,7 @@ pub enum Command {
 pub enum SampleCode {
     Python,
     Csharp,
+    Cpp,
 }
 
 #[derive(Args, Debug)]

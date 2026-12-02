@@ -658,3 +658,425 @@ pub fn csharp_file(
     out.push_str("    };\n}\n");
     out
 }
+
+// ── C++ ───────────────────────────────────────────────────────────────────────
+
+/// What C++ needs to build a value: the types in a cycle (a choice with one of
+/// them keeps its first alternative, and a member that leads back to its
+/// owner is a `Box`), the backend's type renames, and fixed capacities.
+pub struct CppCtx<'m> {
+    module: &'m IrModule,
+    renames: std::collections::HashMap<smol_str::SmolStr, smol_str::SmolStr>,
+    recursive: std::collections::HashSet<String>,
+    max_array: usize,
+    tmp: std::cell::Cell<usize>,
+}
+
+impl<'m> CppCtx<'m> {
+    pub fn new(module: &'m IrModule, max_array: usize) -> Self {
+        let mut recursive = std::collections::HashSet::new();
+        for (name, def) in &module.types {
+            let children: Vec<&TypeRef> = match def {
+                TypeDef::Struct(s) => s
+                    .fields
+                    .iter()
+                    .map(|f| &f.ty)
+                    .chain(s.rest.iter().map(|r| &r.val_ty))
+                    .collect(),
+                TypeDef::Enum(e) => e.variants.iter().map(|v| &v.ty).collect(),
+                TypeDef::Array(a) => vec![&a.element],
+                TypeDef::Map(m) => vec![&m.key_ty, &m.val_ty],
+                TypeDef::Alias(a) => vec![&a.ty],
+            };
+            if children
+                .iter()
+                .any(|t| cddlc_codegen::is_indirect(name, t, module))
+            {
+                recursive.insert(name.to_string());
+            }
+        }
+        CppCtx {
+            module,
+            renames: cddlc_codegen::cpp_reserved_renames(module),
+            recursive,
+            max_array,
+            tmp: std::cell::Cell::new(0),
+        }
+    }
+
+    fn class(&self, name: &str) -> String {
+        to_pascal_case(self.renames.get(name).map(|s| s.as_str()).unwrap_or(name))
+    }
+
+    fn temp(&self) -> String {
+        self.tmp.set(self.tmp.get() + 1);
+        format!("_t{}", self.tmp.get())
+    }
+
+    fn primitive_type(p: &Primitive) -> &'static str {
+        match p {
+            Primitive::Bool => "bool",
+            Primitive::Null | Primitive::Undefined => "std::monostate",
+            Primitive::Uint => "uint64_t",
+            Primitive::Int => "int64_t",
+            Primitive::Float16 | Primitive::Float32 => "float",
+            Primitive::Float64 | Primitive::Float => "double",
+            Primitive::Tstr | Primitive::Bstr | Primitive::Any => "std::string_view",
+        }
+    }
+
+    /// A choice held as a `std::variant` (C++'s rule, dgtlrift/cddlc#279): its
+    /// alternatives and their C++ types; `None` when it keeps its first.
+    fn variant<'a>(&self, alts: &'a [TypeRef]) -> Option<Vec<(&'a TypeRef, String)>> {
+        let mut out: Vec<(&TypeRef, String)> = Vec::new();
+        for a in alts {
+            let t = match a {
+                TypeRef::Primitive(Primitive::Any) => return None,
+                TypeRef::Primitive(p) => Self::primitive_type(p).to_owned(),
+                TypeRef::Named(n) if !self.recursive.contains(n.as_str()) => self.class(n),
+                _ => return None,
+            };
+            if out.iter().any(|(_, u)| *u == t) {
+                return None;
+            }
+            out.push((a, t));
+        }
+        (out.len() > 1).then_some(out)
+    }
+
+    fn type_of(&self, ty: &TypeRef) -> String {
+        match ty {
+            TypeRef::Primitive(p) => Self::primitive_type(p).to_owned(),
+            TypeRef::Named(n) => self.class(n),
+            TypeRef::Tagged(_, inner) => self.type_of(inner),
+            TypeRef::Choice(alts) => match self.variant(alts) {
+                Some(v) => format!(
+                    "std::variant<{}>",
+                    v.iter()
+                        .map(|(_, t)| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                None => alts
+                    .first()
+                    .map(|a| self.type_of(a))
+                    .unwrap_or_else(|| "std::monostate".into()),
+            },
+        }
+    }
+
+    /// Whether `owner`'s member of type `ty` is held in a `Box`: it leads back
+    /// to `owner` (the backend's rule, dgtlrift/cddlc#156).
+    fn boxed(&self, owner: &str, ty: &TypeRef) -> Option<String> {
+        let named = match ty {
+            TypeRef::Named(n) => Some(n.as_str()),
+            TypeRef::Choice(alts) if self.variant(alts).is_none() => match alts.first() {
+                Some(TypeRef::Named(n)) => Some(n.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        cddlc_codegen::is_indirect(owner, ty, self.module).then(|| self.class(named))
+    }
+}
+
+/// Text or bytes as a `std::string_view` literal: each byte octal-escaped, so
+/// NUL bytes stay and no escape runs into the next character.
+fn cpp_view(b: &[u8]) -> String {
+    let body: String = b.iter().map(|x| format!("\\{x:03o}")).collect();
+    format!("std::string_view(\"{body}\", {})", b.len())
+}
+
+fn cpp_float(x: f64, single: bool) -> String {
+    let t = if single { "float" } else { "double" };
+    if x.is_nan() {
+        format!("std::numeric_limits<{t}>::quiet_NaN()")
+    } else if x.is_infinite() {
+        format!(
+            "{}std::numeric_limits<{t}>::infinity()",
+            if x < 0.0 { "-" } else { "" }
+        )
+    } else {
+        format!("{x:?}{}", if single { "f" } else { "" })
+    }
+}
+
+fn cpp_literal(p: &Primitive, v: &Value) -> Result<String> {
+    Ok(match (p, v) {
+        (Primitive::Any, v) => cpp_view(&cddlc_validate::sample::to_cbor(v)),
+        (Primitive::Null | Primitive::Undefined, _) => "std::monostate{}".into(),
+        (Primitive::Bool, Value::Bool(b)) => b.to_string(),
+        (Primitive::Uint, Value::Uint(n)) => format!("UINT64_C({n})"),
+        (Primitive::Int, Value::Uint(n)) => format!("INT64_C({n})"),
+        (Primitive::Int, Value::Int(n)) if *n == i64::MIN => "INT64_MIN".into(),
+        (Primitive::Int, Value::Int(n)) => format!("INT64_C({n})"),
+        (Primitive::Float16 | Primitive::Float32, Value::Float(x) | Value::SizedFloat(x, _)) => {
+            cpp_float(*x, true)
+        }
+        (Primitive::Float64 | Primitive::Float, Value::Float(x) | Value::SizedFloat(x, _)) => {
+            cpp_float(*x, false)
+        }
+        (Primitive::Tstr, Value::Text(t)) => cpp_view(t.as_bytes()),
+        (Primitive::Bstr, Value::Bytes(b)) => cpp_view(b),
+        (p, v) => return Err(format!("a {p:?} can't hold {v:?}")),
+    })
+}
+
+impl CppCtx<'_> {
+    /// Statements setting `target` (an lvalue of `ty`'s C++ type) to `v`.
+    pub fn build(&self, out: &mut String, target: &str, ty: &TypeRef, v: &Value) -> Result<()> {
+        match ty {
+            TypeRef::Primitive(p) => out.push_str(&format!("{target} = {};\n", cpp_literal(p, v)?)),
+            TypeRef::Tagged(t, inner) => match v {
+                Value::Tag(n, x) if *n == t.0 => self.build(out, target, inner, x)?,
+                _ => return Err(format!("expected tag {}", t.0)),
+            },
+            TypeRef::Choice(alts) => {
+                let a = alts
+                    .iter()
+                    .find(|a| matches(self.module, a, &[], v))
+                    .ok_or("no alternative matches")?;
+                match self.variant(alts) {
+                    Some(_) => match a {
+                        TypeRef::Primitive(p) => out.push_str(&format!(
+                            "{target} = static_cast<{}>({});\n",
+                            Self::primitive_type(p),
+                            cpp_literal(p, v)?
+                        )),
+                        _ => {
+                            let t = self.temp();
+                            out.push_str(&format!("{{ {} {t}{{}};\n", self.type_of(a)));
+                            self.build(out, &t, a, v)?;
+                            out.push_str(&format!("{target} = std::move({t}); }}\n"));
+                        }
+                    },
+                    // Held as its first alternative.
+                    None if std::ptr::eq(a, &alts[0]) => self.build(out, target, a, v)?,
+                    None => return Err("an alternative C++ holds only the first of".into()),
+                }
+            }
+            TypeRef::Named(n) => self.named(out, target, n, v)?,
+        }
+        Ok(())
+    }
+
+    /// A member: `Box`ed when it leads back to its owner, an optional's value
+    /// emplaced, an optional nil a monostate.
+    fn member(
+        &self,
+        out: &mut String,
+        owner: &str,
+        target: &str,
+        f: &cddlc_ir::FieldDef,
+        x: &Value,
+    ) -> Result<()> {
+        let optional = matches!(f.occurrence, Occurrence::Optional);
+        if let Some(inner) = self.boxed(owner, &f.ty) {
+            // `x / null`, boxed: null is the empty Box.
+            if let TypeRef::Choice(alts) = &f.ty {
+                if !matches(self.module, &alts[0], &[], x) {
+                    return match x {
+                        Value::Null => Ok(()),
+                        _ => Err("an alternative C++ holds only the first of".into()),
+                    };
+                }
+            }
+            let t = self.temp();
+            out.push_str(&format!("{{ {inner} {t}{{}};\n"));
+            let ty = match &f.ty {
+                TypeRef::Choice(alts) => &alts[0],
+                ty => ty,
+            };
+            self.build(out, &t, ty, x)?;
+            out.push_str(&format!("{target} = Box<{inner}>(std::move({t})); }}\n"));
+        } else if optional && matches!(f.ty, TypeRef::Primitive(Primitive::Null)) {
+            out.push_str(&format!("{target} = std::monostate{{}};\n"));
+        } else if optional {
+            out.push_str(&format!("{target}.emplace();\n"));
+            self.build(out, &format!("(*{target})"), &f.ty, x)?;
+        } else {
+            self.build(out, target, &f.ty, x)?;
+        }
+        Ok(())
+    }
+
+    fn cap(&self, occ: &Occurrence) -> usize {
+        cddlc_codegen::capacity_value(
+            occ.capacity().unwrap_or(&cddlc_ir::Capacity::Dynamic),
+            self.max_array,
+        )
+    }
+
+    fn named(&self, out: &mut String, target: &str, name: &str, v: &Value) -> Result<()> {
+        let def = self
+            .module
+            .get(name)
+            .ok_or_else(|| format!("no type '{name}'"))?;
+        let cls = self.class(name);
+        let v = untag(def.tag(), v)?;
+        match def {
+            TypeDef::Struct(s) if s.encoding == StructEncoding::Map => {
+                let Value::Map(entries) = v else {
+                    return Err("expected a map".into());
+                };
+                let mut used = vec![false; entries.len()];
+                for f in &s.fields {
+                    let key = field_key(&f.key);
+                    let Some(i) = entries.iter().position(|(k, _)| *k == key) else {
+                        continue;
+                    };
+                    used[i] = true;
+                    let field = format!("{target}.{}", cddlc_codegen::cpp_ident(&f.name));
+                    self.member(out, name, &field, f, &entries[i].1)?;
+                }
+                let rest: Vec<&(Value, Value)> = entries
+                    .iter()
+                    .zip(&used)
+                    .filter(|(_, u)| !**u)
+                    .map(|(e, _)| e)
+                    .collect();
+                match &s.rest {
+                    Some(r) => {
+                        let rn = format!("{target}.{}", cddlc_codegen::cpp_ident(&r.name));
+                        if rest.len() > self.cap(&r.occurrence) {
+                            return Err("more other entries than its capacity".into());
+                        }
+                        for (i, (k, x)) in rest.iter().enumerate() {
+                            self.build(out, &format!("{rn}[{i}].first"), &r.key_ty, k)?;
+                            self.build(out, &format!("{rn}[{i}].second"), &r.val_ty, x)?;
+                        }
+                        out.push_str(&format!("{rn}_count = {};\n", rest.len()));
+                    }
+                    None if !rest.is_empty() => return Err("a member the type doesn't have".into()),
+                    None => {}
+                }
+            }
+            TypeDef::Struct(s) => {
+                let Value::Array(items) = v else {
+                    return Err("expected an array".into());
+                };
+                for (f, xs) in s.fields.iter().zip(record_items(s, items)?) {
+                    let field = format!("{target}.{}", cddlc_codegen::cpp_ident(&f.name));
+                    if f.occurrence.is_repeated() {
+                        if xs.len() > self.cap(&f.occurrence) {
+                            return Err("more items than its capacity".into());
+                        }
+                        for (i, x) in xs.iter().enumerate() {
+                            self.build(out, &format!("{field}[{i}]"), &f.ty, x)?;
+                        }
+                        out.push_str(&format!("{field}_count = {};\n", xs.len()));
+                    } else if let Some(x) = xs.first() {
+                        self.member(out, name, &field, f, x)?;
+                    }
+                }
+            }
+            TypeDef::Enum(e) => {
+                let x = variant(self.module, &e.variants, v)?;
+                let vname = to_pascal_case(&x.name);
+                let unit = matches!(
+                    x.ty,
+                    TypeRef::Primitive(Primitive::Null | Primitive::Undefined)
+                ) || x.constraints.iter().any(
+                    |c| matches!(c, Constraint::Eq(l) if !matches!(l, LiteralValue::Bytes(_))),
+                );
+                match &x.ty {
+                    _ if unit => out.push_str(&format!("{target} = {cls}::make_{vname}();\n")),
+                    TypeRef::Primitive(p) => out.push_str(&format!(
+                        "{target} = {cls}::make_{vname}({});\n",
+                        cpp_literal(p, v)?
+                    )),
+                    TypeRef::Named(n) => {
+                        let inner = self.class(n);
+                        let t = self.temp();
+                        out.push_str(&format!("{{ {inner} {t}{{}};\n"));
+                        self.named(out, &t, n, v)?;
+                        if cddlc_codegen::is_indirect(name, &x.ty, self.module) {
+                            out.push_str(&format!("{target} = {cls}::make_{vname}(Box<{inner}>(std::move({t}))); }}\n"));
+                        } else {
+                            out.push_str(&format!(
+                                "{target} = {cls}::make_{vname}(std::move({t})); }}\n"
+                            ));
+                        }
+                    }
+                    _ => return Err("a tagged or inline-choice alternative".into()),
+                }
+            }
+            TypeDef::Array(a) => {
+                let Value::Array(items) = v else {
+                    return Err("expected an array".into());
+                };
+                let groups: Vec<Value> = match (&a.element, a.flat) {
+                    (TypeRef::Named(n), true) => {
+                        let width = match self.module.get(n) {
+                            Some(TypeDef::Struct(s)) => s.fields.len(),
+                            _ => 1,
+                        };
+                        items
+                            .chunks(width)
+                            .map(|g| Value::Array(g.to_vec()))
+                            .collect()
+                    }
+                    _ => items.clone(),
+                };
+                if groups.len() > self.cap(&a.occurrence) {
+                    return Err("more items than its capacity".into());
+                }
+                for (i, x) in groups.iter().enumerate() {
+                    self.build(out, &format!("{target}.items[{i}]"), &a.element, x)?;
+                }
+                out.push_str(&format!("{target}.count = {};\n", groups.len()));
+            }
+            TypeDef::Map(m) => {
+                let Value::Map(entries) = v else {
+                    return Err("expected a map".into());
+                };
+                if entries.len() > self.cap(&m.occurrence) {
+                    return Err("more entries than its capacity".into());
+                }
+                for (i, (k, x)) in entries.iter().enumerate() {
+                    self.build(out, &format!("{target}.entries[{i}].first"), &m.key_ty, k)?;
+                    self.build(out, &format!("{target}.entries[{i}].second"), &m.val_ty, x)?;
+                }
+                out.push_str(&format!("{target}.count = {};\n", entries.len()));
+            }
+            TypeDef::Alias(a) => self.build(out, &format!("{target}.value"), &a.ty, v)?,
+        }
+        Ok(())
+    }
+}
+
+/// A C++ header of random values for the reference app's `fill`: `RF_VALUES`,
+/// each a function that builds one value with the generated types and hands
+/// it to the app's `fill_one`. A value the types can't hold is a comment,
+/// with why.
+pub fn cpp_header(
+    module: &IrModule,
+    values: &[(String, u64, Value)],
+    header: &[String],
+    max_array: usize,
+) -> String {
+    let ctx = CppCtx::new(module, max_array);
+    let mut out = String::new();
+    for l in header {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out.push_str(
+        "// Random values of each type, built with the generated types (dgtlrift/cddlc#281).\n",
+    );
+    out.push_str("static const std::vector<std::string (*)()> RF_VALUES = {\n");
+    for (kind, seed, v) in values {
+        let mut body = String::new();
+        match ctx.named(&mut body, "v", kind, v) {
+            Ok(()) => out.push_str(&format!(
+                "    [] {{\n        {} v{{}};\n{}        return fill_one(v, {:?}, UINT64_C({seed}));\n    }},\n",
+                ctx.class(kind),
+                body.lines().map(|l| format!("        {l}\n")).collect::<String>(),
+                kind
+            )),
+            Err(why) => out.push_str(&format!("    // {kind}, seed {seed}: can't be written: {why}\n")),
+        }
+    }
+    out.push_str("};\n");
+    out
+}

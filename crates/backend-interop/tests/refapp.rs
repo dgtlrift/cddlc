@@ -129,3 +129,25 @@ fn csharp_app_has_a_fill_command() {
         "{cs}"
     );
 }
+
+/// `fill` (C++): values compiled in from refapp_values.hpp, compared with
+/// `operator==` after `decode_bytes` (dgtlrift/cddlc#281).
+#[test]
+fn cpp_app_has_a_fill_command() {
+    let f = files(InteropLangs {
+        cpp: true,
+        ..Default::default()
+    });
+    let cpp = get(&f, "iot-interop/cpp/refapp.cpp");
+    assert!(
+        cpp.contains(
+            "static std::string fill_one(const T &value, const char *kind, uint64_t seed) {"
+        ),
+        "{cpp}"
+    );
+    assert!(
+        cpp.contains("#if __has_include(\"refapp_values.hpp\")"),
+        "{cpp}"
+    );
+    assert!(cpp.contains("for (auto make : RF_VALUES) {"), "{cpp}");
+}
