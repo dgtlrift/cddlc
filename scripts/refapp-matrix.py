@@ -49,10 +49,11 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-def build(lang, schema, work, cddlc, python):
+def build(lang, schema, work, cddlc, python, include_dirs=()):
     """Generates and builds one language's application; returns how to run it."""
     out = work / lang
-    r = run([cddlc, "generate", str(schema), "-l", lang, "--interop", "--interop-langs", lang, "-o", str(out)])
+    includes = [a for d in include_dirs for a in ("--include-dir", str(d))]
+    r = run([cddlc, "generate", str(schema), "-l", lang, "--interop", "--interop-langs", lang, "-o", str(out)] + includes)
     if r.returncode:
         raise SystemExit(f"{lang}: generate failed\n{r.stderr}")
     name = schema.stem

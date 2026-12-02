@@ -450,6 +450,13 @@ generated/
 
 See [`docs/interop-testing.md`](docs/interop-testing.md) for detailed instructions per language.
 
+To test cddlc and the generated code against any schema, including one kept
+outside this repository, `scripts/schema-fuzz.py --cddl PATH` puts random
+values through each language's serializer and deserializer. It reports each
+failure with its likely cause: the schema, the generated code or a runtime
+library. `CDDLC_EXTERNAL_SCHEMAS` adds this to `scripts/test-all.sh` (see
+[`docs/interop.md`](docs/interop.md#fuzzing-any-schema-including-one-kept-outside-the-repository)).
+
 For C++, C# and Python, the interop output also has a reference application: a
 small CLI that decodes a value of any type, encodes it again and reports the
 outcome as JSON. When decoding fails, the report gives the path, the byte offset,
