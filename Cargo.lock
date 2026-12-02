@@ -302,6 +302,7 @@ dependencies = [
  "cddlc-parser",
  "ciborium",
  "regex",
+ "regex-syntax",
  "serde_json",
 ]
 

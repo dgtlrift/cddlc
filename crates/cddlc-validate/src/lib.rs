@@ -12,6 +12,7 @@
 pub mod cbor;
 pub mod engine;
 pub mod error;
+mod regexp_text;
 pub mod sample;
 pub mod text_encoding;
 pub mod value;

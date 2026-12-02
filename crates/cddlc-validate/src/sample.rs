@@ -5,8 +5,9 @@
 //! constraint allows, and a plain value of each primitive otherwise. Recursive
 //! types end at a depth past which optional members are left out, repeated
 //! ones get their minimum count, and a choice takes the first alternative that
-//! ends. The caller should check the result with [`crate::validate_from`]:
-//! some constraints (`.regexp`) aren't solved, only tried.
+//! ends. A `.regexp`'s text is built from its pattern. The caller should
+//! check the result with [`crate::validate_from`]: not every constraint is
+//! solved (a `.regexp` with a `.size` it can't meet, `.ne`), only tried.
 
 use base64::Engine as _;
 use cddlc_ir::types::FieldKey;
@@ -560,6 +561,10 @@ impl Sampler<'_> {
                             .ok_or_else(|| format!("{} of {}", encoding.control(), to_diag(&v)));
                     }
                 }
+                // `.regexp`: text built from the pattern (dgtlrift/cddlc#257).
+                if let Some(t) = self.regexp_text(constraints) {
+                    return Ok(Value::Text(t));
+                }
                 if self.random() {
                     return Ok(Value::Text(self.text(constraints)));
                 }
@@ -656,6 +661,40 @@ impl Sampler<'_> {
         }
     }
 
+    /// Text a `.regexp` constraint accepts as a whole, within any `.size`:
+    /// built from the pattern at random, or the shortest it builds. `None`
+    /// without a `.regexp`, or when neither fits (the caller's validation
+    /// then says why).
+    fn regexp_text(&self, constraints: &[Constraint]) -> Option<String> {
+        let pattern = constraints.iter().find_map(|c| match c {
+            Constraint::Regexp { pattern, .. } => Some(pattern),
+            _ => None,
+        })?;
+        let p = crate::regexp_text::Pattern::get(pattern)?;
+        let fits = |t: &str| p.accepts(t) && size_allows(constraints, t.len());
+        if self.random() {
+            for _ in 0..16 {
+                if let Some(t) = p.build(&mut |n| self.below(n)).filter(|t| fits(t)) {
+                    return Some(t);
+                }
+            }
+        }
+        if let Some(t) = p.build(&mut |_| 0).filter(|t| fits(t)) {
+            return Some(t);
+        }
+        // The shortest doesn't fit a `.size`: try others, from a fixed seed,
+        // so a sample without one is still the same every time.
+        let rng = std::cell::Cell::new(0u64);
+        let mut pick = |n: usize| {
+            let mut z = rng.get().wrapping_add(0x9e3779b97f4a7c15);
+            rng.set(z);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            ((z ^ (z >> 31)) % n.max(1) as u64) as usize
+        };
+        (0..64).find_map(|_| p.build(&mut pick).filter(|t| fits(t)))
+    }
+
     /// Random text within the `.size` (in bytes) the constraints allow.
     fn text(&self, constraints: &[Constraint]) -> String {
         let want = [0, 1, 5, 20, 40][self.below(5)];
@@ -675,6 +714,17 @@ impl Sampler<'_> {
                 .collect(),
         }
     }
+}
+
+/// Whether the `.size` constraints allow `len` bytes.
+fn size_allows(constraints: &[Constraint], len: usize) -> bool {
+    constraints.iter().all(|c| match c {
+        Constraint::SizeExact(n) => len == *n,
+        Constraint::SizeRange { min, max } => {
+            len >= min.unwrap_or(0) && max.is_none_or(|m| len <= m)
+        }
+        _ => true,
+    })
 }
 
 /// The size a `.size` constraint asks for: `preferred`, or the nearest it allows.
