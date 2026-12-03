@@ -1,0 +1,40 @@
+# Publishes a release's crates to crates.io by hand: for a release whose
+# publish stopped partway (crates.io's limit on new crates stopped 1.4.0's
+# after five). It checks out the tag and runs main's scripts/release.sh
+# publish, which skips the crates crates.io has at that version and waits out
+# the limit. Run it with `gh workflow run publish.yml -f tag=v1.4.0`.
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag (v1.4.0)"
+        required: true
+
+jobs:
+  publish:
+    name: Publish ${{ inputs.tag }} to crates.io
+    if: ${{ github.repository_owner == 'dgtlrift' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The release script from main
+        # The tag may predate the script's fixes; the crates are the tag's.
+        run: |
+          git fetch --no-tags origin main
+          git show FETCH_HEAD:scripts/release.sh > scripts/release.sh
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Publish the crates to crates.io
+        run: scripts/release.sh publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

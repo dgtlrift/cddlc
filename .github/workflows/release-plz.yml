@@ -44,6 +44,9 @@ jobs:
           tag="$(printf '%s' "$RELEASES" | jq -r '.[0].tag')"
           git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
           git checkout "$tag"
+          # The tag is the release PR's last commit, from before what was merged
+          # with it: the release script is this push's, not the tag's.
+          git show "$GITHUB_SHA:scripts/release.sh" > scripts/release.sh
           GIT_TOKEN="$GITHUB_TOKEN" scripts/release.sh binary
         env:
           RELEASES: ${{ steps.release-plz.outputs.releases }}
@@ -53,7 +56,10 @@ jobs:
         # A secret can't be tested in an `if`; this says only whether it's set.
         run: echo "token=${{ secrets.CARGO_REGISTRY_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
       - name: Publish the crates to crates.io
-        # At the tag the binary step checked out. Skipped until the secret is set.
+        # At the tag the binary step checked out, with this push's release script
+        # (1.4.0's tag had the one-shot publish crates.io's rate limit stopped).
+        # Skipped until the secret is set. A run that stops is finished with the
+        # Publish workflow (publish.yml).
         if: ${{ steps.release-plz.outputs.releases_created == 'true' && steps.crates-io.outputs.token == 'true' }}
         run: scripts/release.sh publish
         env:
