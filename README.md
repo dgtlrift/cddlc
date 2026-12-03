@@ -886,6 +886,8 @@ CARGO_REGISTRY_TOKEN=… scripts/release.sh publish   # at the tag: every crate 
 `cargo package --workspace --exclude backend-buildtest` checks the crates can be published:
 each is built from its own `.crate`, against the others'.
 
+`publish` publishes one crate at a time, each after the crates it depends on. A crate already on crates.io at that version is skipped, so a run that stopped can be run again. When crates.io's limit on new crates is hit (a few at once, then about one every ten minutes), it waits ten minutes and tries again. Publishing every crate for the first time can therefore take a couple of hours.
+
 ---
 
 ## License
