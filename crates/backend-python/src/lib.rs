@@ -356,6 +356,29 @@ def _choice(v: Any, at: str, choice: str, *alts: Any) -> Any:
     raise DecodeError(at, f"one of {choice}", _diag(v), attempts=attempts)
 
 
+def _other_key(decode: Any, value: Any, at: str, type_name: str) -> Any:
+    """An other entry's key: one of another type is a member the type doesn't
+    have, reported as a struct's unknown member is (dgtlrift/cddlc#318)."""
+    try:
+        return decode()
+    except DecodeError:
+        raise DecodeError(at, f"no other members ({type_name})", _diag(value)) from None
+
+
+def _in_group(decode: Any, at: str, base: int) -> Any:
+    """A repeated group's members, read as a record: an error at `at[base][m]`
+    is at `at[base + m]`, the member's index in the array (dgtlrift/cddlc#318)."""
+    try:
+        return decode()
+    except DecodeError as e:
+        prefix = f"{at}[{base}]"
+        m = re.match(r"\[([0-9]+)\]", e.path[len(prefix):]) if e.path.startswith(prefix) else None
+        if m is None:
+            raise
+        path = f"{at}[{base + int(m.group(1))}]" + e.path[len(prefix) + m.end():]
+        raise DecodeError(path, e.expected, e.found, constraint=e.constraint, attempts=e.attempts) from None
+
+
 def _no_alternative(v: Any, choice: str) -> Any:
     raise ValueError(f"{type(v).__name__} isn't one of {choice}")
 
@@ -447,8 +470,13 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     if !opts.is_json() {
         w.blank();
         w.blank();
-        w.line("# Every CBOR tag this module uses is decoded as a raw CBORTag.");
-        let tags = module_tags(module);
+        w.line("# Every CBOR tag this module uses, and every tag cbor2 would interpret");
+        w.line("# itself (a bignum, a date, a set, ...), is decoded as a raw CBORTag: the");
+        w.line("# schema decides what each means (dgtlrift/cddlc#318).");
+        let mut tags = module_tags(module);
+        tags.extend(CBOR2_SEMANTIC_TAGS);
+        tags.sort_unstable();
+        tags.dedup();
         let entries: Vec<String> = tags.iter().map(|t| format!("{t}: _raw_tag({t})")).collect();
         w.line(&format!("_SEMANTIC_DECODERS = {{{}}}", entries.join(", ")));
     }
@@ -794,7 +822,13 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     if let Some(r) = &s.rest {
         let rname = py_field(&r.name);
         let named: Vec<String> = s.fields.iter().map(|f| py_key(&f.key, opts)).collect();
-        let key = py_from_raw(&r.key_ty, "key", "at + _seg(key)", opts);
+        // A key of another type is a member the type doesn't have
+        // (dgtlrift/cddlc#318).
+        let key = format!(
+            "_other_key(lambda: {}, value, at + _seg(key), {})",
+            py_from_raw(&r.key_ty, "key", "at + _seg(key)", opts),
+            q_lit(&class_name)
+        );
         let val = py_from_raw(&r.val_ty, "value", "at + _seg(key)", opts);
         w.line(&format!(
             "f_{rname} = {{{key}: {val} for key, value in raw.items() if key not in ({}{})}}",
@@ -933,7 +967,13 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
             .iter()
             .map(|f| format!("{}", q_lit(&f.name.as_str())))
             .collect();
-        let key = py_from_raw(&r.key_ty, "key", "at + _seg(key)", opts);
+        // A key of another type is a member the type doesn't have
+        // (dgtlrift/cddlc#318).
+        let key = format!(
+            "_other_key(lambda: {}, value, at + _seg(key), {})",
+            py_from_raw(&r.key_ty, "key", "at + _seg(key)", opts),
+            q_lit(&class_name)
+        );
         let val = py_from_raw(&r.val_ty, "value", "at + _seg(key)", opts);
         w.line(&format!(
             "f_{rname} = {{{key}: {val} for key, value in raw.items() if key not in ({}{})}}",
@@ -1461,7 +1501,7 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
             opts,
         );
         w.line(&format!(
-            "return cls(items=[{conv} for i in range(0, len(raw), {n})])"
+            "return cls(items=[_in_group(lambda: {conv}, at, i) for i in range(0, len(raw), {n})])"
         ));
     } else {
         let conv = py_from_raw(&a.element, "item", &py_index_at("at", "_i"), opts);
@@ -2906,3 +2946,10 @@ fn not_a_test(w: &mut IndentWriter, class_name: &str) {
 fn q_lit<S: AsRef<str> + ?Sized>(s: &S) -> String {
     cddlc_codegen::string_literal(s.as_ref(), cddlc_codegen::StringSyntax::Python)
 }
+
+/// The tags cbor2 decodes into its own objects unless told otherwise
+/// (`semantic_decoders`): tag 2 around text was malformed CBOR to it, and a
+/// bignum where the schema wanted another tag became an integer.
+const CBOR2_SEMANTIC_TAGS: [u64; 19] = [
+    0, 1, 2, 3, 4, 5, 25, 28, 29, 30, 35, 36, 37, 100, 256, 258, 260, 261, 1004,
+];

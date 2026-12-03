@@ -2147,11 +2147,8 @@ fn emit_array(w: &mut IndentWriter, cx: &Cx, a: &ArrayDef) {
         ));
         w.line(&format!("foreach (array_chunk($all, {n}) as $j => $g) {{"));
         w.line(&format!(
-            "    $items[] = {};",
-            step(
-                &format!("'[' . ($j * {n}) . ']'"),
-                &from_raw(&a.element, "R::array($g)", &at)
-            )
+            "    $items[] = R::inGroup($j * {n}, static fn () => {});",
+            from_raw(&a.element, "R::array($g)", &at)
         ));
         w.line("}");
     } else {
