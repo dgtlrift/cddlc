@@ -639,7 +639,7 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
     if let Some(tag) = s.tagged {
         w.line("var tag = reader.ReadTag();");
         w.line(&format!(
-            "if ((ulong)tag != {}) throw new CborContentException(\"Unexpected CBOR tag\");",
+            "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
             tag.0
         ));
     }
@@ -826,7 +826,7 @@ fn emit_record_cbor_repeated(
     if let Some(tag) = s.tagged {
         w.line("var tag = reader.ReadTag();");
         w.line(&format!(
-            "if ((ulong)tag != {}) throw new CborContentException(\"Unexpected CBOR tag\");",
+            "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
             tag.0
         ));
     }
@@ -1316,7 +1316,7 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     if let Some(tag) = s.tagged {
         w.line(&format!("var tag = reader.ReadTag();"));
         w.line(&format!(
-            "if ((ulong)tag != {}) throw new CborContentException(\"Unexpected CBOR tag\");",
+            "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
             tag.0
         ));
     }
@@ -1414,9 +1414,15 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
                 rest_key_cs(r, opts),
                 cs_decode_expr(&r.key_ty, opts)
             ));
+            // A key of another type is a member the type doesn't have, as a
+            // struct's unknown member is (dgtlrift/cddlc#318).
+            w.line(&format!(
+                "var restKey = Cddl_.OtherKey(() => DecodeKey(new CborReader(keyBytes, reader.ConformanceMode)), {}, Cddl_.Seg(key));",
+                q_lit(&format!("no other members ({})", to_pascal_case(&s.name)))
+            ));
             cs_enter(w, "Cddl_.Seg(key)", &r.val_ty);
             w.line(&format!(
-                "rest[DecodeKey(new CborReader(keyBytes, reader.ConformanceMode))] = {};",
+                "rest[restKey] = {};",
                 cs_decode_expr(&r.val_ty, opts)
             ));
             cs_leave(w);
@@ -1591,7 +1597,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, ns: &str, opts: &CodegenOptions)
     if let Some(tag) = e.tagged {
         w.line("var tag = reader.ReadTag();");
         w.line(&format!(
-            "if ((ulong)tag != {}) throw new CborContentException(\"Unexpected CBOR tag\");",
+            "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
             tag.0
         ));
     }
@@ -2214,7 +2220,7 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, rec: &StructDef, opts: &C
         if let Some(tag) = a.tagged {
             w.line("var tag = reader.ReadTag();");
             w.line(&format!(
-                "if ((ulong)tag != {}) throw new CborContentException(\"Unexpected CBOR tag\");",
+                "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
                 tag.0
             ));
         }
@@ -2368,7 +2374,7 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
         if let Some(tag) = a.tagged {
             w.line("var tag = reader.ReadTag();");
             w.line(&format!(
-                "if ((ulong)tag != {}) throw new CborContentException(\"Unexpected CBOR tag\");",
+                "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
                 tag.0
             ));
         }
@@ -2514,7 +2520,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         if let Some(tag) = m.tagged {
             w.line("var tag = reader.ReadTag();");
             w.line(&format!(
-                "if ((ulong)tag != {}) throw new CborContentException(\"Unexpected CBOR tag\");",
+                "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
                 tag.0
             ));
         }
@@ -2708,7 +2714,7 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
         if let Some(tag) = a.tagged {
             w.line("var tag = reader.ReadTag();");
             w.line(&format!(
-                "if ((ulong)tag != {}) throw new CborContentException(\"Unexpected CBOR tag\");",
+                "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
                 tag.0
             ));
         }
@@ -3014,7 +3020,8 @@ fn emit_cbor_helpers(w: &mut IndentWriter) {
         "    public static T Tagged<T>(CborReader reader, ulong tag, Func<CborReader, T> read)",
         "    {",
         "        var t = (ulong)reader.ReadTag();",
-        "        if (t != tag) throw new CborContentException($\"Expected tag {tag}, got {t}\");",
+        "        // A wrong tag is a decode error here, not malformed CBOR (dgtlrift/cddlc#318).",
+        "        if (t != tag) throw Fail($\"tag {tag}\");",
         "        return read(reader);",
         "    }",
         "",
@@ -3041,7 +3048,7 @@ fn emit_cbor_helpers(w: &mut IndentWriter) {
         "                // Found: located in the item, from the choice's own depth.",
         "                var x = Explain(e, name);",
         "                if (x.Found is null && Locate(encoded, x.Steps.Skip(depth).ToList()) is int at)",
-        "                    x.Found = Diag(encoded, at);",
+        "                    x.Found = Diag(encoded, at, x.Expected);",
         "                attempts.Add($\"{name}: {x.Message}\");",
         "            }",
         "            Steps.RemoveRange(depth, Steps.Count - depth);",
@@ -3097,6 +3104,14 @@ fn emit_cbor_helpers(w: &mut IndentWriter) {
         "    public static CborDecodeException Fail(string expected, string? step = null) =>",
         "        new(step is null ? Steps.ToArray() : Steps.Append(step).ToArray(), expected);",
         "",
+        "    /// <summary>An other entry's key, read by <paramref name=\"read\"/>: one of another",
+        "    /// type is a member the type doesn't have (<paramref name=\"expected\"/>).</summary>",
+        "    public static T OtherKey<T>(Func<T> read, string expected, string step)",
+        "    {",
+        "        try { return read(); }",
+        "        catch (Exception e) when (IsDecodeError(e)) { throw Fail(expected, step); }",
+        "    }",
+        "",
         "    static bool IsDecodeError(Exception e) => e is CborContentException or InvalidOperationException",
         "        or OverflowException or FormatException or CborValidationException;",
         "",
@@ -3132,7 +3147,7 @@ fn emit_cbor_helpers(w: &mut IndentWriter) {
         "            error = Explain(e, type);",
         "        }",
         "        error.Offset = Locate(data, error.Steps);",
-        "        if (error.Offset is int at) error.Found ??= Diag(data, at);",
+        "        if (error.Offset is int at) error.Found ??= Diag(data, at, error.Expected);",
         "        throw error;",
         "    }",
         "",
@@ -3183,6 +3198,19 @@ fn emit_cbor_helpers(w: &mut IndentWriter) {
         "    static string? Diag(ReadOnlyMemory<byte> data, int offset)",
         "    {",
         "        try { return Diag(new CborReader(data[offset..], CborConformanceMode.Lax)); }",
+        "        catch (Exception e) when (IsDecodeError(e)) { return null; }",
+        "    }",
+        "",
+        "    /// <summary>What didn't match at <paramref name=\"offset\"/>: a tag's content, unless",
+        "    /// the tag was wrong (<c>tag 1</c>); the offset stays the tag's (dgtlrift/cddlc#318).</summary>",
+        "    static string? Diag(ReadOnlyMemory<byte> data, int offset, string expected)",
+        "    {",
+        "        try",
+        "        {",
+        "            var r = new CborReader(data[offset..], CborConformanceMode.Lax);",
+        "            if (!expected.StartsWith(\"tag \")) while (r.PeekState() == CborReaderState.Tag) r.ReadTag();",
+        "            return Diag(r);",
+        "        }",
         "        catch (Exception e) when (IsDecodeError(e)) { return null; }",
         "    }",
         "",
@@ -3325,6 +3353,30 @@ fn cs_decode_expr_from(ty: &TypeRef, reader: &str, opts: &CodegenOptions) -> Str
                 tag.0,
                 cs_decode_expr_from(inner, &r, opts)
             )
+        }
+        // A type or null: null, or else that type, whose own error (with its
+        // path below this one) is the error: a choice would report it here
+        // (dgtlrift/cddlc#318).
+        TypeRef::Choice(alts)
+            if alts.len() == 2
+                && alts
+                    .iter()
+                    .filter(|a| matches!(a, TypeRef::Primitive(Primitive::Null)))
+                    .count()
+                    == 1 =>
+        {
+            let t = alts
+                .iter()
+                .find(|a| !matches!(a, TypeRef::Primitive(Primitive::Null)))
+                .expect("one is not null");
+            let call = format!(
+                "({reader}.PeekState() == CborReaderState.Null ? (object?)Cddl_.ReadNull({reader}) : (object?){})",
+                cs_decode_expr_from(t, reader, opts)
+            );
+            match cs_typeref(ty, opts).as_str() {
+                "object" => call,
+                t => format!("({t}){call}"),
+            }
         }
         TypeRef::Choice(alts) => {
             let r = format!("{reader}1");

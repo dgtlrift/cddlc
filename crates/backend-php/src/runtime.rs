@@ -169,6 +169,26 @@ final class R
      * @param callable(): T $f
      * @return T
      */
+    /**
+     * A repeated group's members, read as one record (dgtlrift/cddlc#318): an
+     * error at its member `[m]` is at `[$base + m]`, the member's index in the
+     * array; any other at the group's first member, `[$base]`.
+     */
+    public static function inGroup(int $base, callable $f): mixed
+    {
+        try {
+            return $f();
+        } catch (CddlException $e) {
+            $rest = substr($e->path, 1);
+            if (preg_match('/^\[([0-9]+)\]/', $rest, $m)) {
+                $e->path = '$[' . ($base + (int) $m[1]) . ']' . substr($rest, strlen($m[0]));
+            } else {
+                $e->path = '$[' . $base . ']' . $rest;
+            }
+            throw $e;
+        }
+    }
+
     public static function step(string $step, callable $f): mixed
     {
         try {
@@ -230,8 +250,15 @@ final class R
     /** The byte offset an item was read at, if it was read. */
     public static function offsetOf(Item $item): ?int
     {
+        // A tag's content is at its tag: the item the path names (dgtlrift/cddlc#318).
+        while (self::$tagOf !== null && isset(self::$tagOf[$item])) {
+            $item = self::$tagOf[$item];
+        }
         return self::$offsets !== null && isset(self::$offsets[$item]) ? self::$offsets[$item] : null;
     }
+
+    /** The tag each decoded tag's content came out of. */
+    private static ?\WeakMap $tagOf = null;
 
     /** An item in short diagnostic notation: `1`, `"x"`, `h'0102'`, `array(2)`. */
     public static function diag(Item $item): string
@@ -887,6 +914,10 @@ pub const R_CBOR: &str = r#"
     {
         if ($item->k !== 'tag' || $item->n !== $n) {
             self::bad($at, 'expected CBOR tag ' . sprintf('%u', $n), $item, 'tag ' . sprintf('%u', $n));
+        }
+        if ($item->v instanceof Item) {
+            self::$tagOf ??= new \WeakMap();
+            self::$tagOf[$item->v] = $item;
         }
         return $item->v;
     }

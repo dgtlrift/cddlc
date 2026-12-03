@@ -283,6 +283,23 @@ func within(seg string, err error) error {
 	return &DecodeError{Path: "$" + seg, Expected: err.Error()}
 }
 
+// inGroup: err, from a repeated group's members read as one record (its
+// path `$[m]...`), at the member's index in the array: `$[base+m]...`.
+func inGroup(base int, err error) error {
+	var de *DecodeError
+	if !errors.As(err, &de) || !strings.HasPrefix(de.Path, "$[") {
+		return err
+	}
+	end := strings.IndexByte(de.Path, ']')
+	m, perr := strconv.Atoi(de.Path[2:end])
+	if perr != nil {
+		return err
+	}
+	c := *de
+	c.Path = fmt.Sprintf("$[%d]", base+m) + de.Path[end+1:]
+	return &c
+}
+
 // pathSeg: a map key as a step of a path: `.name`, `[1]` or `["a b"]`.
 func pathSeg(k any) string {
 	switch v := k.(type) {
@@ -2333,7 +2350,18 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             w.line("    return err");
             w.line("}");
             w.line(&format!("var kx {}", rest_key_go(r)));
-            emit_decode(w, &r.key_ty, "kr", "kx", "pathSeg(k)");
+            // A key of another type is a member the type doesn't have, as a
+            // struct's unknown member is (dgtlrift/cddlc#318).
+            w.line("if err := func() error {");
+            w.indent();
+            emit_decode(w, &r.key_ty, "kr", "kx", "\"\"");
+            w.line("return nil");
+            w.dedent();
+            w.line("}(); err != nil {");
+            w.line(&format!(
+                "    return &DecodeError{{Path: \"$\" + pathSeg(k), Expected: \"no other members ({name})\", Found: diag(r)}}"
+            ));
+            w.line("}");
             w.line(&format!("{field}[kx] = x"));
         }
         w.dedent();
@@ -3110,13 +3138,21 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
     w.line("for i, r := range items {");
     w.indent();
     w.line(&format!("var x {elem}"));
-    // A repeated group's items are its members, inline: each group is at its
-    // first member's index, as the other languages count.
-    let step = match flat {
-        Some(n) => format!("fmt.Sprintf(\"[%d]\", i*{n})"),
-        None => "fmt.Sprintf(\"[%d]\", i)".to_owned(),
-    };
-    emit_decode(w, &a.element, "r", "x", &step);
+    match flat {
+        // A repeated group's items are its members, inline: an error in one
+        // is at the member's index in the array (dgtlrift/cddlc#318).
+        Some(n) => {
+            w.line("if err := func() error {");
+            w.indent();
+            emit_decode(w, &a.element, "r", "x", "\"\"");
+            w.line("return nil");
+            w.dedent();
+            w.line("}(); err != nil {");
+            w.line(&format!("    return inGroup(i*{n}, err)"));
+            w.line("}");
+        }
+        None => emit_decode(w, &a.element, "r", "x", "fmt.Sprintf(\"[%d]\", i)"),
+    }
     w.line("out = append(out, x)");
     w.dedent();
     w.line("}");

@@ -103,13 +103,21 @@ and for the same input they agree on the path, offset and item found:
 `"`, `\` and control characters escaped, every other character as itself
 (`$["a b"]`, `$["\n日"]`). Truncated bytes are an exception: C#, Python, PHP and
 Go report `well-formed CBOR`, while C++ (nanocbor) reports the item it read so far.
-So is a tag whose content is the wrong type (`#6.1(uint)` around text): Python, Go
-and Node.js give the content as `found`, C++ and C# the tag (`1("x")`), and PHP the
-content's offset rather than the tag's. Two more differences remain among the
-C++, C# and PHP apps: in an array of a repeated group (`[* (a: int, b: tstr)]`),
-each numbers a member's position its own way (Python, Go and Node.js say `$[2][0]`
-for the first member of the second group); and in an array of a recursive type, C#'s
-path stops at the array (`$[0].children` for `$[0].children[0]`). `expected` is a type's CDDL text (`uint`)
+Four rules settle the rest (dgtlrift/cddlc#318):
+
+- **A repeated group's members are items of the array.** In `[* (a: int, b: tstr)]`,
+  the second group's `b` is `$[3]`, its index in the array, not `$[1][1]`.
+- **A tag's content is at the tag.** When the content is the wrong type
+  (`#6.1(uint)` around text), `offset` is the tag's and `found` is the content
+  (`"x"`). When the tag itself is wrong, `expected` is `tag 1` and `found` is the
+  whole item (`7(1)`).
+- **A type or null** (`info-list / null`) reports the type's own error, with its path
+  inside the type (`$[0].children[0]`), not the choice's.
+- **A key that fits neither a member nor the other entries** (text in
+  `{ name: tstr, * int => uint }`) is an unknown member, as in a struct: the path
+  names it (`$.zz`), `expected` is `no other members (T)`, and `found` is its value.
+
+`expected` is a type's CDDL text (`uint`)
 in C++ and C#, words (`an unsigned integer`) in Python, PHP, Go and Node.js, and a
 choice's alternatives (`one of "low" / "high"`) in PHP. An attempt's message is
 each language's own.

@@ -455,7 +455,9 @@ timestamp = #6.1(uint)
     assert!(g.source.contains("class SensorMessage:"));
     assert!(g.source.contains("class DeviceId:"));
     assert!(g.source.contains("len(self.value) == 16"));
-    assert!(g.source.contains("_SEMANTIC_DECODERS = {1: _raw_tag(1)}"));
+    assert!(g
+        .source
+        .contains("_SEMANTIC_DECODERS = {0: _raw_tag(0), 1: _raw_tag(1), "));
 }
 
 /// Issue #36: a text enum is written and read as its CDDL literal, not a string
@@ -510,7 +512,8 @@ fn test_enum_from_raw_branches() {
 fn test_semantic_decoders_and_cbor2_version() {
     let g = compile("timestamp = #6.1(uint)");
     assert!(
-        g.source.contains("_SEMANTIC_DECODERS = {1: _raw_tag(1)}"),
+        g.source
+            .contains("_SEMANTIC_DECODERS = {0: _raw_tag(0), 1: _raw_tag(1), "),
         "{}",
         g.source
     );

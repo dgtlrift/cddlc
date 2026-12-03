@@ -815,11 +815,16 @@ fn emit_cpp_array_item_decode(
     a: &ArrayDef,
     module: &IrModule,
     dest: &str,
+    count: &str,
     opts: &CodegenOptions,
 ) {
     match flat_record(a, module) {
+        // A repeated group's members are items of the array: each at its own
+        // index (dgtlrift/cddlc#318).
         Some(r) => {
-            for f in &r.fields {
+            let n = r.fields.len();
+            for (m, f) in r.fields.iter().enumerate() {
+                cpp_enter_index(w, &format!("{count} * {n} + {m}"), &f.ty);
                 emit_cpp_decode_field(
                     w,
                     &f.ty,
@@ -829,9 +834,14 @@ fn emit_cpp_array_item_decode(
                     "&arr",
                     opts,
                 );
+                cpp_leave(w);
             }
         }
-        None => emit_cpp_decode_field(w, &a.element, dest, &[], "item", "&arr", opts),
+        None => {
+            cpp_enter_index(w, count, &a.element);
+            emit_cpp_decode_field(w, &a.element, dest, &[], "item", "&arr", opts);
+            cpp_leave(w);
+        }
     }
 }
 
@@ -1102,6 +1112,13 @@ inline DecodeError explain(const char *root) {
         e.has_offset = true;
         nanocbor_value_t v;
         nanocbor_decoder_init(&v, s.data + at, s.len - at);
+        // What didn't match: a tag's content, unless the tag was wrong
+        // ("tag N"); the offset stays the tag's (dgtlrift/cddlc#318).
+        bool tag_wrong = s.failed && s.fail_depth == s.steps.size() && e.expected.rfind("tag ", 0) == 0;
+        while (!tag_wrong && nanocbor_get_type(&v) == NANOCBOR_TYPE_TAG) {
+            uint64_t t;
+            if (nanocbor_get_tag64(&v, &t) < 0) break;
+        }
         e.found = diag(v);
     }
     return e;
@@ -2128,8 +2145,28 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                             rest_key_cpp(r, opts),
                             cpp_typeref(&r.val_ty, opts)
                         ));
+                        // A key of another type is a member the type doesn't
+                        // have, as a struct's unknown member is (dgtlrift/cddlc#318).
+                        w.line("if ([&]() -> int {");
+                        w.indent();
                         w.line("nanocbor_value_t kd = key_start;");
                         emit_cpp_decode_field(w, &r.key_ty, "e.first", &[], &r.name, "&kd", opts);
+                        w.line("return 0;");
+                        w.dedent();
+                        w.line("}() < 0) {");
+                        w.indent();
+                        let unknown =
+                            q_lit(&format!("no other members ({})", to_pascal_case(&s.name)));
+                        if int_keys {
+                            w.line(&format!(
+                                "if (key_is_int) detail::enter_index(key_int, {unknown}); else detail::enter(key, {unknown});"
+                            ));
+                        } else {
+                            w.line(&format!("detail::enter(key, {unknown});"));
+                        }
+                        w.line(&format!("return detail::fail({unknown});"));
+                        w.dedent();
+                        w.line("}");
                     } else {
                         if int_keys {
                             w.line(
@@ -2235,16 +2272,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 w.line("while (!nanocbor_at_end(&arr)) {");
                 w.indent();
                 w.line(&format!("{} item{{}};", cpp_typeref(&a.element, opts)));
-                cpp_enter_index(
-                    w,
-                    &format!(
-                        "out.items.size() * {}",
-                        flat_record(a, module).map_or(1, |r| r.fields.len())
-                    ),
-                    &a.element,
-                );
-                emit_cpp_array_item_decode(w, a, module, "item", opts);
-                cpp_leave(w);
+                emit_cpp_array_item_decode(w, a, module, "item", "out.items.size()", opts);
                 w.line("out.items.push_back(item);");
                 w.dedent();
                 w.line("}");
@@ -2259,16 +2287,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 "while (!nanocbor_at_end(&arr) && out.count < {cap}) {{"
             ));
             w.indent();
-            cpp_enter_index(
-                w,
-                &format!(
-                    "out.count * {}",
-                    flat_record(a, module).map_or(1, |r| r.fields.len())
-                ),
-                &a.element,
-            );
-            emit_cpp_array_item_decode(w, a, module, "out.items[out.count]", opts);
-            cpp_leave(w);
+            emit_cpp_array_item_decode(w, a, module, "out.items[out.count]", "out.count", opts);
             w.line("out.count++;");
             w.dedent();
             w.line("}");

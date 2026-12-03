@@ -1580,6 +1580,20 @@ function $choice(v: unknown, at: string, choice: string, alts: [string, () => un
   throw new DecodeError(at, `one of ${choice}`, $diag(v), false, attempts);
 }
 
+/** A repeated group's members, read as one record: an error at `at[base][m]`
+ *  is at `at[base + m]`, the member's index in the array. */
+function $inGroup<T>(decode: () => T, at: string, base: number): T {
+  try {
+    return decode();
+  } catch (e) {
+    const prefix = `${at}[${base}]`;
+    const m = e instanceof DecodeError && e.path.startsWith(prefix) ? /^\[([0-9]+)\]/.exec(e.path.slice(prefix.length)) : null;
+    if (!m || !(e instanceof DecodeError)) throw e;
+    const path = `${at}[${base + Number(m[1])}]` + e.path.slice(prefix.length + m[0].length);
+    throw new DecodeError(path, e.expected, e.found, e.constraint, e.attempts);
+  }
+}
+
 /** A control broken: the value was the right type, but not one the schema allows. */
 function $constraint(at: string, msg: string, v: unknown): DecodeError {
   return new DecodeError(at, msg, $diag(v), true);
@@ -2312,6 +2326,12 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
             &format!("at + \"[\" + ({index}) + \"]\""),
             opts,
         );
+        // An error in a repeated group's member is at its index in the array
+        // (dgtlrift/cddlc#318).
+        let conv = match flat {
+            Some(_) => format!("$inGroup(() => {conv}, at, {index})"),
+            None => conv,
+        };
         w.line(&format!(
             "return (items as unknown[]).map((item, i) => {conv}) as {type_name};"
         ));
