@@ -283,6 +283,20 @@ func within(seg string, err error) error {
 	return &DecodeError{Path: "$" + seg, Expected: err.Error()}
 }
 
+// maskFits: no bit of v is set outside mask (`.bits`, dgtlrift/cddlc#107).
+func maskFits(v, mask []byte) bool {
+	for i, b := range v {
+		var k byte
+		if i < len(mask) {
+			k = mask[i]
+		}
+		if b&^k != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // inGroup: err, from a repeated group's members read as one record (its
 // path `$[m]...`), at the member's index in the array: `$[base+m]...`.
 func inGroup(base int, err error) error {
@@ -1013,6 +1027,14 @@ func encBytes(b []byte) ([]byte, error) {
 
 func encNull() ([]byte, error) { return []byte{0xf6}, nil }
 
+// encOrNull: null when isNil, else what enc writes.
+func encOrNull(isNil bool, enc func() ([]byte, error)) ([]byte, error) {
+	if isNil {
+		return encNull()
+	}
+	return enc()
+}
+
 // encHalf writes a float16 member as a CBOR float16, rounded to nearest even
 // (dgtlrift/cddlc#137).
 func encHalf(x float32) ([]byte, error) {
@@ -1213,6 +1235,14 @@ func encBytes(b []byte) ([]byte, error) {
 }
 
 func encNull() ([]byte, error) { return []byte("null"), nil }
+
+// encOrNull: null when isNil, else what enc writes.
+func encOrNull(isNil bool, enc func() ([]byte, error)) ([]byte, error) {
+	if isNil {
+		return encNull()
+	}
+	return enc()
+}
 
 func decBytes(r []byte, at string) ([]byte, error) {
 	s, err := decText(r, at)
@@ -1697,7 +1727,7 @@ fn enc_expr(ty: &TypeRef, expr: &str) -> String {
     match ty {
         // nil is null; otherwise the value it points at (dgtlrift/cddlc#224).
         TypeRef::Choice(cs) if or_null(cs).is_some() => format!(
-            "func() ([]byte, error) {{ if {expr} == nil {{ return encNull() }}; return {} }}()",
+            "encOrNull({expr} == nil, func() ([]byte, error) {{ return {} }})",
             enc_expr(or_null(cs).unwrap(), &format!("*{expr}"))
         ),
         TypeRef::Primitive(Primitive::Bstr) => format!("encBytes({expr})"),
@@ -1936,10 +1966,7 @@ fn go_check(c: &Constraint, p: &Primitive, x: &str) -> Option<String> {
         )),
         Constraint::Bits(bits) if matches!(p, Primitive::Bstr) => {
             let m = cddlc_codegen::bits_mask_bytes(bits);
-            Some(format!(
-                "func(v []byte) bool {{ m := {}; for i, b := range v {{ var k byte; if i < len(m) {{ k = m[i] }}; if b&^k != 0 {{ return false }} }}; return true }}({x})",
-                go_bytes_lit(&m)
-            ))
+            Some(format!("maskFits({x}, {})", go_bytes_lit(&m)))
         }
         _ => None,
     }
@@ -2776,15 +2803,23 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
             ));
             let x = if is_ptr(&e.name, &v.name) { "&x" } else { "x" };
             w.line(&format!(
-                "func New{name}{vname}(x {}) {name} {{ return {name}{{Kind: {c}, {}: {x}}} }}",
-                go_type(&v.ty),
+                "func New{name}{vname}(x {}) {name} {{",
+                go_type(&v.ty)
+            ));
+            w.indent();
+            w.line(&format!(
+                "return {name}{{Kind: {c}, {}: {x}}}",
                 payload_field(v)
             ));
+            w.dedent();
+            w.line("}");
         } else {
             w.line(&format!("// New{name}{vname} is the {vname} variant."));
-            w.line(&format!(
-                "func New{name}{vname}() {name} {{ return {name}{{Kind: {c}}} }}"
-            ));
+            w.line(&format!("func New{name}{vname}() {name} {{"));
+            w.indent();
+            w.line(&format!("return {name}{{Kind: {c}}}"));
+            w.dedent();
+            w.line("}");
         }
         w.blank();
     }

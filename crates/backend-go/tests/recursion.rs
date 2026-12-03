@@ -29,7 +29,7 @@ fn a_member_and_variant_that_hold_their_type_by_value_are_pointers() {
     assert!(has_field(&g, "Binop", "*Binop"), "{g}");
     assert!(
         g.contains(
-            "func NewExprBinop(x Binop) Expr { return Expr{Kind: ExprKindBinop, Binop: &x} }"
+            "func NewExprBinop(x Binop) Expr {\n\treturn Expr{Kind: ExprKindBinop, Binop: &x}\n}"
         ),
         "{g}"
     );

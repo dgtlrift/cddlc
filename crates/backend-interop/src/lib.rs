@@ -93,6 +93,10 @@ pub fn generate(
             path: format!("{dir}/rust/interop_test.rs"),
             content: emit_rust_harness(&rust_vectors, name, opts),
         });
+        files.push(GeneratedFile {
+            path: format!("{dir}/rust/rustfmt.toml"),
+            content: cddlc_codegen::RUSTFMT_TOML.to_owned(),
+        });
     }
     if langs.c {
         // C renames a rule named like a C library type (`mode` → `<module>-mode`,
@@ -135,7 +139,7 @@ pub fn generate(
     if langs.python {
         files.push(GeneratedFile {
             path: format!("{dir}/python/test_interop.py"),
-            content: emit_python_harness(&vectors, name, opts),
+            content: cddlc_codegen::black_exempt(&emit_python_harness(&vectors, name, opts)),
         });
     }
     if langs.go {

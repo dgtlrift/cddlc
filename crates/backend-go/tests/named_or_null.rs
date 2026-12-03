@@ -28,7 +28,9 @@ fn a_member_of_a_type_or_null_is_a_pointer() {
         "{src}"
     );
     assert!(
-        src.contains("if v.Children == nil { return encNull() }"),
+        src.contains(
+            "encOrNull(v.Children == nil, func() ([]byte, error) { return marshal(*v.Children) })"
+        ),
         "{src}"
     );
     assert!(src.contains("if kindOf(r) == kindNull {"), "{src}");

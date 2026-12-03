@@ -215,14 +215,14 @@ fn test_enum_kinds_constructors_and_literals() {
     );
     assert!(
         g.source.contains(
-            "func NewLevelUint(x uint64) Level { return Level{Kind: LevelKindUint, Uint: x} }"
+            "func NewLevelUint(x uint64) Level {\n\treturn Level{Kind: LevelKindUint, Uint: x}\n}"
         ),
         "{}",
         g.source
     );
     assert!(
         g.source
-            .contains("func NewLevelOff() Level { return Level{Kind: LevelKindOff} }"),
+            .contains("func NewLevelOff() Level {\n\treturn Level{Kind: LevelKindOff}\n}"),
         "{}",
         g.source
     );

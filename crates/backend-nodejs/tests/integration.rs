@@ -30,7 +30,11 @@ fn compile_with_opts(src: &str, opts: CodegenOptions) -> GeneratedPackage {
     let out = NodeJsBackend
         .generate(&lowered.module, &opts)
         .expect("generate");
-    assert_eq!(out.files.len(), 4, "expected 4 output files");
+    assert_eq!(
+        out.files.len(),
+        5,
+        "expected 5 output files (with .prettierignore)"
+    );
     GeneratedPackage {
         package_json: out.files[0].content.clone(),
         tsconfig: out.files[1].content.clone(),
@@ -42,16 +46,17 @@ fn compile_with_opts(src: &str, opts: CodegenOptions) -> GeneratedPackage {
 // ── Package structure ─────────────────────────────────────────────────────────
 
 #[test]
-fn test_emits_four_files() {
+fn test_emits_five_files() {
     let opts = CodegenOptions::default();
     let parsed = parse_cddl("x = uint", PathBuf::from("t.cddl")).unwrap();
     let lowered = lower(&parsed.value, 16, 64).unwrap();
     let out = NodeJsBackend.generate(&lowered.module, &opts).unwrap();
-    assert_eq!(out.files.len(), 4);
+    assert_eq!(out.files.len(), 5);
     assert!(out.files[0].path.ends_with("package.json"));
     assert!(out.files[1].path.ends_with("tsconfig.json"));
     assert!(out.files[2].path.ends_with(".ts"));
     assert!(out.files[3].path.ends_with("roundtrip.test.ts"));
+    assert!(out.files[4].path.ends_with(".prettierignore"));
 }
 
 #[test]

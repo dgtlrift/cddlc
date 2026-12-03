@@ -43,11 +43,11 @@ impl Backend for PythonBackend {
                 },
                 GeneratedFile {
                     path: format!("{crate_dir}/src/{mod_name}.py"),
-                    content: emit_source(module, opts),
+                    content: cddlc_codegen::black_exempt(&emit_source(module, opts)),
                 },
                 GeneratedFile {
                     path: format!("{crate_dir}/tests/test_roundtrip.py"),
-                    content: emit_tests(module, opts),
+                    content: cddlc_codegen::black_exempt(&emit_tests(module, opts)),
                 },
             ],
         })

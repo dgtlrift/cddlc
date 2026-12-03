@@ -48,7 +48,7 @@ pub fn files(
     if python {
         out.push(GeneratedFile {
             path: format!("{dir}/python/refapp.py"),
-            content: python_app(module, opts),
+            content: cddlc_codegen::black_exempt(&python_app(module, opts)),
         });
     }
     if cpp {
