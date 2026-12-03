@@ -84,7 +84,32 @@ fn load_with(
     include_dirs: &[PathBuf],
     opts: &CodegenOptions,
 ) -> Result<Loaded, Error> {
-    if inputs.is_empty() {
+    let load_opts = LoadOptions {
+        include_dirs: include_dirs.to_vec(),
+        ..LoadOptions::default()
+    };
+    let (module, mut warnings, sources) = load_rules(inputs, &load_opts)?;
+    let lowered = cddlc_ir::lower(&module, opts.max_array, opts.max_str).map_err(Error::new)?;
+    warnings.extend(lowered.warnings.iter().map(|w| w.to_string()));
+    Ok(Loaded {
+        module: lowered.module,
+        warnings,
+        sources,
+    })
+}
+
+pub use loader::LoadOptions;
+
+/// A schema's rules with its `; @import`s and `;# import` / `;# include`
+/// directives carried out, before lowering: `inputs` merged in order, the
+/// first one taking `opts`' directives; with no inputs, those directives
+/// alone (draft-ietf-cbor-cddl-modules §2.7). With `opts.start`, that rule
+/// comes first, as the root. Also the warnings, and every file read.
+pub fn load_rules(
+    inputs: &[impl AsRef<Path>],
+    opts: &LoadOptions,
+) -> Result<(cddlc_parser::CddlModule, Vec<String>, Vec<PathBuf>), Error> {
+    if inputs.is_empty() && opts.directives.is_empty() {
         return Err(Error::new("no CDDL input"));
     }
     let mut rules = Vec::new();
@@ -92,9 +117,23 @@ fn load_with(
     let mut warnings = Vec::new();
     let mut sources = Vec::new();
     let mut primary = PathBuf::from("module.cddl");
-    for (i, input) in inputs.iter().enumerate() {
-        let loaded =
-            loader::load(input.as_ref(), include_dirs, false, false).map_err(Error::new)?;
+    let entries: Vec<Option<&Path>> = if inputs.is_empty() {
+        vec![None]
+    } else {
+        inputs.iter().map(|p| Some(p.as_ref())).collect()
+    };
+    for (i, input) in entries.into_iter().enumerate() {
+        // The command line's directives and start rule go with the first.
+        let these = if i == 0 {
+            opts.clone()
+        } else {
+            LoadOptions {
+                directives: vec![],
+                start: None,
+                ..opts.clone()
+            }
+        };
+        let loaded = loader::load_with(input, &these).map_err(Error::new)?;
         warnings.extend(loaded.warnings.iter().map(|w| w.to_string()));
         for s in loaded.sources {
             if !sources.contains(&s) {
@@ -115,18 +154,55 @@ fn load_with(
         }
         rules.extend(loaded.module.rules);
     }
-    let module = cddlc_parser::CddlModule {
-        source_path: primary,
-        file_pragmas: pragmas,
-        rules,
-    };
-    let lowered = cddlc_ir::lower(&module, opts.max_array, opts.max_str).map_err(Error::new)?;
-    warnings.extend(lowered.warnings.iter().map(|w| w.to_string()));
-    Ok(Loaded {
-        module: lowered.module,
+    if let Some(start) = &opts.start {
+        let at = rules
+            .iter()
+            .position(|r| {
+                r.node.name.node.0.as_str() == start
+                    && !matches!(
+                        r.node.kind,
+                        cddlc_parser::RuleKind::Type { extend: true, .. }
+                            | cddlc_parser::RuleKind::Group { extend: true, .. }
+                    )
+            })
+            .ok_or_else(|| Error::new(format!("the start rule '{start}' isn't defined")))?;
+        let root = rules.remove(at);
+        rules.insert(0, root);
+    }
+    Ok((
+        cddlc_parser::CddlModule {
+            source_path: primary,
+            file_pragmas: pragmas,
+            rules,
+        },
         warnings,
         sources,
-    })
+    ))
+}
+
+/// A directive the command line gives (`--import cose=rfc9052`): `kind` is
+/// `import` or `include`, `spec` a module name, `NS=` before it for a
+/// namespace (draft-ietf-cbor-cddl-modules §2.7).
+pub fn directive(kind: &str, spec: &str) -> Result<cddlc_parser::modules::Directive, Error> {
+    let (ns, module) = match spec.split_once('=') {
+        Some((ns, m)) => (Some(ns), m),
+        None => (None, spec),
+    };
+    let text = match ns {
+        Some(ns) => format!(";# {kind} {module} as {ns}"),
+        None => format!(";# {kind} {module}"),
+    };
+    let mut ds = cddlc_parser::modules::directives(&text)
+        .map_err(|e| Error::new(format!("--{kind} {spec}: {e}")))?;
+    match ds.pop() {
+        Some(d) if ds.is_empty() => Ok(d),
+        _ => Err(Error::new(format!("--{kind} {spec}: expected [NS=]MODULE"))),
+    }
+}
+
+/// The rules as basic CDDL, as `cddlc flatten` prints them.
+pub fn flatten(module: &cddlc_parser::CddlModule) -> String {
+    cddlc_parser::print::rules(module.rules.iter().map(|r| &r.node))
 }
 
 /// The files `opts.lang`'s backend generates for `module`, as `cddlc generate`

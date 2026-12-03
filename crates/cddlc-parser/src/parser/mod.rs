@@ -435,8 +435,10 @@ impl ParseState {
 
         ws0(input);
 
-        // Determine if RHS is a group rule (starts with `(`) or type rule
-        let kind = if !extend_group && peek_group_rule(input) {
+        // Determine if RHS is a group rule (starts with `(`) or type rule. An
+        // extension (`/=`, `//=`) is always a type rule that extends, whatever
+        // follows: `$$ext /= (v: uint)` was taken for a new group rule.
+        let kind = if !extend_group && !extend_type && peek_group_rule(input) {
             let gs = byte_offset(src, input);
             let group = parse_group_entry(input, src)?;
             let ge = byte_offset(src, input);
