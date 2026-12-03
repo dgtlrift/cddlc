@@ -625,6 +625,36 @@ fn parse_type2(input: &mut &str) -> ModalResult<Type2> {
 
 fn parse_tagged(input: &mut &str) -> ModalResult<Type2> {
     literal("#6.").parse_next(input)?;
+    // A tag number given as a type (RFC 9682 §3.2, dgtlrift/cddlc#137).
+    if input.starts_with('<') {
+        let _ = literal::<_, _, ContextError>("<").parse_next(input)?;
+        ws0(input);
+        let tag = parse_type(input)?;
+        ws0(input);
+        cut_err(literal(">"))
+            .context(StrContext::Expected(StrContextValue::Description(
+                "'>' to close the tag number's type",
+            )))
+            .parse_next(input)?;
+        ws0(input);
+        let _ = cut_err(literal("("))
+            .context(StrContext::Expected(StrContextValue::Description(
+                "'(' after the tag number",
+            )))
+            .parse_next(input)?;
+        ws0(input);
+        let inner = parse_type(input)?;
+        ws0(input);
+        cut_err(literal(")"))
+            .context(StrContext::Expected(StrContextValue::Description(
+                "')' to close tagged type",
+            )))
+            .parse_next(input)?;
+        return Ok(Type2::TaggedBy {
+            tag: Box::new(Spanned::new(tag, Span::new(0, 0))),
+            inner: Box::new(Spanned::new(inner, Span::new(0, 0))),
+        });
+    }
     let tag_num: u64 = parse_uint_literal(input)?;
     ws0(input);
     let _ = cut_err(literal("("))
@@ -1419,7 +1449,9 @@ fn sources_in_type(t: &mut Type, src: &str, path: &std::path::Path) {
             Type2::Map(g) | Type2::Array(g) | Type2::Group(g) | Type2::EnumGroup(g) => {
                 sources_in_group(&mut g.node, src, path);
             }
-            Type2::Tagged { inner, .. } => sources_in_type(&mut inner.node, src, path),
+            Type2::Tagged { inner, .. } | Type2::TaggedBy { inner, .. } => {
+                sources_in_type(&mut inner.node, src, path)
+            }
             _ => {}
         }
     }

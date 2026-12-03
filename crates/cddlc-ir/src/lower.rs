@@ -430,6 +430,27 @@ impl<'m> LowerCtx<'m> {
                 self.lower_tagged_type(name, &inner.node, &inner_meta)
             }
 
+            // A tag number given as a type (RFC 9682 §3.2, dgtlrift/cddlc#137):
+            // one number is that tag; any other is any tag, as `#6` is.
+            Type2::TaggedBy { tag, inner } => match self.tag_number(&tag.node, 0) {
+                Some(n) => {
+                    let mut inner_meta = meta.clone();
+                    inner_meta.tag = Some(CborTag(n));
+                    self.lower_tagged_type(name, &inner.node, &inner_meta)
+                }
+                None => {
+                    self.warn_any_tag(name);
+                    Ok(TypeDef::Alias(AliasDef {
+                        name: name.into(),
+                        ty: TypeRef::Primitive(Primitive::Any),
+                        constraints: vec![],
+                        tagged: meta.tag,
+                        doc: meta.doc.clone(),
+                        deprecated: meta.deprecated,
+                    }))
+                }
+            },
+
             // Typename reference — alias or forward ref
             Type2::Typename {
                 name: ref_name,
@@ -2469,6 +2490,16 @@ impl<'m> LowerCtx<'m> {
                 let inner_tr = self.lower_type_single(&inner.node, rule_name)?;
                 Ok(TypeRef::Tagged(CborTag(*tag), Box::new(inner_tr)))
             }
+            Type2::TaggedBy { tag, inner } => match self.tag_number(&tag.node, 0) {
+                Some(n) => {
+                    let inner_tr = self.lower_type_single(&inner.node, rule_name)?;
+                    Ok(TypeRef::Tagged(CborTag(n), Box::new(inner_tr)))
+                }
+                None => {
+                    self.warn_any_tag(rule_name);
+                    Ok(TypeRef::Primitive(Primitive::Any))
+                }
+            },
             Type2::MajorType(mt, ai) => Ok(major_type(*mt, *ai).0),
             Type2::Any => Ok(TypeRef::Primitive(Primitive::Any)),
             Type2::Unwrap(id) => self.resolve_typeref(id.node.as_str(), rule_name),
@@ -2886,6 +2917,55 @@ fn pascal_case(s: &str) -> String {
 /// For major types 0 and 1 an additional information below 24 is the value
 /// itself; for 7 it picks a simple value or float width. Arrays, maps, bare
 /// tags and other simple values aren't modelled, and are `any`.
+impl LowerCtx<'_> {
+    /// The one tag number a type given for it stands for (RFC 9682 §3.2):
+    /// an unsigned integer, or a rule that is one (`TAG = 1234`). `None` for
+    /// a type of several numbers (`uint`, `1..5`).
+    fn tag_number(&self, t: &Type, depth: usize) -> Option<u64> {
+        if depth > 16 || t.choices.len() != 1 {
+            return None;
+        }
+        let t1 = &t.choices[0].node;
+        if !t1.ops.is_empty() {
+            return None;
+        }
+        match &t1.base.node {
+            Type2::Value(Value::Uint(n)) => Some(*n),
+            Type2::Typename { name, args } if args.is_empty() => {
+                self.module.rules.iter().find_map(|r| match &r.node.kind {
+                    cddlc_parser::RuleKind::Type { ty, extend: false }
+                        if r.node.name.node.as_str() == name.node.as_str() =>
+                    {
+                        self.tag_number(&ty.node, depth + 1)
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// A tag whose number is a type of several numbers: held as any item, as
+    /// `#6` is, so neither its number nor its content is checked.
+    fn warn_any_tag(&mut self, rule: &str) {
+        let w = IrWarning {
+            rule: Some(rule.to_owned()),
+            message: "its tag number is a type of several numbers (`#6.<type>(...)`, RFC 9682): \
+                      it's held as any item, and neither the tag number nor its content is checked"
+                .into(),
+            kind: crate::error::IrWarningKind::UncheckedControlOp,
+        };
+        // Once per rule: a member's type may be lowered more than once.
+        if !self
+            .warnings
+            .iter()
+            .any(|x| x.rule == w.rule && x.message == w.message)
+        {
+            self.warnings.push(w);
+        }
+    }
+}
+
 fn major_type(mt: u8, ai: Option<u64>) -> (TypeRef, Vec<Constraint>) {
     let p = TypeRef::Primitive;
     match (mt, ai) {

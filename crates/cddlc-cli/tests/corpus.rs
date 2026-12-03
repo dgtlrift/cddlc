@@ -166,13 +166,18 @@ const CASES: &[Case] = &[
         files: &["rfc/rfc9594-error-handling.cddl"],
         expect: Expect::Ok,
     },
+    // `#6.<TAG_FOR_THIS_SEMANTICS>(scope)`: a tag number given as a type
+    // (RFC 9682, dgtlrift/cddlc#137).
     Case {
-        files: &["rfc/rfc9594-example-extended-scope-aif.cddl"],
-        expect: Expect::Fails("parse error", 137),
+        files: &[
+            "rfc/rfc9237.cddl",
+            "rfc/rfc9594-example-extended-scope-aif.cddl",
+        ],
+        expect: Expect::Ok,
     },
     Case {
         files: &["rfc/rfc9594-example-extended-scope-text.cddl"],
-        expect: Expect::Fails("parse error", 137),
+        expect: Expect::Ok,
     },
     Case {
         files: &["rfc/rfc9237.cddl", "rfc/rfc9594-example-scope-aif.cddl"],

@@ -146,6 +146,13 @@ pub enum Type2 {
     /// A tagged type: `#6.NN(type)`
     Tagged { tag: u64, inner: Box<Spanned<Type>> },
 
+    /// A tag whose number is a type (RFC 9682 §3.2): `#6.<tag-number>(inner)`,
+    /// any tag number the type takes (dgtlrift/cddlc#137).
+    TaggedBy {
+        tag: Box<Spanned<Type>>,
+        inner: Box<Spanned<Type>>,
+    },
+
     /// Major type, and optionally its additional information: `#0` (an
     /// unsigned integer), `#7.25` (a half-precision float). RFC 8610 §3.6.
     MajorType(u8, Option<u64>),

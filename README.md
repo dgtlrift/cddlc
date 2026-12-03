@@ -343,6 +343,7 @@ readings = [* sensor-reading]
 
 | Type aliases | `device-id = tstr .size 16` | With optional constraints | ✓ |
 | CBOR tags | `#6.1(uint)` | Tag verification on decode, emission on encode | ✓ |
+| Tag number given as a type (RFC 9682) | `#6.<TAG>(scope)` | One number (`TAG = 1234`) is that tag; a type of several (`#6.<uint>(...)`) is any tag, held as `any`, with a warning | ✓ |
 | Generics | `pair<T> = [T, T]`, `pair<A, B> = [A, B]` | Monomorphised at use sites |
 | Sockets | `$value /= uint`, `$$ext //= ( ? note: tstr )` | A type socket is the choice of its `/=` types; a group socket adds its members |
 | Names | `session.status`, `$value`, `@owner` | `.` and `-` separate words, `$` and `@` are dropped: `SessionStatus`, `Value`, `Owner` |
