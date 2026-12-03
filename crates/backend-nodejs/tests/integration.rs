@@ -883,7 +883,7 @@ fn test_cbor_float_enum_variant_decodes() {
 fn test_mixed_int_float_enum_marks_floats() {
     let mixed = compile("mixed = uint / float64");
     let src = &mixed.source;
-    assert!(src.contains("import { encode as cborgEncode, decode as cborgDecode, Tokenizer, Token, Type } from 'cborg';"), "{src}");
+    assert!(src.contains("import { encode as cborgEncode, decode as cborgDecode, Tokenizer as CborgTokenizer, Token as CborgToken, Type as CborgType } from 'cborg';"), "{src}");
     assert!(src.contains("class FloatMarkingTokenizer {"), "{src}");
     assert!(
         src.contains(

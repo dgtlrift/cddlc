@@ -32,7 +32,7 @@ const SRC: &str = "hdr = { alg: int, ? extra: any }\nvalue = int / any";
 fn any_is_the_decoded_value() {
     let g = generate(SRC, Format::Cbor);
     assert!(g.contains("readonly extra?: unknown;"), "{g}");
-    assert!(g.contains("enc.writeBytes(cborgEncode("), "{g}");
+    assert!(g.contains("enc.writeBytes($encodeItem("), "{g}");
     // A map in it may have integer keys.
     assert!(g.contains("useMaps: true"), "{g}");
 }
