@@ -6,7 +6,15 @@
 
 [workspace]
 git_only = true
-release = false
+release = true
+# Every crate is processed, so its commits reach cddlc's changelog
+# (changelog_include), but only cddlc is tagged and released, and
+# scripts/release.sh publishes the crates.
+git_tag_name = "v{{ version }}"
+git_tag_enable = false
+git_release_enable = false
+publish = false
+changelog_update = false
 # Release only when a release PR (branch release-plz-*) is merged, never on other
 # pushes: with git_only, an untagged version is otherwise released at once.
 release_always = false
@@ -17,7 +25,9 @@ pr_labels = ["release"]
 
 [[package]]
 name = "cddlc"
-release = true
+git_tag_enable = true
+git_release_enable = true
+changelog_update = true
 changelog_path = "CHANGELOG.md"
 changelog_include = [
     "cddlc-parser",
@@ -41,59 +51,3 @@ changelog_include = [
 ]
 git_tag_name = "v{{ version }}"
 git_release_name = "cddlc v{{ version }}"
-
-# Crates added or renamed after a release have no tag of that release to compare with:
-# their own tag name (never made, as they aren't released on their own) marks them as new
-# rather than looking them up at `v<version>`, where they don't exist under that name.
-
-[[package]]
-name = "cddlc-backend-rust"
-git_tag_name = "cddlc-backend-rust-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-c"
-git_tag_name = "cddlc-backend-c-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-cpp"
-git_tag_name = "cddlc-backend-cpp-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-csharp"
-git_tag_name = "cddlc-backend-csharp-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-nodejs"
-git_tag_name = "cddlc-backend-nodejs-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-python"
-git_tag_name = "cddlc-backend-python-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-dart"
-git_tag_name = "cddlc-backend-dart-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-go"
-git_tag_name = "cddlc-backend-go-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-java"
-git_tag_name = "cddlc-backend-java-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-lua"
-git_tag_name = "cddlc-backend-lua-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-php"
-git_tag_name = "cddlc-backend-php-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-schema"
-git_tag_name = "cddlc-backend-schema-v{{ version }}"
-
-[[package]]
-name = "cddlc-backend-interop"
-git_tag_name = "cddlc-backend-interop-v{{ version }}"
