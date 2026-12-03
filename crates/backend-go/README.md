@@ -53,8 +53,22 @@ structs and aliases have `Validate() error`.
 - Maps are written in schema order, not Go's map order, so the bytes match the
   other backends and the interop vectors.
 - Decoding checks every value's CBOR/JSON type and every CDDL constraint, and
-  each error names the type and member (`Holder.temp: value must be >= -40 and
-  <= 85`). Encoding checks constraints too.
+  each error names the member (`$.temp: value must be >= -40 and <= 85`).
+- A decoding error is a `*DecodeError` (dgtlrift/cddlc#164): where (`Path` from the
+  root, `$.readings[1].value`; `Offset`, the item's byte offset, with `HasOffset`),
+  the item `Found` there (diagnostic notation) and what was `Expected`; `Constraint`
+  when the item was the right type but broke a control, `Attempts` for a choice:
+
+  ```go
+  _, err := sensor.DecodeSensorMessage(data)
+  var de *sensor.DecodeError
+  if errors.As(err, &de) {
+      fmt.Println(de.Path, de.Offset, de.Found, de.Expected)
+  }
+  ```
+
+  Maps, arrays and tags are read by the generated code, not fxamacker, so a
+  built-in tag's content (tag 1 around text) is reported where it is. Encoding checks constraints too.
 
 ### Structs
 

@@ -1011,7 +1011,7 @@ fn go_app(module: &IrModule, opts: &CodegenOptions) -> String {
     s.push_str("// Put it in the generated module as cmd/refapp/main.go: go build ./cmd/refapp\n");
     s.push_str("package main\n\n");
     s.push_str(&format!(
-        "import (\n\t\"bytes\"\n\t\"encoding/hex\"\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n\n\tlib \"{}-cbor\"\n)\n\n",
+        "import (\n\t\"bytes\"\n\t\"encoding/hex\"\n\t\"encoding/json\"\n\t\"errors\"\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n\n\tlib \"{}-cbor\"\n)\n\n",
         module.name
     ));
     s.push_str("// The types, by CDDL name: decode bytes to a value, and encode it again.\n");
@@ -1064,7 +1064,25 @@ func one(kind, cmd string, data []byte) (map[string]any, int, []byte) {
 	value, err := call(func() (any, error) { return c.decode(data) })
 	if err != nil {
 		report["outcome"] = "decode-error"
-		report["error"] = map[string]any{"message": err.Error()}
+		e := map[string]any{"message": "DecodeError: " + err.Error()}
+		// A DecodeError says where and why (dgtlrift/cddlc#164).
+		var de *lib.DecodeError
+		if errors.As(err, &de) {
+			if de.Constraint {
+				report["outcome"] = "constraint-violation"
+			}
+			e["path"], e["expected"] = de.Path, de.Expected
+			if de.Found != "" {
+				e["found"] = de.Found
+			}
+			if de.HasOffset {
+				e["offset"] = de.Offset
+			}
+			if len(de.Attempts) > 0 {
+				e["attempts"] = de.Attempts
+			}
+		}
+		report["error"] = e
 		return report, 1, nil
 	}
 	encoded, err := call(func() ([]byte, error) { return c.encode(value) })
@@ -1155,6 +1173,157 @@ func main() {
 	}
 	os.Exit(run(argv[1], args))
 }
+"#;
+
+// ── Node.js ───────────────────────────────────────────────────────────────────
+
+/// The Node.js application: `<dir>/nodejs/refapp.ts`, to put in the generated
+/// package as `src/refapp.ts` and build with it (`npx tsc`); it runs as
+/// `node dist/src/refapp.js` (dgtlrift/cddlc#164).
+pub fn node_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/nodejs/refapp.ts"),
+        content: node_app(module, opts),
+    }
+}
+
+fn node_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "\n// Reference application (Node.js): decodes, re-encodes and reports (docs/interop.md).\n",
+    );
+    s.push_str(
+        "// Put it in the generated package as src/refapp.ts: npx tsc; node dist/src/refapp.js\n",
+    );
+    s.push_str("import * as fs from \"node:fs\";\n");
+    s.push_str(&format!(
+        "import * as lib from \"./{}.js\";\n\n",
+        module.name
+    ));
+    s.push_str("/** The types, by CDDL name: decode bytes to a value, and encode it again. */\n");
+    s.push_str("const TYPES: Record<string, { decode: (b: Uint8Array) => unknown; encode: (v: unknown) => Uint8Array }> = {\n");
+    for t in types(module) {
+        let ty = to_pascal_case(&t);
+        s.push_str(&format!(
+            "  {}: {{ decode: (b) => lib.decode{ty}(b), encode: (v) => lib.encode{ty}(v as lib.{ty}) }},\n",
+            cddlc_codegen::string_literal(&t, cddlc_codegen::StringSyntax::JavaScript)
+        ));
+    }
+    s.push_str("};\n");
+    s.push_str(NODE_MAIN);
+    s
+}
+
+const NODE_MAIN: &str = r#"
+const USAGE = "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE] | batch --type T --in ITEMS.hex [--report FILE]";
+
+const hex = (b: Uint8Array): string => Buffer.from(b).toString("hex");
+
+/** Decodes one item and encodes it again: the report, the exit code, and the bytes. */
+function one(kind: string, cmd: string, data: Uint8Array): [Record<string, unknown>, number, Uint8Array | undefined] {
+  const c = TYPES[kind]!;
+  const report: Record<string, unknown> = { language: "nodejs", type: kind, command: cmd, input: hex(data) };
+  let value: unknown;
+  try {
+    value = c.decode(data);
+  } catch (e) {
+    // A DecodeError says where and why (dgtlrift/cddlc#164).
+    const error: Record<string, unknown> = { message: e instanceof Error ? `${e.name}: ${e.message}` : String(e) };
+    report.outcome = "decode-error";
+    if (e instanceof lib.DecodeError) {
+      if (e.constraint) report.outcome = "constraint-violation";
+      error.path = e.path;
+      error.expected = e.expected;
+      if (e.found !== undefined) error.found = e.found;
+      if (e.offset !== undefined) error.offset = e.offset;
+      if (e.attempts.length > 0) error.attempts = e.attempts;
+    }
+    report.error = error;
+    return [report, 1, undefined];
+  }
+  let encoded: Uint8Array;
+  try {
+    encoded = c.encode(value);
+  } catch (e) {
+    report.outcome = "crash";
+    report.error = { message: `encode: ${e instanceof Error ? `${e.name}: ${e.message}` : String(e)}` };
+    return [report, 3, undefined];
+  }
+  report.output = hex(encoded);
+  const same = Buffer.compare(Buffer.from(encoded), Buffer.from(data)) === 0;
+  report.outcome = same ? "ok" : "mismatch";
+  return [report, !same && cmd === "roundtrip" ? 1 : 0, encoded];
+}
+
+function write(text: string, path: string | undefined): void {
+  if (path) fs.writeFileSync(path, text);
+  else console.log(text);
+}
+
+function run(cmd: string, args: Record<string, string>): number {
+  const kind = args["--type"] ?? "";
+  const path = args["--in"];
+  if (!(kind in TYPES) || !path) {
+    console.error("refapp: --type <one of `refapp types`> and --in <file> are required");
+    return 2;
+  }
+  let data: Uint8Array;
+  try {
+    data = new Uint8Array(fs.readFileSync(path));
+  } catch (e) {
+    console.error(`refapp: ${e}`);
+    return 2;
+  }
+  if (cmd === "batch") {
+    // One item per line, in hex; one report per line, with its index
+    // (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+    const lines: string[] = [];
+    let code = 0;
+    const items = Buffer.from(data).toString("utf8").split(/\s+/).filter((l) => l !== "");
+    for (const [i, line] of items.entries()) {
+      if (!/^([0-9a-fA-F]{2})*$/.test(line)) {
+        console.error(`refapp: line ${i} isn't hex`);
+        return 2;
+      }
+      const [report, c] = one(kind, "decode", new Uint8Array(Buffer.from(line, "hex")));
+      report.index = i;
+      lines.push(JSON.stringify(report));
+      code = Math.max(code, c);
+    }
+    write(lines.join("\n"), args["--report"]);
+    return code;
+  }
+  const [report, code, encoded] = one(kind, cmd, data);
+  if (args["--out"] && encoded) fs.writeFileSync(args["--out"], encoded);
+  write(JSON.stringify(report), args["--report"]);
+  return code;
+}
+
+function main(argv: string[]): number {
+  const cmd = argv[0];
+  if (!cmd || !["types", "decode", "roundtrip", "batch"].includes(cmd)) {
+    console.error(USAGE);
+    return 2;
+  }
+  if (cmd === "types") {
+    console.log(Object.keys(TYPES).join("\n"));
+    return 0;
+  }
+  const rest = argv.slice(1);
+  if (rest.length % 2 !== 0) {
+    console.error("refapp: options take a value");
+    return 2;
+  }
+  const args: Record<string, string> = {};
+  for (let i = 0; i < rest.length; i += 2) args[rest[i]!] = rest[i + 1]!;
+  return run(cmd, args);
+}
+
+process.exitCode = main(process.argv.slice(2));
 "#;
 
 // ── Java ──────────────────────────────────────────────────────────────────────

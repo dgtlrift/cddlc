@@ -223,7 +223,7 @@ fn test_struct_encode_writes_key() {
 fn test_struct_decode_checks_map() {
     let g = compile("sensor = { id: uint }");
     assert!(g.source.contains("cborgDecode"));
-    assert!(g.source.contains("typeof map"));
+    assert!(g.source.contains("const m = $map(map, at, "));
 }
 
 #[test]
@@ -738,26 +738,29 @@ fn test_cbor_tags_decode_through_cbor_tagged() {
         "{src}"
     );
     assert!(
-        src.contains("return fromCborOuter(decodeCbor(data));"),
+        src.contains("return $decode(data, fromCborOuter);"),
         "{src}"
     );
 
     // A top-level tag, a tagged member, and a tagged array are each unwrapped.
     assert!(
-        src.contains("const map: unknown = expectTag(raw, 100, \"TaggedSensor\");"),
+        src.contains("const map: unknown = $tag(raw, 100, at);"),
         "{src}"
     );
     assert!(
-        src.contains("expectTag(m[\"stamp\"], 1, 'tagged value')"),
+        src.contains("$tag(m[\"stamp\"], 1, at + \".stamp\")"),
         "{src}"
     );
     assert!(
-        src.contains("const arr: unknown = expectTag(raw, 200, \"Stamps\");"),
+        src.contains("const arr: unknown = $tag(raw, 200, at);"),
         "{src}"
     );
 
     // Nested named values are converted in place, never re-encoded.
-    assert!(src.contains("fromCborTaggedSensor(m[\"inner\"])"), "{src}");
+    assert!(
+        src.contains("fromCborTaggedSensor(m[\"inner\"], at + \".inner\")"),
+        "{src}"
+    );
     assert!(!src.contains("(cborgEncode(m["), "{src}");
     assert!(!src.contains("Expected CBOR tag'"), "{src}");
 }

@@ -149,14 +149,13 @@ fn test_struct_members_and_methods() {
     assert!(g.source.contains("e.put(\"sensor-id\")(marshal(v.SensorId))\n\te.put(\"value\")(marshal(v.Value))\n\tif v.Unit != nil {\n\t\te.put(\"unit\")(marshal(*v.Unit))\n\t}\n\te.put(\"raw\")(encBytes(v.Raw))"), "{}", g.source);
     // Each member's type is checked.
     assert!(
-        g.source
-            .contains("val, err := decUint(r, \"Reading.sensor-id\")"),
+        g.source.contains("val, err := decUint(r, \"\")"),
         "{}",
         g.source
     );
     assert!(
         g.source
-            .contains("return fmt.Errorf(\"%s: missing member %q\", \"Reading\", \"value\")"),
+            .contains("return &DecodeError{Path: \"$\", Expected: \"member 'value' (Reading)\", Found: diag(whole)}"),
         "{}",
         g.source
     );
@@ -273,7 +272,7 @@ fn test_tags_written_and_checked() {
         g.source
     );
     assert!(
-        g.source.contains("r, err := untag(r, 1, \"Msg.at\")"),
+        g.source.contains("r, err := untag(r, 1, \"\")"),
         "{}",
         g.source
     );

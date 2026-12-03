@@ -108,6 +108,26 @@ npm run build     # compiles TypeScript → dist/
 
 Requires Node.js 18+ and npm.
 
+## Decoding errors
+
+The CBOR decoders check every value's type, and a failure is a `DecodeError`
+(dgtlrift/cddlc#164): where (`path` from the root, `$.readings[1].value`;
+`offset`, the item's byte offset), the item `found` there (diagnostic notation)
+and what was `expected`; `constraint` when the item was the right type but broke a
+control, `attempts` for a choice:
+
+```ts
+try {
+  decodeSensorMessage(data);
+} catch (e) {
+  if (e instanceof DecodeError) console.log(e.path, e.offset, e.found, e.expected);
+}
+```
+
+Before, a value was converted rather than checked (`String(x)`, `Number(x)`), so a
+map where text belonged decoded as `"[object Object]"`. The JSON decoders check
+types too, and name the member; they don't give a path yet.
+
 ## Known gaps and future enhancements
 
 - **Partial constraint validation**: `.size` string-length checks are emitted; numeric

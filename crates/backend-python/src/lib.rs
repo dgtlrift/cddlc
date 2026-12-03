@@ -328,7 +328,7 @@ def _seg(key: Any) -> str:
     if isinstance(key, int) and not isinstance(key, bool):
         return f"[{key}]"
     if isinstance(key, str):
-        return "[" + json.dumps(key) + "]"
+        return "[" + json.dumps(key, ensure_ascii=False) + "]"
     return "[" + _diag(key) + "]"
 
 

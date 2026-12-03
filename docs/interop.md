@@ -4,7 +4,7 @@ A reference application is a small CLI, generated beside a language's library
 for one schema, with the same interface in every language. Any one can check
 the bytes another writes (dgtlrift/cddlc#163, #164).
 
-Today C++, C#, Python, PHP, Go and Java have one. They're generated with the interop output:
+Today C++, C#, Python, PHP, Go, Java and Node.js have one. They're generated with the interop output:
 
 ```bash
 cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
@@ -15,6 +15,7 @@ cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
 #                                        which `composer dump-autoload` writes)
 # out/<schema>-interop/go/refapp/main.go (the module's cmd/refapp: go build ./cmd/refapp)
 # out/<schema>-interop/java/RefApp.java (beside the package's classes; run with its classpath)
+# out/<schema>-interop/nodejs/refapp.ts (the package's src/refapp.ts: npx tsc; node dist/src/refapp.js)
 ```
 
 ## Interface
@@ -24,7 +25,7 @@ refapp types                                            the CDDL type names it k
 refapp decode    --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp roundtrip --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp batch     --type T --in items.hex [--report r.jsonl]
-refapp fill      [--values values.py] [--type T] [--report r.jsonl]   (not yet in Go and Java)
+refapp fill      [--values values.py] [--type T] [--report r.jsonl]   (not yet in Go, Java and Node.js)
 ```
 
 - `--type` is the type's CDDL name (`sensor-reading`), whatever the language calls it.
@@ -71,7 +72,7 @@ One JSON object, the same in every language
 
 | Field | |
 |---|---|
-| `language` | `cpp`, `csharp`, `python`, `php`, `go` or `java` |
+| `language` | `cpp`, `csharp`, `python`, `php`, `go`, `java` or `nodejs` |
 | `type`, `command` | as given |
 | `input` | the bytes read, in hex |
 | `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error`, `constraint-violation` (the item was the right type, but broke a control such as `.le`) or `crash` |
@@ -96,13 +97,38 @@ integer key in a map or an index in an array:
 }
 ```
 
-The C++, C#, Python and PHP apps give every field (dgtlrift/cddlc#164), and for
-the same input they agree on the path, offset and item found. Truncated bytes are
-an exception: C#, Python and PHP report `well-formed CBOR`, while C++ (nanocbor)
-reports the item it read so far. `expected` is a
-type's CDDL text (`uint`) in C++ and C#, words (`an unsigned integer`) in
-Python and PHP, and a choice's alternatives (`one of "low" / "high"`) in PHP. An
-attempt's message is each language's own.
+The C++, C#, Python, PHP, Go and Node.js apps give every field (dgtlrift/cddlc#164),
+and for the same input they agree on the path, offset and item found:
+`scripts/decode-errors.py` checks it (below). A quoted key in a path is a JSON string:
+`"`, `\` and control characters escaped, every other character as itself
+(`$["a b"]`, `$["\n日"]`). Truncated bytes are an exception: C#, Python, PHP and
+Go report `well-formed CBOR`, while C++ (nanocbor) reports the item it read so far.
+So is a tag whose content is the wrong type (`#6.1(uint)` around text): Python, Go
+and Node.js give the content as `found`, C++ and C# the tag (`1("x")`), and PHP the
+content's offset rather than the tag's. Two more differences remain among the
+C++, C# and PHP apps: in an array of a repeated group (`[* (a: int, b: tstr)]`),
+each numbers a member's position its own way (Python, Go and Node.js say `$[2][0]`
+for the first member of the second group); and in an array of a recursive type, C#'s
+path stops at the array (`$[0].children` for `$[0].children[0]`). `expected` is a type's CDDL text (`uint`)
+in C++ and C#, words (`an unsigned integer`) in Python, PHP, Go and Node.js, and a
+choice's alternatives (`one of "low" / "high"`) in PHP. An attempt's message is
+each language's own.
+
+### Checking that they agree
+
+`scripts/decode-errors.py` breaks valid values of each type of a schema (from
+`cddlc sample`) a few ways, gives each to every application, and compares their
+reports' `path`, `offset` and `found`:
+
+```bash
+scripts/decode-errors.py crates/backend-buildtest/schemas/iot_sensor.cddl \
+    --langs python,go,cpp,csharp,php,nodejs
+# decode-errors: iot_sensor.cddl, python, go, cpp, csharp, php, nodejs: 103 broken values, ...
+```
+
+A value is broken by giving a leaf or container an item of another type, leaving
+a map member out, or adding an unknown one. Only bytes every application rejects
+are compared.
 
 ## Decode errors in the generated libraries
 
@@ -114,11 +140,15 @@ The apps report what each language's generated library gives (dgtlrift/cddlc#164
 | C# | `T.FromCbor(data)` | throws `CborDecodeException` (a `CborContentException`): `Path`, `Offset`, `Found`, `Expected`, `Constraint`, `Attempts` |
 | C++ | `decode_bytes(data, len, value, cb, ctx, &error)` | returns -1 and fills `DecodeError`: `path`, `offset` (`has_offset`), `found`, `expected`, `constraint`, `attempts`, `message()` |
 | PHP | `T::decode($data)` | throws `Runtime\CddlException` (a `RuntimeException`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
+| Go | `DecodeT(data)` | returns a `*DecodeError`: `Path`, `Offset` (`HasOffset`), `Found`, `Expected`, `Constraint`, `Attempts` |
+| Node.js | `decodeT(data)` | throws `DecodeError` (an `Error`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 
 Each language's README has the details. In C++, `CDDLC_NO_DECODE_ERRORS` leaves the
-path out, for targets without `thread_local` storage. The Go and Java apps give
-`error.message`, the message their decoder gives; their decoders don't give a
-path yet.
+path out, for targets without `thread_local` storage. In Go, the error is relative
+to each item as it's decoded, and the item it's in adds its step on the way out
+(`within`); `DecodeT` finds the offset. The Java app gives `error.message`, the
+message its decoder gives; Java's decoder doesn't give a path yet. Node.js's JSON
+decoder doesn't either: its errors name the member, as before.
 
 ## The matrix
 

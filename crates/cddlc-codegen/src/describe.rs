@@ -121,7 +121,7 @@ pub fn path_step(key: &cddlc_ir::FieldKey, json: bool) -> String {
         if ident {
             format!(".{t}")
         } else {
-            format!("[\"{}\"]", t.replace('\\', "\\\\").replace('"', "\\\""))
+            format!("[{}]", json_quote(t))
         }
     };
     match key {
@@ -131,4 +131,26 @@ pub fn path_step(key: &cddlc_ir::FieldKey, json: bool) -> String {
         cddlc_ir::FieldKey::Int(n) => text(&n.to_string()),
         cddlc_ir::FieldKey::Uint(n) => text(&n.to_string()),
     }
+}
+
+/// `s` as a JSON string: `"`, `\\` and control characters escaped, every other
+/// character as itself; a path's quoted key, the same in every language
+/// (dgtlrift/cddlc#164).
+pub fn json_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
