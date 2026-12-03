@@ -38,7 +38,7 @@ fn a_member_of_a_type_or_null_converts_through_the_type() {
         "{g}"
     );
     assert!(
-        g.contains("if (m[\"children\"] === undefined) throw new Error('Missing field children');"),
+        g.contains("if (m[\"children\"] === undefined) throw new DecodeError(at, \"member 'children' (Info)\", $diag(m));"),
         "{g}"
     );
     assert!(!g.contains("cborgEncode(val.children)"), "{g}");
@@ -49,7 +49,8 @@ fn a_member_of_a_nullable_enum_may_be_null() {
     for format in [Format::Cbor, Format::Json] {
         let g = generate(LINK, format);
         assert!(
-            g.contains("if (m[\"link\"] === undefined) throw new Error('Missing field link');"),
+            // A null member is there; only an absent one is missing.
+            g.contains("if (m[\"link\"] === undefined) throw "),
             "{g}"
         );
         assert!(!g.contains("{} as Next"), "{g}");

@@ -228,9 +228,174 @@ const (
 
 var kindNames = [...]string{"an unknown value", "an unsigned integer", "a negative integer", "a byte string", "text", "an array", "a map", "a tag", "a float", "a bool", "null"}
 
-func mismatch(at, want string, r []byte) error {
-	return fmt.Errorf("%s: expected %s, got %s", at, want, kindNames[kindOf(r)])
+// DecodeError says why a value didn't decode (dgtlrift/cddlc#164): where
+// (Path from the root, `$.steps[1].ok`; Offset, the item's byte offset in
+// CBOR, when HasOffset), the item Found there (diagnostic notation) and what
+// was Expected. Constraint: the item was the right type, but broke a control
+// (`.le`, `.size`, ...). Attempts: for a choice, why each alternative didn't.
+type DecodeError struct {
+	Path       string
+	Offset     int
+	HasOffset  bool
+	Found      string
+	Expected   string
+	Constraint bool
+	Attempts   []string
+	// wellFormed: the bytes weren't one well-formed item; no offset is found.
+	wellFormed bool
 }
+
+func (e *DecodeError) Error() string {
+	what := e.Expected
+	if !e.Constraint {
+		what = "expected " + what
+	}
+	m := e.Path + ": " + what
+	if e.Found != "" {
+		m += ", found " + e.Found
+	}
+	return m
+}
+
+// decErr: the item r isn't what was expected. Its path is `$`, the item
+// itself; each enclosing item adds its step (within).
+func decErr(r []byte, expected string) error {
+	return &DecodeError{Path: "$", Expected: expected, Found: diag(r)}
+}
+
+// constraintErr: a value broke a control; found is the value, as diagnostic notation.
+func constraintErr(found, msg string) error {
+	return &DecodeError{Path: "$", Expected: msg, Found: found, Constraint: true}
+}
+
+// within: err, from decoding the item at step seg (`.name`, `[1]`,
+// `["a b"]`) of the one being decoded, with that step in its path.
+func within(seg string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var de *DecodeError
+	if errors.As(err, &de) {
+		c := *de
+		c.Path = "$" + seg + strings.TrimPrefix(de.Path, "$")
+		return &c
+	}
+	return &DecodeError{Path: "$" + seg, Expected: err.Error()}
+}
+
+// pathSeg: a map key as a step of a path: `.name`, `[1]` or `["a b"]`.
+func pathSeg(k any) string {
+	switch v := k.(type) {
+	case string:
+		if isName(v) {
+			return "." + v
+		}
+		return "[" + quoteJSON(v) + "]"
+	case uint64, int64, int, uint32, int32:
+		return fmt.Sprintf("[%d]", v)
+	}
+	return "[" + diagValue(k) + "]"
+}
+
+// quoteJSON: s as a JSON string: `"`, `\` and control characters escaped,
+// so every language's paths agree (dgtlrift/cddlc#164).
+func quoteJSON(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, c := range s {
+		switch {
+		case c == '"':
+			b.WriteString(`\"`)
+		case c == '\\':
+			b.WriteString(`\\`)
+		case c == '\n':
+			b.WriteString(`\n`)
+		case c == '\r':
+			b.WriteString(`\r`)
+		case c == '\t':
+			b.WriteString(`\t`)
+		case c == '\b':
+			b.WriteString(`\b`)
+		case c == '\f':
+			b.WriteString(`\f`)
+		case c < 0x20:
+			fmt.Fprintf(&b, `\u%04x`, c)
+		default:
+			b.WriteRune(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func isName(s string) bool {
+	for i, c := range s {
+		letter := c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		if !letter && (i == 0 || !(c == '-' || (c >= '0' && c <= '9'))) {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// diagValue: a short diagnostic notation (RFC 8949 section 8) of a value.
+func diagValue(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return strconv.FormatBool(x)
+	case uint64, int64, int, uint32, int32, uint8:
+		return fmt.Sprintf("%d", x)
+	case float64:
+		return floatText(x)
+	case float32:
+		return floatText(float64(x))
+	case json.Number:
+		return string(x)
+	case string:
+		q := x
+		more := ""
+		if r := []rune(q); len(r) > 32 {
+			q, more = string(r[:32]), "..."
+		}
+		q = strings.ReplaceAll(strings.ReplaceAll(q, "\\", "\\\\"), "\"", "\\\"")
+		return "\"" + q + more + "\""
+	case []byte:
+		more := ""
+		if len(x) > 16 {
+			x, more = x[:16], "..."
+		}
+		return fmt.Sprintf("h'%x%s'", x, more)
+	case []any:
+		return fmt.Sprintf("array(%d)", len(x))
+	case map[any]any:
+		return fmt.Sprintf("map(%d)", len(x))
+	case map[string]any:
+		return fmt.Sprintf("map(%d)", len(x))
+	}
+	return diagOther(v)
+}
+
+// floatText: a float as Python writes it (`1.5`, `0.0`, `1e+16`), so every
+// language's report agrees.
+func floatText(f float64) string {
+	switch {
+	case math.IsNaN(f):
+		return "nan"
+	case math.IsInf(f, 1):
+		return "inf"
+	case math.IsInf(f, -1):
+		return "-inf"
+	}
+	s := strconv.FormatFloat(f, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".e") {
+		s += ".0"
+	}
+	return s
+}
+
+func mismatch(at, want string, r []byte) error { return decErr(r, want) }
 
 // mapEncoder collects a map's members in schema order.
 type mapEncoder struct {
@@ -308,7 +473,7 @@ func decodeFlat(r []byte, n int, at string) ([][]byte, error) {
 		return nil, err
 	}
 	if len(items)%n != 0 {
-		return nil, fmt.Errorf("%s: a partial group", at)
+		return nil, decErr(r, fmt.Sprintf("groups of %d items", n))
 	}
 	out := make([][]byte, 0, len(items)/n)
 	for i := 0; i < len(items); i += n {
@@ -329,27 +494,24 @@ func decodeMap(r []byte, at string) (map[mapKey]raw, error) {
 	if kindOf(r) != kindMap {
 		return nil, mismatch(at, "a map", r)
 	}
-	var m map[mapKey]raw
-	if err := unmarshal(r, &m); err != nil {
-		return nil, fmt.Errorf("%s: %w", at, err)
-	}
-	return m, nil
+	return splitMap(r)
 }
 
 func decodeArray(r []byte, at string) ([]raw, error) {
 	if kindOf(r) != kindArray {
 		return nil, mismatch(at, "an array", r)
 	}
-	var items []raw
-	if err := unmarshal(r, &items); err != nil {
-		return nil, fmt.Errorf("%s: %w", at, err)
-	}
-	return items, nil
+	return splitArray(r)
 }
 
+// decInto decodes r into v: a named type's error is already relative to r.
 func decInto(r []byte, at string, v any) error {
-	if err := unmarshal(r, v); err != nil {
-		return fmt.Errorf("%s: %w", at, err)
+	if err := unmarshalItem(r, v); err != nil {
+		var de *DecodeError
+		if errors.As(err, &de) {
+			return de
+		}
+		return decErr(r, "a value of its type ("+err.Error()+")")
 	}
 	return nil
 }
@@ -388,12 +550,15 @@ func decFloat64(r []byte, at string) (float64, error) {
 // decChoice reads a choice of primitive types: the first alternative that
 // accepts r, as that alternative's Go type.
 func decChoice(r []byte, at string, alts ...func([]byte, string) (any, error)) (any, error) {
+	var attempts []string
 	for _, alt := range alts {
-		if v, err := alt(r, at); err == nil {
+		v, err := alt(r, at)
+		if err == nil {
 			return v, nil
 		}
+		attempts = append(attempts, err.Error())
 	}
-	return nil, fmt.Errorf("%s: no alternative of the choice matches %s", at, kindNames[kindOf(r)])
+	return nil, &DecodeError{Path: "$", Expected: "one of the choice's alternatives", Found: diag(r), Attempts: attempts}
 }
 
 // asAny adapts a typed decoder to decChoice.
@@ -443,9 +608,301 @@ type mapKey = any
 func keyText(k mapKey, at string) (string, error) {
 	s, ok := k.(string)
 	if !ok {
-		return "", fmt.Errorf("%s: unknown member %v", at, k)
+		return "", &DecodeError{Path: "$" + pathSeg(k), Expected: "no other members (" + at + ")"}
 	}
 	return s, nil
+}
+
+// splitMap: a CBOR map's members, each value as its own bytes. The items are
+// split here, not by fxamacker, which checks a built-in tag's content (tag 1
+// around text) and would reject the whole map instead of that member.
+func splitMap(r []byte) (map[mapKey]raw, error) {
+	_, n, p, ok := cborHead(r, 0)
+	if !ok {
+		return nil, decErr(r, "a well-formed map")
+	}
+	m := map[mapKey]raw{}
+	for i := 0; (n < 0 && p < len(r) && r[p] != 0xff) || (n >= 0 && i < n); i++ {
+		kEnd, ok := cborSkip(r, p)
+		if !ok {
+			return nil, decErr(r, "a well-formed map")
+		}
+		vEnd, ok := cborSkip(r, kEnd)
+		if !ok {
+			return nil, decErr(r, "a well-formed map")
+		}
+		var k mapKey
+		if err := cbor.Unmarshal(r[p:kEnd], &k); err != nil {
+			return nil, &DecodeError{Path: "$", Expected: "a text or integer key", Found: diag(r[p:kEnd])}
+		}
+		if _, dup := m[k]; dup {
+			return nil, &DecodeError{Path: "$" + pathSeg(k), Expected: "a key the map has once", Found: diag(r[kEnd:vEnd])}
+		}
+		m[k] = raw(r[kEnd:vEnd])
+		p = vEnd
+	}
+	return m, nil
+}
+
+// splitArray: a CBOR array's items, each as its own bytes.
+func splitArray(r []byte) ([]raw, error) {
+	_, n, p, ok := cborHead(r, 0)
+	if !ok {
+		return nil, decErr(r, "a well-formed array")
+	}
+	var items []raw
+	for i := 0; (n < 0 && p < len(r) && r[p] != 0xff) || (n >= 0 && i < n); i++ {
+		end, ok := cborSkip(r, p)
+		if !ok {
+			return nil, decErr(r, "a well-formed array")
+		}
+		items = append(items, raw(r[p:end]))
+		p = end
+	}
+	return items, nil
+}
+
+// diag: the CBOR item r in short diagnostic notation.
+func diag(r []byte) string {
+	if len(r) == 0 {
+		return ""
+	}
+	if major, arg, p, ok := cborHead(r, 0); ok && major == 6 {
+		return fmt.Sprintf("%d(%s)", arg, diag(r[p:]))
+	} else if ok && (major == 4 || major == 5) {
+		// From the head: its items aren't decoded (nor their tags checked).
+		n := arg
+		if n < 0 {
+			for n = 0; p < len(r) && r[p] != 0xff; n++ {
+				if p, ok = cborSkip(r, p); !ok {
+					break
+				}
+				if major == 5 {
+					if p, ok = cborSkip(r, p); !ok {
+						break
+					}
+				}
+			}
+		}
+		if major == 4 {
+			return fmt.Sprintf("array(%d)", n)
+		}
+		return fmt.Sprintf("map(%d)", n)
+	}
+	var v any
+	if err := cbor.Unmarshal(r, &v); err != nil {
+		return "h'" + fmt.Sprintf("%x", r[:min(len(r), 16)]) + "'"
+	}
+	return diagValue(v)
+}
+
+func diagOther(v any) string {
+	switch x := v.(type) {
+	case cbor.Tag:
+		return fmt.Sprintf("%d(%s)", x.Number, diagValue(x.Content))
+	case cbor.RawTag:
+		return fmt.Sprintf("%d(%s)", x.Number, diag(x.Content))
+	case big.Int:
+		return x.String()
+	case *big.Int:
+		return x.String()
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+// cborHead: a CBOR item's major type, argument (-1: indefinite length) and
+// the offset after its head.
+func cborHead(d []byte, pos int) (int, int, int, bool) {
+	if pos >= len(d) {
+		return 0, 0, 0, false
+	}
+	ib := d[pos]
+	info := int(ib & 31)
+	switch {
+	case info < 24:
+		return int(ib >> 5), info, pos + 1, true
+	case info == 31:
+		return int(ib >> 5), -1, pos + 1, true
+	case info > 27:
+		return 0, 0, 0, false
+	}
+	n := 1 << (info - 24)
+	if pos+1+n > len(d) {
+		return 0, 0, 0, false
+	}
+	arg := 0
+	for _, b := range d[pos+1 : pos+1+n] {
+		arg = arg<<8 | int(b)
+	}
+	return int(ib >> 5), arg, pos + 1 + n, true
+}
+
+// cborSkip: the offset after the CBOR item at pos.
+func cborSkip(d []byte, pos int) (int, bool) {
+	major, arg, p, ok := cborHead(d, pos)
+	if !ok {
+		return 0, false
+	}
+	if major == 6 {
+		return cborSkip(d, p)
+	}
+	if arg < 0 && major >= 2 && major <= 5 {
+		for p < len(d) && d[p] != 0xff {
+			if p, ok = cborSkip(d, p); !ok {
+				return 0, false
+			}
+		}
+		return p + 1, p < len(d)
+	}
+	switch major {
+	case 2, 3:
+		return p + arg, p+arg <= len(d)
+	case 4, 5:
+		n := arg
+		if major == 5 {
+			n *= 2
+		}
+		for i := 0; i < n; i++ {
+			if p, ok = cborSkip(d, p); !ok {
+				return 0, false
+			}
+		}
+	}
+	return p, true
+}
+
+// offsetAt: the byte offset of the item at path (`$.steps[1].ok`) in d: in a
+// map, `.name` and `[1]` are keys; in an array, `[1]` is an index.
+func offsetAt(d []byte, path string) (int, bool) {
+	pos := 0
+	rest := strings.TrimPrefix(path, "$")
+	for rest != "" {
+		var want any
+		var index = -1
+		switch {
+		case rest[0] == '.':
+			end := 1
+			for end < len(rest) && rest[end] != '.' && rest[end] != '[' {
+				end++
+			}
+			want, rest = rest[1:end], rest[end:]
+		case strings.HasPrefix(rest, "[\""):
+			end := strings.Index(rest, "\"]")
+			if end < 0 {
+				return 0, false
+			}
+			var s string
+			if json.Unmarshal([]byte(rest[1:end+1]), &s) != nil {
+				return 0, false
+			}
+			want, rest = s, rest[end+2:]
+		case rest[0] == '[':
+			end := strings.IndexByte(rest, ']')
+			if end < 0 {
+				return 0, false
+			}
+			n, err := strconv.ParseInt(rest[1:end], 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			want, index, rest = n, int(n), rest[end+1:]
+		default:
+			return 0, false
+		}
+		major, arg, inner, ok := cborHead(d, pos)
+		for ok && major == 6 {
+			major, arg, inner, ok = cborHead(d, inner)
+		}
+		if !ok {
+			return 0, false
+		}
+		switch {
+		case major == 4 && index >= 0:
+			for i := 0; i < index; i++ {
+				if inner, ok = cborSkip(d, inner); !ok {
+					return 0, false
+				}
+			}
+			pos = inner
+		case major == 5:
+			found := false
+			for n := 0; (arg < 0 && inner < len(d) && d[inner] != 0xff) || (arg >= 0 && n < arg); n++ {
+				end, ok := cborSkip(d, inner)
+				if !ok {
+					return 0, false
+				}
+				var k any
+				if cbor.Unmarshal(d[inner:end], &k) == nil && sameKey(k, want) {
+					pos, found = end, true
+					break
+				}
+				if inner, ok = cborSkip(d, end); !ok {
+					return 0, false
+				}
+			}
+			if !found {
+				return 0, false
+			}
+		default:
+			return 0, false
+		}
+	}
+	return pos, true
+}
+
+func sameKey(k, want any) bool {
+	switch w := want.(type) {
+	case string:
+		s, ok := k.(string)
+		return ok && s == w
+	case int64:
+		switch x := k.(type) {
+		case uint64:
+			return w >= 0 && x == uint64(w)
+		case int64:
+			return x == w
+		}
+	}
+	return false
+}
+
+// decodeTop reads data, one well-formed item, into v. A type's own decoder
+// is called directly: fxamacker would first check built-in tags' content
+// (tag 1 around text) and report the whole input instead of where it is.
+func decodeTop(data []byte, v any) error {
+	if end, ok := cborSkip(data, 0); !ok || end != len(data) {
+		var cerr any
+		err := cbor.Unmarshal(data, &cerr)
+		msg := "the end of the input"
+		if err != nil {
+			msg = err.Error()
+		}
+		return &DecodeError{Path: "$", Expected: "well-formed CBOR", Found: msg, wellFormed: true}
+	}
+	return unmarshalItem(data, v)
+}
+
+// unmarshalItem reads r into v, through v's UnmarshalCBOR when it has one.
+func unmarshalItem(r []byte, v any) error {
+	if u, ok := v.(cbor.Unmarshaler); ok {
+		return u.UnmarshalCBOR(r)
+	}
+	return unmarshal(r, v)
+}
+
+// located: err with its byte offset in d, found by its path.
+func located(d []byte, err error) error {
+	var de *DecodeError
+	if !errors.As(err, &de) {
+		return &DecodeError{Path: "$", Expected: "well-formed CBOR", Found: err.Error()}
+	}
+	if de.wellFormed {
+		return de
+	}
+	if off, ok := offsetAt(d, de.Path); ok {
+		de.Offset, de.HasOffset = off, true
+	}
+	return de
 }
 
 var encMode = func() cbor.EncMode {
@@ -521,11 +978,13 @@ func tagWith(n uint64) func([]byte, error) ([]byte, error) {
 
 // untag returns the content of CBOR tag n, or an error if r is not that tag.
 func untag(r []byte, n uint64, at string) ([]byte, error) {
-	var t cbor.RawTag
-	if kindOf(r) != kindTag || unmarshal(r, &t) != nil || t.Number != n {
-		return nil, fmt.Errorf("%s: expected CBOR tag %d", at, n)
+	// Read here, not by fxamacker, which checks a built-in tag's content:
+	// the content is checked as its type, where it is.
+	major, arg, p, ok := cborHead(r, 0)
+	if !ok || major != 6 || uint64(arg) != n {
+		return nil, decErr(r, fmt.Sprintf("CBOR tag %d", n))
 	}
-	return t.Content, nil
+	return r[p:], nil
 }
 
 func encBytes(b []byte) ([]byte, error) {
@@ -630,6 +1089,60 @@ type mapKey = string
 
 // keyText is a key of a map's other entries.
 func keyText(k mapKey, at string) (string, error) { return k, nil }
+
+func splitMap(r []byte) (map[mapKey]raw, error) {
+	var m map[mapKey]raw
+	if err := unmarshal(r, &m); err != nil {
+		return nil, decErr(r, "a well-formed map")
+	}
+	return m, nil
+}
+
+func splitArray(r []byte) ([]raw, error) {
+	var items []raw
+	if err := unmarshal(r, &items); err != nil {
+		return nil, decErr(r, "a well-formed array")
+	}
+	return items, nil
+}
+
+// diag: the JSON value r, short.
+func diag(r []byte) string {
+	if len(r) == 0 {
+		return ""
+	}
+	d := json.NewDecoder(bytes.NewReader(r))
+	d.UseNumber()
+	var v any
+	if d.Decode(&v) != nil {
+		return string(r[:min(len(r), 32)])
+	}
+	return diagValue(v)
+}
+
+func diagOther(v any) string { return fmt.Sprintf("%v", v) }
+
+func decodeTop(data []byte, v any) error {
+	if err := unmarshal(data, v); err != nil {
+		var de *DecodeError
+		if errors.As(err, &de) {
+			return de
+		}
+		return &DecodeError{Path: "$", Expected: "well-formed JSON", Found: err.Error(), wellFormed: true}
+	}
+	return nil
+}
+
+func unmarshalItem(r []byte, v any) error { return unmarshal(r, v) }
+
+// located: JSON has no byte offsets.
+func located(d []byte, err error) error {
+	var de *DecodeError
+	if !errors.As(err, &de) {
+		return &DecodeError{Path: "$", Expected: "well-formed JSON", Found: err.Error()}
+	}
+	return de
+}
 
 func marshal(v any) ([]byte, error) { return json.Marshal(v) }
 
@@ -762,7 +1275,9 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
             "\"bytes\"",
             "\"encoding/base64\"",
             "\"encoding/json\"",
+            "\"errors\"",
             "\"fmt\"",
+            "\"math\"",
         ];
         if tables {
             imps.push("\"slices\"");
@@ -770,6 +1285,7 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
         if rests {
             imps.push("\"sort\"");
         }
+        imps.push("\"strconv\"");
         imps.push("\"strings\"");
         for imp in imps {
             w.line(&format!("\t{imp}"));
@@ -778,14 +1294,19 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
         if tables || typed_rests {
             w.line("\t\"bytes\"");
         }
+        w.line("\t\"encoding/json\"");
+        w.line("\t\"errors\"");
         w.line("\t\"fmt\"");
         w.line("\t\"math\"");
+        w.line("\t\"math/big\"");
         if tables {
             w.line("\t\"slices\"");
         }
         if rests {
             w.line("\t\"sort\"");
         }
+        w.line("\t\"strconv\"");
+        w.line("\t\"strings\"");
         w.blank();
         w.line("\t\"github.com/fxamacker/cbor/v2\"");
     }
@@ -928,8 +1449,11 @@ fn emit_encode_decode(w: &mut IndentWriter, name: &str, opts: &CodegenOptions) {
     ));
     w.indent();
     w.line(&format!("var v {name}"));
-    w.line("err := unmarshal(data, &v)");
-    w.line("return v, err");
+    w.line("// A DecodeError says where and why (dgtlrift/cddlc#164).");
+    w.line("if err := decodeTop(data, &v); err != nil {");
+    w.line("    return v, located(data, err)");
+    w.line("}");
+    w.line("return v, nil");
     w.dedent();
     w.line("}");
 }
@@ -953,6 +1477,9 @@ fn untag_input(w: &mut IndentWriter, tag: Option<cddlc_ir::CborTag>, name: &str)
         }
         None => w.line("r := data"),
     }
+    // The input, its tag removed: what a missing member's error describes.
+    w.line("whole := r");
+    w.line("_ = whole");
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -1196,7 +1723,9 @@ fn prim_decoder(ty: &TypeRef) -> Option<&'static str> {
 /// Statements setting `dst` (of type `go_type(ty)`) from the encoded `src`, each
 /// value's type checked; on failure the enclosing function returns the error.
 fn emit_decode(w: &mut IndentWriter, ty: &TypeRef, src: &str, dst: &str, at: &str) {
-    let at_lit = go_str(at);
+    // `at`: a Go expression of the step from the enclosing item to this one
+    // (`".id"`, `fmt.Sprintf("[%d]", i)`, `""`), added to an error's path.
+    let at_lit = "\"\"";
     match ty {
         TypeRef::Primitive(p) => {
             let f = match p {
@@ -1215,7 +1744,7 @@ fn emit_decode(w: &mut IndentWriter, ty: &TypeRef, src: &str, dst: &str, at: &st
             // `val`, not `x`: the destination is often a local named `x`.
             w.line(&format!("val, err := {f}({src}, {at_lit})"));
             w.line("if err != nil {");
-            w.line("    return err");
+            w.line(&format!("    return within({at}, err)"));
             w.line("}");
             w.line(&format!("{dst} = val"));
             w.dedent();
@@ -1248,7 +1777,7 @@ fn emit_decode(w: &mut IndentWriter, ty: &TypeRef, src: &str, dst: &str, at: &st
                 decs.join(", ")
             ));
             w.line("if err != nil {");
-            w.line("    return err");
+            w.line(&format!("    return within({at}, err)"));
             w.line("}");
             w.line(&format!("{dst} = val"));
             w.dedent();
@@ -1258,7 +1787,7 @@ fn emit_decode(w: &mut IndentWriter, ty: &TypeRef, src: &str, dst: &str, at: &st
             w.line(&format!(
                 "if err := decInto({src}, {at_lit}, &{dst}); err != nil {{"
             ));
-            w.line("    return err");
+            w.line(&format!("    return within({at}, err)"));
             w.line("}");
         }
         TypeRef::Tagged(tag, inner) => {
@@ -1266,7 +1795,7 @@ fn emit_decode(w: &mut IndentWriter, ty: &TypeRef, src: &str, dst: &str, at: &st
             w.indent();
             w.line(&format!("r, err := untag({src}, {}, {at_lit})", tag.0));
             w.line("if err != nil {");
-            w.line("    return err");
+            w.line(&format!("    return within({at}, err)"));
             w.line("}");
             emit_decode(w, inner, "r", dst, at);
             w.dedent();
@@ -1494,8 +2023,7 @@ fn emit_checks(
             any = true;
             w.line(&format!("if !({check}) {{"));
             w.line(&format!(
-                "    return fmt.Errorf(\"%s: %s\", {}, {})",
-                go_str(at),
+                "    return within({at}, constraintErr(diagValue({x}), {}))",
                 go_str(&describe(c))
             ));
             w.line("}");
@@ -1572,7 +2100,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             continue;
         }
         let field = format!("v.{}", go_field_name(&f.name));
-        let at = format!("{name}.{}", f.name);
+        let at = member_step(s, f);
         if matches!(f.occurrence, Occurrence::Optional) {
             w.line(&format!("if {field} != nil {{"));
             w.indent();
@@ -1690,7 +2218,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
     // dgtlrift/cddlc#102), unless it has other entries.
     if s.rest.is_none() {
         let named: Vec<String> = s.fields.iter().map(|f| go_key(&f.key, opts)).collect();
-        w.line("for k := range m {");
+        w.line("for k, kr := range m {");
         w.indent();
         if !named.is_empty() {
             w.line("switch k {");
@@ -1699,8 +2227,8 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             w.line("}");
         }
         w.line(&format!(
-            "return fmt.Errorf(\"%s: unknown member %v\", {}, k)",
-            go_str(&name)
+            "return &DecodeError{{Path: \"$\" + pathSeg(k), Expected: {}, Found: diag(kr)}}",
+            go_str(&format!("no other members ({name})"))
         ));
         w.dedent();
         w.line("}");
@@ -1710,7 +2238,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
         let field = format!("out.{}", go_field_name(&f.name));
         let key = go_key(&f.key, opts);
         let key_text = go_str(&cddlc_codegen::field_key_json(&f.key));
-        let at = format!("{name}.{}", cddlc_codegen::field_key_json(&f.key));
+        let at = member_step(s, f);
         match &f.occurrence {
             Occurrence::Optional => {
                 let is_null = matches!(
@@ -1757,9 +2285,13 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
                 w.line(&format!("r, ok := m[{key}]"));
                 w.line("if !ok {");
                 w.line(&format!(
-                    "    return fmt.Errorf(\"%s: missing member %q\", {}, {key_text})",
-                    go_str(&name)
+                    "    return &DecodeError{{Path: \"$\", Expected: {}, Found: diag(whole)}}",
+                    go_str(&format!(
+                        "member '{}' ({name})",
+                        cddlc_codegen::field_key_json(&f.key)
+                    ))
                 ));
+                let _ = &key_text;
                 w.line("}");
                 emit_decode_member(w, &s.name, f, "r", &field, &at);
                 w.dedent();
@@ -1779,7 +2311,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             w.line("}");
         }
         w.line(&format!("var x {}", go_type(&r.val_ty)));
-        emit_decode(w, &r.val_ty, "r", "x", &format!("{name} value"));
+        emit_decode(w, &r.val_ty, "r", "x", "pathSeg(k)");
         w.line(&format!("if {field} == nil {{"));
         w.line(&format!(
             "    {field} = map[{}]{}{{}}",
@@ -1801,7 +2333,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             w.line("    return err");
             w.line("}");
             w.line(&format!("var kx {}", rest_key_go(r)));
-            emit_decode(w, &r.key_ty, "kr", "kx", &format!("{name} key"));
+            emit_decode(w, &r.key_ty, "kr", "kx", "pathSeg(k)");
             w.line(&format!("{field}[kx] = x"));
         }
         w.dedent();
@@ -1911,8 +2443,8 @@ fn emit_record_marshal(w: &mut IndentWriter, s: &StructDef, name: &str, opts: &C
         s.fields.len()
     ));
     w.line(&format!(
-        "    return fmt.Errorf(\"%s: expected {want} items, got %d\", {}, len(items))",
-        go_str(name)
+        "    return &DecodeError{{Path: \"$\", Expected: {}, Found: diag(r)}}",
+        go_str(&format!("{want} items ({name})"))
     ));
     w.line("}");
     w.line(&format!("var out {name}"));
@@ -1931,11 +2463,13 @@ fn emit_record_marshal(w: &mut IndentWriter, s: &StructDef, name: &str, opts: &C
     }
     for (i, f) in s.fields.iter().enumerate() {
         let field = format!("out.{}", go_field_name(&f.name));
-        let at = format!("{name}.{}", f.name);
         let item = match &before {
             Some(b) if b[i] > 0 => format!("items[{i}-shift({})]", required + b[i]),
             _ => format!("items[{i}]"),
         };
+        // Its index in the array, which optional members before it shift.
+        let index = &item["items[".len()..item.len() - 1];
+        let at = format!("fmt.Sprintf(\"[%d]\", {index})");
         if f.occurrence.is_required() {
             emit_decode_member(w, &s.name, f, &item, &field, &at);
         } else {
@@ -1972,18 +2506,19 @@ fn emit_go_repeat_check(
     ret: &str,
 ) {
     let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
-    let at = go_str(&format!("{name}.{}", f.name));
+    let _ = name;
+    let what = go_str(&f.name);
     if min > 0 {
         w.line(&format!("if {n} < {min} {{"));
         w.line(&format!(
-            "    return {ret}fmt.Errorf(\"%s: needs at least {min} items, got %d\", {at}, {n})"
+            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at least {min} items of \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
         ));
         w.line("}");
     }
     if let Some(max) = max {
         w.line(&format!("if {n} > {max} {{"));
         w.line(&format!(
-            "    return {ret}fmt.Errorf(\"%s: has more than {max} items, got %d\", {at}, {n})"
+            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at most {max} items of \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
         ));
         w.line("}");
     }
@@ -2059,8 +2594,8 @@ fn emit_record_marshal_repeated(
     w.line("}");
     w.line(&format!("if len(items) < {fixed} {{"));
     w.line(&format!(
-        "    return fmt.Errorf(\"%s: expected at least {fixed} items, got %d\", {}, len(items))",
-        go_str(name)
+        "    return &DecodeError{{Path: \"$\", Expected: {}, Found: diag(r)}}",
+        go_str(&format!("at least {fixed} items ({name})"))
     ));
     w.line("}");
     w.line(&format!("reps := len(items) - {fixed}"));
@@ -2068,13 +2603,18 @@ fn emit_record_marshal_repeated(
     w.line(&format!("var out {name}"));
     for (i, f) in s.fields.iter().enumerate() {
         let field = format!("out.{}", go_field_name(&f.name));
-        let at = format!("{name}.{}", f.name);
         if f.occurrence.is_repeated() {
             w.line(&format!("{field} = make([]{}, 0, reps)", go_type(&f.ty)));
             w.line("for k := 0; k < reps; k++ {");
             w.indent();
             w.line(&format!("var x {}", go_type(&f.ty)));
-            emit_decode(w, &f.ty, &format!("items[{i}+k]"), "x", &at);
+            emit_decode(
+                w,
+                &f.ty,
+                &format!("items[{i}+k]"),
+                "x",
+                &format!("fmt.Sprintf(\"[%d]\", {i}+k)"),
+            );
             w.line(&format!("{field} = append({field}, x)"));
             w.dedent();
             w.line("}");
@@ -2084,6 +2624,11 @@ fn emit_record_marshal_repeated(
             } else {
                 format!("items[{}+reps]", i - 1)
             };
+            // Its index in the array, past the repeated member's items.
+            let at = format!(
+                "fmt.Sprintf(\"[%d]\", {})",
+                &item["items[".len()..item.len() - 1]
+            );
             emit_decode_member(w, &s.name, f, &item, &field, &at);
         }
     }
@@ -2562,10 +3107,16 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
     w.line("    return err");
     w.line("}");
     w.line(&format!("out := make({name}, 0, len(items))"));
-    w.line("for _, r := range items {");
+    w.line("for i, r := range items {");
     w.indent();
     w.line(&format!("var x {elem}"));
-    emit_decode(w, &a.element, "r", "x", &format!("{name} item"));
+    // A repeated group's items are its members, inline: each group is at its
+    // first member's index, as the other languages count.
+    let step = match flat {
+        Some(n) => format!("fmt.Sprintf(\"[%d]\", i*{n})"),
+        None => "fmt.Sprintf(\"[%d]\", i)".to_owned(),
+    };
+    emit_decode(w, &a.element, "r", "x", &step);
     w.line("out = append(out, x)");
     w.dedent();
     w.line("}");
@@ -2634,7 +3185,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
     w.line("for k, r := range entries {");
     w.indent();
     w.line(&format!("var x {val}"));
-    emit_decode(w, &m.val_ty, "r", "x", &format!("{name} value"));
+    emit_decode(w, &m.val_ty, "r", "x", "pathSeg(k)");
     w.line("out[k] = x");
     w.dedent();
     w.line("}");
@@ -2664,7 +3215,7 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
     w.indent();
     if has_checks(&a.ty, &a.constraints) {
         w.line(&format!("x := {inner}(v)"));
-        emit_checks(w, &a.ty, &a.constraints, "x", &name);
+        emit_checks(w, &a.ty, &a.constraints, "x", "\"\"");
     }
     w.line("return nil");
     w.dedent();
@@ -2702,7 +3253,7 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
     w.indent();
     untag_input(w, tag, &name);
     w.line(&format!("var x {inner}"));
-    emit_decode(w, &a.ty, "r", "x", &name);
+    emit_decode(w, &a.ty, "r", "x", "\"\"");
     w.line(&format!("if err := {name}(x).Validate(); err != nil {{"));
     w.line("    return err");
     w.line("}");
@@ -3495,4 +4046,38 @@ fn go_invalid_value(constraints: &[Constraint], ty: &TypeRef) -> Option<String> 
 /// writes them, not as Rust's `\u{7}` (dgtlrift/cddlc#137).
 fn q_lit<S: AsRef<str> + ?Sized>(s: &S) -> String {
     cddlc_codegen::string_literal(s.as_ref(), cddlc_codegen::StringSyntax::Go)
+}
+
+/// A map key as a step of a path: `.name`, `["a b"]` or `[1]` (dgtlrift/cddlc#164).
+fn key_step(key: &cddlc_ir::FieldKey) -> String {
+    match key {
+        cddlc_ir::FieldKey::Text(t) => {
+            let name = t
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if name {
+                format!(".{t}")
+            } else {
+                format!("[{}]", cddlc_codegen::describe::json_quote(t))
+            }
+        }
+        cddlc_ir::FieldKey::Uint(n) => format!("[{n}]"),
+        cddlc_ir::FieldKey::Int(n) => format!("[{n}]"),
+        #[allow(unreachable_patterns)]
+        _ => String::new(),
+    }
+}
+
+/// A struct member's step, as a Go string literal: its key in a map, its
+/// position in a record.
+fn member_step(s: &StructDef, f: &cddlc_ir::FieldDef) -> String {
+    if s.encoding == cddlc_ir::StructEncoding::Array {
+        let i = s.fields.iter().position(|x| x.name == f.name).unwrap_or(0);
+        go_str(&format!("[{i}]"))
+    } else {
+        go_str(&key_step(&f.key))
+    }
 }

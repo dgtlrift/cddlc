@@ -409,15 +409,16 @@ fn open_cbor_decoder(w: &mut IndentWriter, name: &str, type_name: &str) {
         "export function {dname}(data: Uint8Array): {type_name} {{"
     ));
     w.indent();
-    w.line(&format!("return {from}(decodeCbor(data));"));
+    // A DecodeError says where and why (dgtlrift/cddlc#164).
+    w.line(&format!("return $decode(data, {from});"));
     w.dedent();
     w.line("}");
     w.blank();
     w.line(&format!(
-        "/** Converts an already-decoded CBOR value to a `{type_name}`. */"
+        "/** Converts an already-decoded CBOR value to a `{type_name}`; `at` is its path. */"
     ));
     w.line(&format!(
-        "export function {from}(raw: unknown): {type_name} {{"
+        "export function {from}(raw: unknown, at: string = \"$\"): {type_name} {{"
     ));
     w.indent();
 }
@@ -425,7 +426,10 @@ fn open_cbor_decoder(w: &mut IndentWriter, name: &str, type_name: &str) {
 /// The CBOR value under a type's own tag, or the value itself if it has none.
 fn untag_expr(tag: Option<cddlc_ir::CborTag>, type_name: &str) -> String {
     match tag {
-        Some(t) => format!("expectTag(raw, {}, {type_name:?})", t.0),
+        Some(t) => {
+            let _ = type_name;
+            format!("$tag(raw, {}, at)", t.0)
+        }
         None => "raw".into(),
     }
 }
@@ -583,6 +587,16 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
             w.line("  return cborgDecode(data, cborDecodeOptions(data));");
         }
         w.line("}");
+        w.blank();
+        // Type checks with paths, and the offset of the item a path names
+        // (dgtlrift/cddlc#164).
+        for line in CBOR_DECODE_HELPERS.lines() {
+            if line.is_empty() {
+                w.blank();
+            } else {
+                w.line(line);
+            }
+        }
     }
 
     if module_has_bool_literal(module) {
@@ -830,18 +844,32 @@ fn emit_record_codec(
         ));
     }
     w.line("if (!Array.isArray(rec)) {");
-    w.line(&format!(
-        "  throw new Error({:?});",
-        format!("{iname}: expected an array")
-    ));
+    if opts.is_json() {
+        w.line(&format!(
+            "  throw new Error({:?});",
+            format!("{iname}: expected an array")
+        ));
+    } else {
+        w.line(&format!(
+            "  throw new DecodeError(at, {}, $diag(rec));",
+            lit(&format!("an array ({iname})"))
+        ));
+    }
     w.line("}");
     w.line("const a = rec as unknown[];");
     w.line(&format!(
         "if (a.length < {required} || a.length > {total}) {{"
     ));
-    w.line(&format!(
-        "  throw new Error(`{iname}: expected {want} items, got ${{a.length}}`);"
-    ));
+    if opts.is_json() {
+        w.line(&format!(
+            "  throw new Error(`{iname}: expected {want} items, got ${{a.length}}`);"
+        ));
+    } else {
+        w.line(&format!(
+            "  throw new DecodeError(at, {}, $diag(rec));",
+            lit(&format!("{want} items ({iname})"))
+        ));
+    }
     w.line("}");
     for (i, f) in s.fields.iter().enumerate() {
         let prop = to_snake_case(&f.name);
@@ -854,15 +882,17 @@ fn emit_record_codec(
             }
             _ => format!("a[{i}]"),
         };
+        let item_at = at_index(&item);
         let conv = if opts.is_json() {
             ts_json_decode_expr(&f.ty, &item, &f.name, opts)
         } else {
-            ts_convert_expr(&f.ty, &item, opts)
+            ts_convert_expr(&f.ty, &item, &item_at, opts)
         };
         let conv = pin_bool_literal(f, conv);
         if f.occurrence.is_required() {
             w.line(&format!("const {local}: {ty} = {conv};"));
-            emit_ts_validation(w, &f.constraints, &local, &f.name, opts.is_json());
+            let at = (!opts.is_json()).then_some(item_at.as_str());
+            emit_ts_validation(w, &f.constraints, &local, &f.name, opts.is_json(), at);
         } else {
             let present = match &before {
                 Some(b) => format!("a.length > {}", required + b[i]),
@@ -896,6 +926,7 @@ fn emit_record_codec(
 /// (dgtlrift/cddlc#134).
 fn emit_ts_repeat_check(w: &mut IndentWriter, iname: &str, f: &cddlc_ir::FieldDef, n: &str) {
     let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
+    // `typeof DecodeError`: the CBOR decoders' error, where there is one.
     if min > 0 {
         w.line(&format!(
             "if ({n} < {min}) throw new Error({:?});",
@@ -986,16 +1017,30 @@ fn emit_record_codec_repeated(
         ));
     }
     w.line("if (!Array.isArray(rec)) {");
-    w.line(&format!(
-        "  throw new Error({:?});",
-        format!("{iname}: expected an array")
-    ));
+    if opts.is_json() {
+        w.line(&format!(
+            "  throw new Error({:?});",
+            format!("{iname}: expected an array")
+        ));
+    } else {
+        w.line(&format!(
+            "  throw new DecodeError(at, {}, $diag(rec));",
+            lit(&format!("an array ({iname})"))
+        ));
+    }
     w.line("}");
     w.line("const a = rec as unknown[];");
     w.line(&format!("if (a.length < {fixed}) {{"));
-    w.line(&format!(
-        "  throw new Error(`{iname}: expected at least {fixed} items, got ${{a.length}}`);"
-    ));
+    if opts.is_json() {
+        w.line(&format!(
+            "  throw new Error(`{iname}: expected at least {fixed} items, got ${{a.length}}`);"
+        ));
+    } else {
+        w.line(&format!(
+            "  throw new DecodeError(at, {}, $diag(rec));",
+            lit(&format!("at least {fixed} items ({iname})"))
+        ));
+    }
     w.line("}");
     w.line(&format!("const reps = a.length - {fixed};"));
     emit_ts_repeat_check(w, iname, rf, "reps");
@@ -1003,24 +1048,26 @@ fn emit_record_codec_repeated(
         let prop = to_snake_case(&f.name);
         let local = field_local(&prop);
         let ty = ts_struct_field_type(f, opts);
-        let conv_of = |item: &str| {
+        let conv_of = |item: &str, at: &str| {
             if opts.is_json() {
                 ts_json_decode_expr(&f.ty, item, &f.name, opts)
             } else {
-                ts_convert_expr(&f.ty, item, opts)
+                ts_convert_expr(&f.ty, item, at, opts)
             }
         };
         if f.occurrence.is_repeated() {
+            let x_at = format!("at + \"[\" + ({i} + k) + \"]\"");
             w.line(&format!(
-                "const {local}: {ty} = a.slice({i}, {i} + reps).map((x) => {});",
-                conv_of("x")
+                "const {local}: {ty} = a.slice({i}, {i} + reps).map((x, k) => {});",
+                conv_of("x", &x_at)
             ));
             if !f.constraints.is_empty() {
-                w.line(&format!("for (const x of {local}) {{"));
+                w.line(&format!("{local}.forEach((x, k) => {{"));
                 w.indent();
-                emit_ts_validation(w, &f.constraints, "x", &f.name, opts.is_json());
+                let at = (!opts.is_json()).then_some(x_at.as_str());
+                emit_ts_validation(w, &f.constraints, "x", &f.name, opts.is_json(), at);
                 w.dedent();
-                w.line("}");
+                w.line("});");
             }
         } else {
             let item = if i < ri {
@@ -1028,9 +1075,11 @@ fn emit_record_codec_repeated(
             } else {
                 format!("a[{} + reps]", i - 1)
             };
-            let conv = pin_bool_literal(f, conv_of(&item));
+            let item_at = at_index(&item);
+            let conv = pin_bool_literal(f, conv_of(&item, &item_at));
             w.line(&format!("const {local}: {ty} = {conv};"));
-            emit_ts_validation(w, &f.constraints, &local, &f.name, opts.is_json());
+            let at = (!opts.is_json()).then_some(item_at.as_str());
+            emit_ts_validation(w, &f.constraints, &local, &f.name, opts.is_json(), at);
         }
     }
     w.line("return {");
@@ -1262,7 +1311,7 @@ fn emit_struct_decode_json(
                     ts_json_decode_expr(&f.ty, &format!("m[{key:?}]"), key, opts),
                 );
                 w.line(&format!("const {local}: {ty} = {conv};"));
-                emit_ts_validation(w, &f.constraints, &local, key, opts.is_json());
+                emit_ts_validation(w, &f.constraints, &local, key, opts.is_json(), None);
             }
         }
     }
@@ -1308,12 +1357,7 @@ fn emit_struct_decode_cbor(
         untag_expr(s.tagged, iname)
     ));
 
-    w.line("if (typeof map !== 'object' || map === null || Array.isArray(map)) {");
-    w.indent();
-    w.line("throw new Error('Expected CBOR map');");
-    w.dedent();
-    w.line("}");
-    w.line("const m = map as Record<string, unknown>;");
+    w.line(&format!("const m = $map(map, at, {});", lit(iname)));
     // A map has only the members its schema gives it (RFC 8610 §3.5;
     // dgtlrift/cddlc#102), unless it has other entries.
     if s.rest.is_none() {
@@ -1323,8 +1367,9 @@ fn emit_struct_decode_cbor(
             .map(|f| format!("{:?}", cddlc_codegen::field_key_json(&f.key)))
             .collect();
         w.line(&format!(
-            "for (const key of Object.keys(m)) if (![{}].includes(key)) throw new Error(`{iname}: unknown member ${{key}}`);",
-            named.join(", ")
+            "for (const key of Object.keys(m)) if (![{}].includes(key)) throw new DecodeError(at + $seg(key), {}, $diag(m[key]));",
+            named.join(", "),
+            lit(&format!("no other members ({iname})"))
         ));
     }
     w.blank();
@@ -1342,11 +1387,21 @@ fn emit_struct_decode_cbor(
                     optional_present(&f.ty)
                 ));
                 w.indent();
-                let conv =
-                    pin_bool_literal(f, ts_convert_expr(&f.ty, &format!("m[{:?}]", key), opts));
+                let f_at = at_key("at", &f.key);
+                let conv = pin_bool_literal(
+                    f,
+                    ts_convert_expr(&f.ty, &format!("m[{:?}]", key), &f_at, opts),
+                );
                 w.line(&format!("? {conv}"));
                 w.line(": undefined;");
                 w.dedent();
+                if !f.constraints.is_empty() {
+                    w.line(&format!("if ({local} !== undefined) {{"));
+                    w.indent();
+                    emit_ts_validation(w, &f.constraints, &local, key, false, Some(&f_at));
+                    w.dedent();
+                    w.line("}");
+                }
             }
             _ => {
                 let missing = if may_hold_null(&f.ty) {
@@ -1355,13 +1410,17 @@ fn emit_struct_decode_cbor(
                     "== null"
                 };
                 w.line(&format!(
-                    "if (m[{:?}] {missing}) throw new Error('Missing field {key}');",
-                    key
+                    "if (m[{:?}] {missing}) throw new DecodeError(at, {}, $diag(m));",
+                    key,
+                    lit(&format!("member '{key}' ({iname})"))
                 ));
-                let conv =
-                    pin_bool_literal(f, ts_convert_expr(&f.ty, &format!("m[{:?}]", key), opts));
+                let f_at = at_key("at", &f.key);
+                let conv = pin_bool_literal(
+                    f,
+                    ts_convert_expr(&f.ty, &format!("m[{:?}]", key), &f_at, opts),
+                );
                 w.line(&format!("const {local}: {ty} = {conv};"));
-                emit_ts_validation(w, &f.constraints, &local, key, opts.is_json());
+                emit_ts_validation(w, &f.constraints, &local, key, false, Some(&f_at));
             }
         }
     }
@@ -1373,7 +1432,7 @@ fn emit_struct_decode_cbor(
             .iter()
             .map(|f| format!("{:?}", cddlc_codegen::field_key_json(&f.key)))
             .collect();
-        let val = ts_convert_expr(&r.val_ty, "value", opts);
+        let val = ts_convert_expr(&r.val_ty, "value", "at + $seg(key)", opts);
         w.line(&format!(
             "const rest = new Map(Object.entries(m).filter(([key]) => ![{}].includes(key)).map(([key, value]) => [key, {val}] as const));",
             named.join(", ")
@@ -1394,6 +1453,227 @@ fn emit_struct_decode_cbor(
     w.dedent();
     w.line("}");
 }
+
+/// CBOR decoders' type checks (dgtlrift/cddlc#164): each returns the value
+/// with its type, or throws a `DecodeError` saying where (`at`, a path from
+/// the root), what was expected and what was found; `decodeX` adds the byte
+/// offset, found by walking the input along the path, as Python's does.
+const CBOR_DECODE_HELPERS: &str = r#"/**
+ * Why a value didn't decode: where (`path` from the root, `$.steps[1].ok`;
+ * `offset`, the item's byte offset), the item `found` there (diagnostic
+ * notation) and what was `expected`. `constraint`: the item was the right
+ * type but broke a control (`.le`, `.size`, ...). `attempts`: for a choice,
+ * why each alternative didn't decode.
+ */
+export class DecodeError extends Error {
+  offset: number | undefined = undefined;
+  constructor(
+    readonly path: string,
+    readonly expected: string,
+    readonly found?: string,
+    readonly constraint: boolean = false,
+    readonly attempts: string[] = [],
+  ) {
+    super(`${path}: ${constraint ? expected : "expected " + expected}${found !== undefined ? ", found " + found : ""}`);
+    this.name = "DecodeError";
+  }
+}
+
+/** A short diagnostic notation (RFC 8949 section 8) of a decoded item. */
+function $diag(v: unknown): string {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "bigint") return v.toString();
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return "nan";
+    if (!Number.isFinite(v)) return v > 0 ? "inf" : "-inf";
+    return String(v);
+  }
+  if (typeof v === "string") {
+    const q = [...v].slice(0, 32).join("").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return [...v].length > 32 ? `"${q}..."` : `"${q}"`;
+  }
+  if (v instanceof Uint8Array) {
+    const hex = Array.from(v.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+    return v.length > 16 ? `h'${hex}...'` : `h'${hex}'`;
+  }
+  if (v instanceof CborTagged) return `${v.tag}(${$diag(v.value)})`;
+  if (Array.isArray(v)) return `array(${v.length})`;
+  if (v instanceof Map) return `map(${v.size})`;
+  if (typeof v === "object") return `map(${Object.keys(v as object).length})`;
+  return typeof v;
+}
+
+/** A map key as a step of a path: `.name`, `[1]` or `["a b"]`. */
+function $seg(k: unknown): string {
+  if (typeof k === "string") return /^[A-Za-z_][A-Za-z0-9_-]*$/.test(k) ? "." + k : "[" + JSON.stringify(k) + "]";
+  if (typeof k === "number" || typeof k === "bigint") return `[${k}]`;
+  return "[" + $diag(k) + "]";
+}
+
+function $uint(v: unknown, at: string): bigint {
+  if (typeof v === "bigint" && v >= 0n) return v;
+  if (typeof v === "number" && Number.isInteger(v) && v >= 0) return BigInt(v);
+  throw new DecodeError(at, "an unsigned integer", $diag(v));
+}
+
+function $int(v: unknown, at: string): bigint {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isInteger(v)) return BigInt(v);
+  throw new DecodeError(at, "an integer", $diag(v));
+}
+
+function $float(v: unknown, at: string): number {
+  if (typeof v === "number") return v;
+  if (typeof v === "bigint") return Number(v);
+  throw new DecodeError(at, "a number", $diag(v));
+}
+
+function $text(v: unknown, at: string): string {
+  if (typeof v === "string") return v;
+  throw new DecodeError(at, "text", $diag(v));
+}
+
+function $bytes(v: unknown, at: string): Uint8Array {
+  if (v instanceof Uint8Array) return v;
+  throw new DecodeError(at, "a byte string", $diag(v));
+}
+
+function $bool(v: unknown, at: string): boolean {
+  if (typeof v === "boolean") return v;
+  throw new DecodeError(at, "a bool", $diag(v));
+}
+
+function $null(v: unknown, at: string): null {
+  if (v === null || v === undefined) return null;
+  throw new DecodeError(at, "null", $diag(v));
+}
+
+function $tag(v: unknown, tag: number, at: string): unknown {
+  if (v instanceof CborTagged && v.tag === tag) return v.value;
+  throw new DecodeError(at, `CBOR tag ${tag}`, $diag(v));
+}
+
+function $map(v: unknown, at: string, what: string): Record<string, unknown> {
+  if (typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof Uint8Array) && !(v instanceof CborTagged)) {
+    return v as Record<string, unknown>;
+  }
+  throw new DecodeError(at, `a map (${what})`, $diag(v));
+}
+
+function $array(v: unknown, at: string, what: string): unknown[] {
+  if (Array.isArray(v)) return v;
+  throw new DecodeError(at, `an array (${what})`, $diag(v));
+}
+
+/** A choice: the first alternative `v` decodes as, in order; why each didn't, otherwise. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function $choice(v: unknown, at: string, choice: string, alts: [string, () => unknown][]): any {
+  const attempts: string[] = [];
+  for (const [name, decode] of alts) {
+    try {
+      return decode();
+    } catch (e) {
+      attempts.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  throw new DecodeError(at, `one of ${choice}`, $diag(v), false, attempts);
+}
+
+/** A control broken: the value was the right type, but not one the schema allows. */
+function $constraint(at: string, msg: string, v: unknown): DecodeError {
+  return new DecodeError(at, msg, $diag(v), true);
+}
+
+/** A CBOR item's major type, argument (-1: indefinite length) and the offset after its head. */
+function $head(d: Uint8Array, pos: number): [number, number, number] {
+  const ib = d[pos];
+  if (ib === undefined) throw new Error("truncated");
+  const info = ib & 31;
+  if (info < 24) return [ib >> 5, info, pos + 1];
+  if (info === 31) return [ib >> 5, -1, pos + 1];
+  const n = 1 << (info - 24);
+  let arg = 0;
+  for (let i = 1; i <= n; i++) arg = arg * 256 + (d[pos + i] ?? 0);
+  return [ib >> 5, arg, pos + 1 + n];
+}
+
+/** The offset after the CBOR item at `pos`. */
+function $skip(d: Uint8Array, pos: number): number {
+  const [major, arg, p0] = $head(d, pos);
+  let p = p0;
+  if (major === 6) return $skip(d, p);
+  if (arg < 0 && major >= 2 && major <= 5) {
+    while (d[p] !== 0xff) p = $skip(d, p);
+    return p + 1;
+  }
+  if (major === 2 || major === 3) return p + arg;
+  const n = major === 4 ? arg : major === 5 ? arg * 2 : 0;
+  for (let i = 0; i < n; i++) p = $skip(d, p);
+  return p;
+}
+
+/** The byte offset of the item at `path` (`$.steps[1].ok`) in `data`: in a map,
+ *  `.name` and `[1]` are keys; in an array, `[1]` is an index. */
+function $offset(data: Uint8Array, path: string): number | undefined {
+  try {
+    let pos = 0;
+    const re = /\.([A-Za-z_][A-Za-z0-9_-]*)|\[(-?[0-9]+)\]|\[("(?:[^"\\]|\\.)*")\]/g;
+    re.lastIndex = 1;
+    for (let m = re.exec(path); m !== null; m = re.exec(path)) {
+      let [major, arg, inner] = $head(data, pos);
+      while (major === 6) [major, arg, inner] = $head(data, inner);
+      const want: unknown = m[1] ?? (m[2] !== undefined ? BigInt(m[2]) : JSON.parse(m[3]!));
+      if (major === 4 && m[2] !== undefined) {
+        for (let i = 0; i < Number(m[2]); i++) inner = $skip(data, inner);
+        pos = inner;
+      } else if (major === 5) {
+        let found = false;
+        for (let n = 0; arg < 0 ? data[inner] !== 0xff : n < arg; n++) {
+          const end = $skip(data, inner);
+          const key = cborgDecode(data.subarray(inner, end));
+          const same = typeof want === "bigint" ? (typeof key === "number" || typeof key === "bigint") && BigInt(key) === want : key === want;
+          if (same) {
+            pos = end;
+            found = true;
+            break;
+          }
+          inner = $skip(data, end);
+        }
+        if (!found) return undefined;
+      } else {
+        return undefined;
+      }
+    }
+    return pos;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Decodes `data` with `from`, the error (if any) given its byte offset. */
+function $decode<T>(data: Uint8Array, from: (raw: unknown, at: string) => T): T {
+  let raw: unknown;
+  try {
+    raw = decodeCbor(data);
+  } catch (e) {
+    throw new DecodeError("$", "well-formed CBOR", e instanceof Error ? e.message : String(e));
+  }
+  try {
+    return from(raw, "$");
+  } catch (e) {
+    if (e instanceof DecodeError) {
+      e.offset = $offset(data, e.path);
+      throw e;
+    }
+    if (e instanceof ValidationError) {
+      const d = new DecodeError("$", e.message, undefined, true);
+      d.offset = 0;
+      throw d;
+    }
+    throw e;
+  }
+}"#;
 
 /// base64url encode and decode, without padding, in plain TypeScript.
 const BASE64URL_HELPERS: &str = r#"const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -1736,8 +2016,12 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
                 to_pascal_case(&v.name)
             )),
             None if any => {}
-            None => w.line(&format!(
+            None if opts.is_json() => w.line(&format!(
                 "default: throw new Error(`Unknown {type_name} variant: ${{inner}}`);"
+            )),
+            None => w.line(&format!(
+                "default: throw new DecodeError(at, {}, $diag(inner));",
+                lit(&format!("one of {type_name}'s alternatives"))
             )),
         }
         w.dedent();
@@ -1845,17 +2129,25 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     if !named.is_empty() && opts.is_json() {
         w.line("const bytes = new TextEncoder().encode(JSON.stringify(inner));");
     }
+    if !opts.is_json() {
+        // Why each alternative didn't decode, for the error (dgtlrift/cddlc#164).
+        w.line("const attempts: string[] = [];");
+    }
     for v in named {
         let TypeRef::Named(n) = &v.ty else {
             unreachable!()
         };
         let vname = to_pascal_case(&v.name);
-        let value = if opts.is_json() {
-            format!("{}(bytes)", decode_fn_name(n))
+        if opts.is_json() {
+            let value = format!("{}(bytes)", decode_fn_name(n));
+            w.line(&format!("try {{ return {{ kind: {vname:?}, value: {value} }}; }} catch {{ /* next variant */ }}"));
         } else {
-            format!("{}(inner)", from_cbor_fn_name(n))
-        };
-        w.line(&format!("try {{ return {{ kind: {vname:?}, value: {value} }}; }} catch {{ /* next variant */ }}"));
+            let value = format!("{}(inner, at)", from_cbor_fn_name(n));
+            w.line(&format!(
+                "try {{ return {{ kind: {vname:?}, value: {value} }}; }} catch (e) {{ attempts.push({} + (e instanceof Error ? e.message : String(e))); }}",
+                lit(&format!("{}: ", cddlc_codegen::cddl_type_text(&v.ty)))
+            ));
+        }
     }
 
     // An `any` variant takes what the others don't (dgtlrift/cddlc#178).
@@ -1868,7 +2160,11 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
             "return {{ kind: {:?}, value: inner }};",
             to_pascal_case(&v.name)
         )),
-        None => w.line(&format!("throw new Error(`Cannot decode {type_name}`);")),
+        None if opts.is_json() => w.line(&format!("throw new Error(`Cannot decode {type_name}`);")),
+        None => w.line(&format!(
+            "throw new DecodeError(at, {}, $diag(inner), false, attempts);",
+            lit(&format!("one of {type_name}'s alternatives"))
+        )),
     }
     w.dedent();
     w.line("}");
@@ -1999,11 +2295,25 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
             "const arr: unknown = {};",
             untag_expr(a.tagged, &type_name)
         ));
-        w.line("if (!Array.isArray(arr)) throw new Error('Expected CBOR array');");
-        emit_flat_chunks(w, flat, &type_name);
-        let conv = ts_convert_expr(&a.element, "item", opts);
         w.line(&format!(
-            "return (items as unknown[]).map(item => {conv}) as {type_name};"
+            "if (!Array.isArray(arr)) throw new DecodeError(at, {}, $diag(arr));",
+            lit(&format!("an array ({type_name})"))
+        ));
+        emit_flat_chunks(w, flat, &type_name);
+        // A repeated group's items are its members, inline: each group is at
+        // its first member's index, as the other languages count.
+        let index = match flat {
+            Some(n) => format!("i * {n}"),
+            None => "i".to_owned(),
+        };
+        let conv = ts_convert_expr(
+            &a.element,
+            "item",
+            &format!("at + \"[\" + ({index}) + \"]\""),
+            opts,
+        );
+        w.line(&format!(
+            "return (items as unknown[]).map((item, i) => {conv}) as {type_name};"
         ));
     }
     w.dedent();
@@ -2100,10 +2410,11 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
             untag_expr(m.tagged, &type_name)
         ));
         w.line(&format!(
-            "if ({is_object}) throw new Error('{type_name}: expected a CBOR map');"
+            "if ({is_object}) throw new DecodeError(at, {}, $diag(obj));",
+            lit(&format!("a map ({type_name})"))
         ));
-        let key = ts_convert_expr(&m.key_ty, "key", opts);
-        let val = ts_convert_expr(&m.val_ty, "value", opts);
+        let key = ts_convert_expr(&m.key_ty, "key", "at + $seg(key)", opts);
+        let val = ts_convert_expr(&m.val_ty, "value", "at + $seg(key)", opts);
         w.line(&format!(
             "return new Map(Object.entries(obj as Record<string, unknown>).map(([key, value]) => [{key}, {val}]));"
         ));
@@ -2160,7 +2471,7 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
             w.line(&format!("return {conv};"));
         } else {
             open_cbor_decoder(w, &a.name, &type_name);
-            let conv = ts_convert_expr(&a.ty, "raw", opts);
+            let conv = ts_convert_expr(&a.ty, "raw", "at", opts);
             w.line(&format!("return {conv};"));
         }
         w.dedent();
@@ -2225,8 +2536,18 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
         w.line(&format!("const val = {conv};"));
     } else {
         open_cbor_decoder(w, &a.name, &type_name);
-        let conv = ts_convert_expr(&a.ty, &untag_expr(a.tagged, &type_name), opts);
+        let conv = ts_convert_expr(&a.ty, &untag_expr(a.tagged, &type_name), "at", opts);
         w.line(&format!("const val = {conv};"));
+        // A broken control is a DecodeError at the alias's path (dgtlrift/cddlc#164).
+        w.line("try {");
+        w.line(&format!("  return validate{type_name}(val);"));
+        w.line("} catch (e) {");
+        w.line("  if (e instanceof ValidationError) throw $constraint(at, e.message, val);");
+        w.line("  throw e;");
+        w.line("}");
+        w.dedent();
+        w.line("}");
+        return;
     }
     w.line(&format!("return validate{type_name}(val);"));
     w.dedent();
@@ -2425,41 +2746,87 @@ fn ts_encode_call(p: &Primitive, expr: &str) -> String {
 
 // ── CBOR Convert/decode helpers ───────────────────────────────────────────────
 
+/// Checks of `expr` against `constraints`: in a CBOR decoder (`at`, its path),
+/// a `DecodeError` (dgtlrift/cddlc#164); otherwise a `ValidationError`.
 fn emit_ts_validation(
     w: &mut IndentWriter,
     constraints: &[Constraint],
     expr: &str,
     field_name: &str,
     json: bool,
+    at: Option<&str>,
 ) {
     for c in constraints {
         if let Some(check) = ts_constraint_check(c, expr, json) {
             let msg = ts_constraint_description(c, json);
-            w.line(&format!(
-                "if (!({check})) throw new ValidationError({field_name:?}, {msg:?});"
-            ));
+            match at {
+                Some(at) => w.line(&format!(
+                    "if (!({check})) throw $constraint({at}, {}, {expr});",
+                    lit(&msg)
+                )),
+                None => w.line(&format!(
+                    "if (!({check})) throw new ValidationError({field_name:?}, {msg:?});"
+                )),
+            }
         }
     }
 }
 
-fn ts_convert_expr(ty: &TypeRef, raw_expr: &str, opts: &CodegenOptions) -> String {
+/// A TypeScript expression of the path of array item `item` (`a[EXPR]`): `at`
+/// and its index.
+fn at_index(item: &str) -> String {
+    let index = item
+        .strip_prefix("a[")
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or("0");
+    format!("at + \"[\" + ({index}) + \"]\"")
+}
+
+/// A TypeScript expression converting the decoded CBOR value `raw_expr` to
+/// `ty`, its type checked; `at` is a TypeScript expression of its path, which
+/// an error gives (dgtlrift/cddlc#164).
+fn ts_convert_expr(ty: &TypeRef, raw_expr: &str, at: &str, opts: &CodegenOptions) -> String {
     match ty {
-        TypeRef::Primitive(p) => ts_convert_primitive(p, raw_expr),
-        TypeRef::Named(n) => format!("{}({raw_expr})", from_cbor_fn_name(n)),
+        TypeRef::Primitive(p) => ts_convert_primitive(p, raw_expr, at),
+        TypeRef::Named(n) => format!("{}({raw_expr}, {at})", from_cbor_fn_name(n)),
         TypeRef::Tagged(tag, inner) => {
-            let untagged = format!("expectTag({raw_expr}, {}, 'tagged value')", tag.0);
-            ts_convert_expr(inner, &untagged, opts)
+            let untagged = format!("$tag({raw_expr}, {}, {at})", tag.0);
+            ts_convert_expr(inner, &untagged, at, opts)
         }
         TypeRef::Choice(cs) if cs.iter().all(|c| matches!(c, TypeRef::Primitive(_))) => {
-            let alts: Vec<String> = cs.iter().map(|c| ts_convert_expr(c, "_c", opts)).collect();
-            choice_expr(raw_expr, &alts, "choice")
+            let alts: Vec<String> = cs
+                .iter()
+                .map(|c| {
+                    format!(
+                        "[{}, () => {}]",
+                        lit(&cddlc_codegen::cddl_type_text(c)),
+                        ts_convert_expr(c, "_c", at, opts)
+                    )
+                })
+                .collect();
+            format!(
+                "((_c: unknown) => $choice(_c, {at}, {}, [{}]))({raw_expr})",
+                lit(&cddlc_codegen::cddl_type_text(ty)),
+                alts.join(", ")
+            )
         }
         TypeRef::Choice(cs) if or_null(cs).is_some() => format!(
             "({raw_expr} === null ? null : {})",
-            ts_convert_expr(or_null(cs).unwrap(), raw_expr, opts)
+            ts_convert_expr(or_null(cs).unwrap(), raw_expr, at, opts)
         ),
         TypeRef::Choice(_) => format!("{raw_expr} as unknown"),
     }
+}
+
+/// `s` as a JavaScript string literal.
+fn lit(s: &str) -> String {
+    cddlc_codegen::string_literal(s, cddlc_codegen::StringSyntax::JavaScript)
+}
+
+/// A TypeScript expression of the path `at` (an expression) with the step of
+/// map key `key` after it.
+fn at_key(at: &str, key: &cddlc_ir::FieldKey) -> String {
+    format!("{at} + {}", lit(&cddlc_codegen::path_step(key, false)))
 }
 
 /// A choice of primitives read from `raw_expr`: the first alternative whose
@@ -2475,16 +2842,18 @@ fn choice_expr(raw_expr: &str, alts: &[String], at: &str) -> String {
     )
 }
 
-fn ts_convert_primitive(p: &Primitive, expr: &str) -> String {
+fn ts_convert_primitive(p: &Primitive, expr: &str, at: &str) -> String {
     match p {
-        Primitive::Uint | Primitive::Int => format!("BigInt({expr} as string | number | bigint)"),
-        Primitive::Bool => format!("Boolean({expr})"),
-        Primitive::Float16 | Primitive::Float32 => format!("Number({expr}) as number"),
-        Primitive::Float64 | Primitive::Float => format!("Number({expr}) as number"),
-        Primitive::Tstr => format!("String({expr})"),
-        Primitive::Bstr => format!("{expr} as Uint8Array"),
+        Primitive::Uint => format!("$uint({expr}, {at})"),
+        Primitive::Int => format!("$int({expr}, {at})"),
+        Primitive::Bool => format!("$bool({expr}, {at})"),
+        Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float => {
+            format!("$float({expr}, {at})")
+        }
+        Primitive::Tstr => format!("$text({expr}, {at})"),
+        Primitive::Bstr => format!("$bytes({expr}, {at})"),
         Primitive::Any => expr.to_owned(),
-        Primitive::Null | Primitive::Undefined => "null".into(),
+        Primitive::Null | Primitive::Undefined => format!("$null({expr}, {at})"),
     }
 }
 

@@ -968,10 +968,18 @@ inline std::string path_text(const std::vector<Step> &steps) {
         if (ident) {
             p += "." + std::string(s.key);
         } else {
+            // A JSON string: `"`, `\` and control characters escaped (dgtlrift/cddlc#164).
             p += "[\"";
             for (char c : s.key) {
-                if (c == '"' || c == '\\') p += '\\';
-                p += c;
+                unsigned char u = static_cast<unsigned char>(c);
+                if (c == '"' || c == '\\') { p += '\\'; p += c; }
+                else if (c == '\n') p += "\\n";
+                else if (c == '\r') p += "\\r";
+                else if (c == '\t') p += "\\t";
+                else if (c == '\b') p += "\\b";
+                else if (c == '\f') p += "\\f";
+                else if (u < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", u); p += b; }
+                else p += c;
             }
             p += "\"]";
         }

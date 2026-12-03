@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interop matrix of the reference applications (dgtlrift/cddlc#163, #164).
 
-    scripts/refapp-matrix.py SCHEMA.cddl [--langs cpp,csharp,python,php,go,java] [--work DIR]
+    scripts/refapp-matrix.py SCHEMA.cddl [--langs cpp,csharp,python,php,go,java,nodejs] [--work DIR]
 
 For each language: generates the library and its reference application
 (`cddlc generate --interop`), and builds the application. Then, for each type
@@ -99,7 +99,9 @@ def loads(data):
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    # An application's output that isn't UTF-8 (a message quoting the bytes it
+    # read) is reported, not a crash of the script.
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw)
 
 
 def build(lang, schema, work, cddlc, python, include_dirs=()):
@@ -148,6 +150,14 @@ def build(lang, schema, work, cddlc, python, include_dirs=()):
             if r.returncode:
                 raise SystemExit(f"go: {' '.join(step)} failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
         return [str(pkg / "refapp")], None
+    if lang == "nodejs":
+        # A module in the generated package, built with it (dgtlrift/cddlc#164).
+        shutil.copy(app / "refapp.ts", pkg / "src" / "refapp.ts")
+        for step in (["npm", "install", "--no-audit", "--no-fund", "--prefer-offline", "-q"], ["npx", "tsc"]):
+            r = run(step, cwd=pkg)
+            if r.returncode:
+                raise SystemExit(f"nodejs: {' '.join(step)} failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
+        return ["node", str(pkg / "dist" / "src" / "refapp.js")], None
     if lang == "java":
         # A class in the generated package, run with the library's classpath.
         src = app / "RefApp.java"
@@ -216,7 +226,7 @@ def classify(report, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="cpp,csharp,python,php,go,java")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs")
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))

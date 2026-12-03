@@ -213,7 +213,8 @@ final class R
         if (preg_match('/\A[A-Za-z_][A-Za-z0-9_-]*\z/', $k) === 1) {
             return '.' . $k;
         }
-        return '["' . addcslashes($k, '"\\') . '"]';
+        // A JSON string: `"`, `\` and control characters escaped (dgtlrift/cddlc#164).
+        return '[' . json_encode($k, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . ']';
     }
 
     private static ?\WeakMap $offsets = null;
@@ -587,7 +588,7 @@ final class R
                     return null;
                 }
             } else {
-                $key = $step[1] !== '' ? $step[1] : stripcslashes($step[2]);
+                $key = $step[1] !== '' ? $step[1] : json_decode('"' . $step[2] . '"');
                 $item = $item->k === 'map' ? self::entry($item, static fn (Item $k) => $k->k === 'text' && $k->v === $key) : null;
             }
             if ($item === null) {

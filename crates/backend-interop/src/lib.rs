@@ -177,6 +177,9 @@ pub fn generate(
     if langs.go {
         files.push(refapp::go_file(module, &dir, opts));
     }
+    if langs.nodejs && !opts.is_json() {
+        files.push(refapp::node_file(module, &dir, opts));
+    }
     if langs.java {
         files.push(refapp::java_file(module, &dir, opts));
     }
