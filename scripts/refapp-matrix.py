@@ -40,10 +40,11 @@ ROOT = Path(__file__).resolve().parent.parent
 _CBOR2_CHECK = "import cbor2; cbor2.loads(b'\\xa0', semantic_decoders={})"
 
 
-def ensure_cbor2(argv):
+def ensure_cbor2(argv, python=None):
     """cbor2 >= 6 (the Python backend's runtime), which these scripts use to
-    compare values. Without it here, the script runs again under CDDLC_PYTHON
-    if that Python has it; otherwise it says how to install it and exits 2."""
+    compare values. Without it here, the script runs again under `python`
+    (its --python) or CDDLC_PYTHON, the first that has it; otherwise it says
+    how to install it and exits 2."""
     if cbor2 is not None:
         try:
             cbor2.loads(b"\xa0", semantic_decoders={})
@@ -52,17 +53,18 @@ def ensure_cbor2(argv):
             pass
     # Not resolved: a virtual environment's python is a link to the system's,
     # with its own packages. The marker stops a second switch.
-    other = os.environ.get("CDDLC_PYTHON")
-    if other and shutil.which(other) and not os.environ.get("CDDLC_SCRIPT_SWITCHED"):
-        if subprocess.run([other, "-c", _CBOR2_CHECK], capture_output=True).returncode == 0:
-            os.environ["CDDLC_SCRIPT_SWITCHED"] = "1"
-            os.execv(shutil.which(other), [other] + argv)
+    for other in (python, os.environ.get("CDDLC_PYTHON")):
+        if other and shutil.which(other) and not os.environ.get("CDDLC_SCRIPT_SWITCHED"):
+            if subprocess.run([other, "-c", _CBOR2_CHECK], capture_output=True).returncode == 0:
+                os.environ["CDDLC_SCRIPT_SWITCHED"] = "1"
+                os.execv(shutil.which(other), [other] + argv)
     have = "an older cbor2" if cbor2 is not None else "no cbor2"
     print(f"""{Path(argv[0]).name}: needs the Python package cbor2>=6.0, and {sys.executable} has {have}.
 Install it, in a virtual environment for example:
     python3 -m venv ~/.venvs/cddlc && ~/.venvs/cddlc/bin/pip install 'cbor2>=6.0' pytest
     export CDDLC_PYTHON=~/.venvs/cddlc/bin/python
-then run the script again: with CDDLC_PYTHON set, it uses that Python.""", file=sys.stderr)
+then run the script again with --python ~/.venvs/cddlc/bin/python, or with
+CDDLC_PYTHON set: it uses that Python.""", file=sys.stderr)
     sys.exit(2)
 
 
@@ -234,7 +236,7 @@ def main():
         p.print_help()
         return 2
     a = p.parse_args()
-    ensure_cbor2(sys.argv)
+    ensure_cbor2(sys.argv, a.python)
     langs = ensure_tools(a.cddlc, [l for l in a.langs.split(",") if l], a.python)
     if not langs:
         return 2
