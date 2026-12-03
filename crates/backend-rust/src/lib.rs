@@ -461,6 +461,11 @@ impl Backend for RustBackend {
                     path: format!("{}/tests/roundtrip.rs", crate_name),
                     content: tests_src,
                 },
+                // Generated code: `cargo fmt` leaves it as cddlc writes it.
+                cddlc_codegen::GeneratedFile {
+                    path: format!("{}/rustfmt.toml", crate_name),
+                    content: cddlc_codegen::RUSTFMT_TOML.to_owned(),
+                },
             ],
         })
     }

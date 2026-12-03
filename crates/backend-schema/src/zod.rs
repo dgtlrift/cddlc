@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! <module>-zod/
-//!   package.json, tsconfig.json
+//!   package.json, tsconfig.json, .prettierignore
 //!   src/<module>.ts          ← export const SensorReading = z.object({...}).strict()
 //!   tests/samples.test.ts    ← sample values from cddlc parse; node --test
 //! ```
@@ -62,6 +62,11 @@ impl Backend for ZodBackend {
                 GeneratedFile {
                     path: format!("{dir}/tests/samples.test.ts"),
                     content: emit_tests(&cx, &file, opts),
+                },
+                // Generated code: prettier, run in the package, leaves it as is.
+                GeneratedFile {
+                    path: format!("{dir}/.prettierignore"),
+                    content: cddlc_codegen::PRETTIER_IGNORE.to_owned(),
                 },
             ],
         })

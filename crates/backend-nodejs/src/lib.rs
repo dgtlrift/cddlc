@@ -162,6 +162,11 @@ impl Backend for NodeJsBackend {
                     path: format!("{crate_dir}/tests/roundtrip.test.ts"),
                     content: emit_tests(module, opts),
                 },
+                // Generated code: prettier, run in the package, leaves it as is.
+                GeneratedFile {
+                    path: format!("{crate_dir}/.prettierignore"),
+                    content: cddlc_codegen::PRETTIER_IGNORE.to_owned(),
+                },
             ],
         })
     }

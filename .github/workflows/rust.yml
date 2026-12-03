@@ -43,6 +43,34 @@ jobs:
     - name: A build.rs that uses cddlc
       run: cargo test -p cddlc --test library build_rs_end_to_end -- --ignored
 
+  # Generated code and each language's formatter: Go is as gofmt writes it,
+  # and generated Rust, Python and TypeScript carry rustfmt's, black's and
+  # prettier's exemption, so formatting a project leaves them as cddlc writes
+  # them (scripts/check-generated-format.sh).
+  generated-format:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-go@v7
+      with:
+        go-version: 'stable'
+        cache: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - run: pip install 'black==26.10.1'
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+    - name: Install prettier
+      run: npm install --prefix "$RUNNER_TEMP/prettier" prettier@3.3.3
+    - name: Check the generated code's formatting
+      env:
+        PYTHON: python
+      run: PRETTIER="$RUNNER_TEMP/prettier/node_modules/.bin/prettier" scripts/check-generated-format.sh
+
   # The generated code for each language, built and tested with that
   # language's own toolchain: every reference schema, in each format the
   # backend writes (crates/backend-buildtest).

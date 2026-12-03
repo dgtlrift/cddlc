@@ -96,7 +96,8 @@ fn zod_package() {
             "demo-zod/package.json",
             "demo-zod/tsconfig.json",
             "demo-zod/src/demo.ts",
-            "demo-zod/tests/samples.test.ts"
+            "demo-zod/tests/samples.test.ts",
+            "demo-zod/.prettierignore"
         ]
     );
     let ts = &f[2].1;

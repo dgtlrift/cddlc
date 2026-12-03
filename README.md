@@ -371,6 +371,17 @@ reading = {
 - **With several inputs,** each input's block is included once.
 - **JSON has no comments.** `package.json` and the interop `vectors.json` carry the header as an array in a `"//"` member, which npm and the harnesses ignore. `tsconfig.json` is read as JSON with comments, so it gets `//` lines.
 
+**Formatters leave generated code as it is.** Running a project's formatter over the generated code changes nothing:
+
+| Language | How |
+|---|---|
+| Go | The code is written as `gofmt` writes it. |
+| Rust | The crate has a `rustfmt.toml` with `disable_all_formatting = true` (an inner `#![rustfmt::skip]` isn't stable Rust). A module from `cddlc::Build` is in `OUT_DIR`, which `cargo fmt` doesn't read. |
+| Python | Each file has black's `# fmt: off` after its header comments, and ends with one newline. |
+| TypeScript (Node.js, Zod) | The package has a `.prettierignore` listing its files. Prettier reads it only from the directory it runs in, so a repository that runs prettier from its root lists the generated package in its own `.prettierignore`. |
+
+CI checks every reference schema against all four (`scripts/check-generated-format.sh`).
+
 ## Modules: `import` and `include`
 
 cddlc reads the module structure directives of

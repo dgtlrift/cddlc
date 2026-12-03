@@ -47,7 +47,11 @@ fn test_all_schemas_generate_rust() {
         }
         let files = backend_buildtest::generate_schema(name, src, &RustBackend, &opts)
             .unwrap_or_else(|e| panic!("schema '{name}' failed: {e}"));
-        assert_eq!(files.len(), 3, "schema '{name}': expected 3 files");
+        assert_eq!(
+            files.len(),
+            4,
+            "schema '{name}': expected 4 files (with rustfmt.toml)"
+        );
     }
 }
 
@@ -103,7 +107,11 @@ fn test_all_schemas_generate_nodejs() {
         }
         let files = backend_buildtest::generate_schema(name, src, &NodeJsBackend, &opts)
             .unwrap_or_else(|e| panic!("schema '{name}' failed: {e}"));
-        assert_eq!(files.len(), 4, "schema '{name}': expected 4 files");
+        assert_eq!(
+            files.len(),
+            5,
+            "schema '{name}': expected 5 files (with .prettierignore)"
+        );
     }
 }
 
