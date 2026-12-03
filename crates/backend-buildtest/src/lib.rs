@@ -680,6 +680,42 @@ pub fn build_lua(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) ->
     build_result(schema_name, out, files.len(), ms)
 }
 
+/// Check and test a generated Zod package (dgtlrift/cddlc#117): `npm
+/// install`, `tsc`, then its sample tests (`node --test`).
+pub fn build_zod(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -> BuildOutcome {
+    if let Err(reason) = toolchain::check(Lang::NodeJs) {
+        return BuildOutcome::Skipped { reason };
+    }
+    write_files(work_dir, files).expect("write files");
+    let pkg_dir = files
+        .iter()
+        .find(|f| f.path.ends_with("package.json"))
+        .map(|f| work_dir.join(Path::new(&f.path).parent().unwrap_or(Path::new("."))))
+        .unwrap_or_else(|| work_dir.to_path_buf());
+    let t0 = std::time::Instant::now();
+    for (step, args) in [
+        (
+            "npm install",
+            &["install", "--prefer-offline", "--no-audit", "--no-fund"][..],
+        ),
+        ("npm run build", &["run", "build"][..]),
+    ] {
+        let out = run_cmd(Command::new("npm").args(args).current_dir(&pkg_dir));
+        if !out.status.success() {
+            let (stdout, stderr) = format_output(&out);
+            return BuildOutcome::Failed {
+                schema: schema_name.into(),
+                stdout: format!("[{step}]\n{stdout}"),
+                stderr,
+                exit_code: out.status.code(),
+            };
+        }
+    }
+    let out = run_cmd(Command::new("npm").arg("test").current_dir(&pkg_dir));
+    let ms = t0.elapsed().as_millis() as u64;
+    build_result(schema_name, out, files.len(), ms)
+}
+
 /// Check and test a generated PHP package: `php -l` on every file, `composer
 /// install` (PHPUnit), then `vendor/bin/phpunit`.
 pub fn build_php(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -> BuildOutcome {

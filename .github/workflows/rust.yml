@@ -50,7 +50,7 @@ jobs:
         - lang: csharp
           tests: test_build_csharp test_build_csharp_json
         - lang: nodejs
-          tests: test_build_nodejs
+          tests: test_build_nodejs test_build_zod
         - lang: python
           tests: test_build_python test_build_python_json
         - lang: go

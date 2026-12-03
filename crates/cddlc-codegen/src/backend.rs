@@ -206,6 +206,8 @@ pub enum Language {
     Java,
     Lua,
     Php,
+    Zod,
+    JsonSchema,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

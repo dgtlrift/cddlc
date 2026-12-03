@@ -12,8 +12,8 @@
 ///   cargo test -p backend-buildtest --test build_validation test_build_rust -- --ignored --nocapture
 use backend_buildtest::{
     assert_all_ok, build_c, build_cpp, build_csharp, build_dart, build_go, build_java, build_lua,
-    build_nodejs, build_php, build_python, build_rust, build_rust_no_std, run_build_tests,
-    BuildOutcome, SCHEMAS,
+    build_nodejs, build_php, build_python, build_rust, build_rust_no_std, build_zod,
+    run_build_tests, BuildOutcome, SCHEMAS,
 };
 use backend_c::CBackend;
 use backend_cpp::CppBackend;
@@ -26,6 +26,7 @@ use backend_nodejs::NodeJsBackend;
 use backend_php::PhpBackend;
 use backend_python::PythonBackend;
 use backend_rust::RustBackend;
+use backend_schema::ZodBackend;
 use cddlc_codegen::CodegenOptions;
 
 fn work_dir(lang: &str) -> tempfile::TempDir {
@@ -929,6 +930,23 @@ fn test_build_dart_json() {
         tmp.path(),
     );
     print_summary("Dart JSON", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// Build and test all schemas' Zod output: npm install, tsc, node --test.
+/// Requires: Node.js 18+ and npm.
+/// Run: cargo test -p backend-buildtest --test build_validation test_build_zod -- --ignored --nocapture
+#[test]
+#[ignore]
+fn test_build_zod() {
+    let tmp = work_dir("zod");
+    let opts = CodegenOptions {
+        format: cddlc_codegen::Format::Json,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Zod build test ===");
+    let outcomes = run_build_tests(&ZodBackend, |d, f, n| build_zod(d, f, n), &opts, tmp.path());
+    print_summary("Zod", &outcomes);
     assert_all_ok(&outcomes);
 }
 
