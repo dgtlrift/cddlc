@@ -141,7 +141,8 @@ pub fn header_json(opts: &CodegenOptions, indent: usize) -> String {
 /// The comment block at the top of a CDDL source, for [`CodegenOptions::boilerplate`]:
 /// the `;` lines before the first blank line, each without its `;`s and one space.
 /// None when a rule follows the block directly (it is then that rule's comment).
-/// Annotation lines (`; @import ...`, `; @doc ...`) are left out.
+/// Annotation lines (`; @import ...`, `; @doc ...`) and module structure
+/// directives (`;# import ...`) are left out.
 pub fn cddl_boilerplate(src: &str) -> Vec<String> {
     let mut lines = src.lines().skip_while(|l| l.trim().is_empty());
     let mut block = Vec::new();
@@ -153,6 +154,10 @@ pub fn cddl_boilerplate(src: &str) -> Vec<String> {
             }
             return Vec::new(); // a rule follows: the block is its comment
         };
+        // A module structure directive (`;# import ...`) isn't boilerplate.
+        if rest.starts_with('#') {
+            continue;
+        }
         let rest = rest.trim_start_matches(';');
         let rest = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
         if !rest.trim_start().starts_with('@') {

@@ -25,6 +25,7 @@
 
 pub mod ast;
 pub mod error;
+pub mod modules;
 pub mod parser;
 pub mod pragma;
 

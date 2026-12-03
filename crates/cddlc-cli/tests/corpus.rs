@@ -59,7 +59,7 @@ const CASES: &[Case] = &[
         expect: Expect::IntKeyedOthers,
     },
     Case {
-        files: &["rfc/rfc9052.cddl", "rfc/rfc9053.cddl"],
+        files: &["rfc/rfc9053.cddl"],
         expect: Expect::IntKeyedOthers,
     },
     Case {
@@ -87,7 +87,7 @@ const CASES: &[Case] = &[
         expect: Expect::Ok,
     },
     Case {
-        files: &["rfc/rfc9171.cddl", "rfc/rfc9173.cddl"],
+        files: &["rfc/rfc9173.cddl"],
         expect: Expect::Ok,
     },
     Case {
@@ -119,7 +119,7 @@ const CASES: &[Case] = &[
         expect: Expect::Ok,
     },
     Case {
-        files: &["rfc/rfc9052.cddl", "rfc/rfc9338.cddl"],
+        files: &["rfc/rfc9338.cddl"],
         expect: Expect::IntKeyedOthers,
     },
     Case {
@@ -167,12 +167,11 @@ const CASES: &[Case] = &[
         expect: Expect::Ok,
     },
     // `#6.<TAG_FOR_THIS_SEMANTICS>(scope)`: a tag number given as a type
-    // (RFC 9682, dgtlrift/cddlc#137).
+    // (RFC 9682, dgtlrift/cddlc#137). It, and the files below that import
+    // another RFC's rules, bring them in with `;# include` / `;# import`
+    // from the built-in modules (dgtlrift/cddlc#112).
     Case {
-        files: &[
-            "rfc/rfc9237.cddl",
-            "rfc/rfc9594-example-extended-scope-aif.cddl",
-        ],
+        files: &["rfc/rfc9594-example-extended-scope-aif.cddl"],
         expect: Expect::Ok,
     },
     Case {
@@ -180,7 +179,7 @@ const CASES: &[Case] = &[
         expect: Expect::Ok,
     },
     Case {
-        files: &["rfc/rfc9237.cddl", "rfc/rfc9594-example-scope-aif.cddl"],
+        files: &["rfc/rfc9594-example-scope-aif.cddl"],
         expect: Expect::Ok,
     },
     Case {

@@ -1,5 +1,6 @@
 mod args;
 mod loader;
+mod rfc_modules;
 
 use std::path::PathBuf;
 use std::process;

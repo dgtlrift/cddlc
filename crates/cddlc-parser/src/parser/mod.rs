@@ -357,6 +357,9 @@ impl ParseState {
 
                 // Try to parse as pragma
                 match parse_pragma(comment_body, span, &self.path, line_no) {
+                    // A module structure directive (`;# import ...`,
+                    // dgtlrift/cddlc#112) documents nothing.
+                    None if comment_body.starts_with('#') => {}
                     None => {
                         if trace {
                             eprintln!("[cddlc-trace]   → ordinary comment (no pragma)");
