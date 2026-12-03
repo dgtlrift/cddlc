@@ -1,18 +1,22 @@
 [package]
-name        = "backend-schema"
+name        = "cddlc-backend-schema"
 version     = { workspace = true }
-edition     = "2021"
+edition     = { workspace = true }
 description = "Zod and JSON Schema output for cddlc (the JSON side of a schema)"
-license     = "MIT OR Apache-2.0"
+license     = { workspace = true }
+repository  = { workspace = true }
+readme      = "README.md"
+keywords    = ["cddl", "cbor", "codegen", "rfc8610"]
+categories  = ["encoding", "development-tools::build-utils"]
 
 [lib]
 name = "backend_schema"
 path = "src/lib.rs"
 
 [dependencies]
-cddlc-ir      = { path = "../cddlc-ir" }
-cddlc-codegen = { path = "../cddlc-codegen" }
-cddlc-validate = { path = "../cddlc-validate" }
+cddlc-ir      = { workspace = true }
+cddlc-codegen = { workspace = true }
+cddlc-validate = { workspace = true }
 
 [dev-dependencies]
 cddlc-parser  = { path = "../cddlc-parser" }

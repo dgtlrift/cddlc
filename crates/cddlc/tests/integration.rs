@@ -1,4 +1,4 @@
-/// Integration tests for cddlc-cli.
+/// Integration tests for the cddlc command.
 ///
 /// Tests cover:
 /// - Argument parsing (via clap)

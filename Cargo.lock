@@ -85,166 +85,22 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "backend-buildtest"
 version = "1.3.0"
 dependencies = [
- "backend-c",
- "backend-cpp",
- "backend-csharp",
- "backend-dart",
- "backend-go",
- "backend-java",
- "backend-lua",
- "backend-nodejs",
- "backend-php",
- "backend-python",
- "backend-rust",
- "backend-schema",
+ "cddlc-backend-c",
+ "cddlc-backend-cpp",
+ "cddlc-backend-csharp",
+ "cddlc-backend-dart",
+ "cddlc-backend-go",
+ "cddlc-backend-java",
+ "cddlc-backend-lua",
+ "cddlc-backend-nodejs",
+ "cddlc-backend-php",
+ "cddlc-backend-python",
+ "cddlc-backend-rust",
+ "cddlc-backend-schema",
  "cddlc-codegen",
  "cddlc-ir",
  "cddlc-parser",
  "tempfile",
-]
-
-[[package]]
-name = "backend-c"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "pretty_assertions",
- "smol_str",
-]
-
-[[package]]
-name = "backend-cpp"
-version = "1.3.0"
-dependencies = [
- "backend-c",
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "pretty_assertions",
- "smol_str",
-]
-
-[[package]]
-name = "backend-csharp"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "pretty_assertions",
- "smol_str",
-]
-
-[[package]]
-name = "backend-dart"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "pretty_assertions",
- "smol_str",
-]
-
-[[package]]
-name = "backend-go"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
-]
-
-[[package]]
-name = "backend-interop"
-version = "1.3.0"
-dependencies = [
- "backend-go",
- "backend-java",
- "backend-lua",
- "backend-php",
- "backend-python",
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "cddlc-validate",
- "minicbor",
- "pretty_assertions",
- "smol_str",
-]
-
-[[package]]
-name = "backend-java"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
-]
-
-[[package]]
-name = "backend-lua"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
-]
-
-[[package]]
-name = "backend-nodejs"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "pretty_assertions",
- "smol_str",
-]
-
-[[package]]
-name = "backend-php"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
-]
-
-[[package]]
-name = "backend-python"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "pretty_assertions",
- "smol_str",
-]
-
-[[package]]
-name = "backend-rust"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "pretty_assertions",
- "smol_str",
-]
-
-[[package]]
-name = "backend-schema"
-version = "1.3.0"
-dependencies = [
- "cddlc-codegen",
- "cddlc-ir",
- "cddlc-parser",
- "cddlc-validate",
- "jsonschema",
- "serde_json",
 ]
 
 [[package]]
@@ -307,24 +163,20 @@ checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 [[package]]
 name = "cddlc"
 version = "1.3.0"
-
-[[package]]
-name = "cddlc-cli"
-version = "1.3.0"
 dependencies = [
- "backend-c",
- "backend-cpp",
- "backend-csharp",
- "backend-dart",
- "backend-go",
- "backend-interop",
- "backend-java",
- "backend-lua",
- "backend-nodejs",
- "backend-php",
- "backend-python",
- "backend-rust",
- "backend-schema",
+ "cddlc-backend-c",
+ "cddlc-backend-cpp",
+ "cddlc-backend-csharp",
+ "cddlc-backend-dart",
+ "cddlc-backend-go",
+ "cddlc-backend-interop",
+ "cddlc-backend-java",
+ "cddlc-backend-lua",
+ "cddlc-backend-nodejs",
+ "cddlc-backend-php",
+ "cddlc-backend-python",
+ "cddlc-backend-rust",
+ "cddlc-backend-schema",
  "cddlc-codegen",
  "cddlc-ir",
  "cddlc-parser",
@@ -337,10 +189,153 @@ dependencies = [
 ]
 
 [[package]]
+name = "cddlc-backend-c"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "pretty_assertions",
+ "smol_str",
+]
+
+[[package]]
+name = "cddlc-backend-cpp"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "pretty_assertions",
+ "smol_str",
+]
+
+[[package]]
+name = "cddlc-backend-csharp"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "pretty_assertions",
+ "smol_str",
+]
+
+[[package]]
+name = "cddlc-backend-dart"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "pretty_assertions",
+ "smol_str",
+]
+
+[[package]]
+name = "cddlc-backend-go"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+]
+
+[[package]]
+name = "cddlc-backend-interop"
+version = "1.3.0"
+dependencies = [
+ "cddlc-backend-go",
+ "cddlc-backend-java",
+ "cddlc-backend-lua",
+ "cddlc-backend-php",
+ "cddlc-backend-python",
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "cddlc-validate",
+ "minicbor",
+ "pretty_assertions",
+ "smol_str",
+]
+
+[[package]]
+name = "cddlc-backend-java"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+]
+
+[[package]]
+name = "cddlc-backend-lua"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+]
+
+[[package]]
+name = "cddlc-backend-nodejs"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "pretty_assertions",
+ "smol_str",
+]
+
+[[package]]
+name = "cddlc-backend-php"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+]
+
+[[package]]
+name = "cddlc-backend-python"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "pretty_assertions",
+ "smol_str",
+]
+
+[[package]]
+name = "cddlc-backend-rust"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "pretty_assertions",
+ "smol_str",
+]
+
+[[package]]
+name = "cddlc-backend-schema"
+version = "1.3.0"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
+ "cddlc-validate",
+ "jsonschema",
+ "serde_json",
+]
+
+[[package]]
 name = "cddlc-codegen"
 version = "1.3.0"
 dependencies = [
- "backend-rust",
+ "cddlc-backend-rust",
  "cddlc-ir",
  "cddlc-parser",
  "regex",
@@ -365,7 +360,6 @@ name = "cddlc-parser"
 version = "1.3.0"
 dependencies = [
  "cddlc-ir",
- "indexmap",
  "insta",
  "pretty_assertions",
  "smol_str",

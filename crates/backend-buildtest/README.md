@@ -10,7 +10,7 @@ toolchains.  It contains a set of reference CDDL schemas and a Rust test harness
 ```mermaid
 flowchart TD
     A["backend-buildtest\n(this crate)"]:::active --> B["reference schemas\n(primitives, structs, enums, …)"]
-    A --> C["cddlc-cli\ngenerate for all backends"]
+    A --> C["cddlc\ngenerate for all backends"]
     C --> D1["cargo build + test\n(Rust)"]
     C --> D2["cmake + ctest\n(C, C++)"]
     C --> D3["dotnet build + test\n(C#)"]

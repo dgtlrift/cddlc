@@ -1,30 +1,32 @@
 [package]
 name        = "backend-buildtest"
 version     = { workspace = true }
-edition     = "2021"
+edition     = { workspace = true }
 description = "Build validation tests — generates code from reference schemas and builds each language target"
-license     = "MIT OR Apache-2.0"
+license     = { workspace = true }
+repository  = { workspace = true }
+publish     = false
 
 [lib]
 name = "backend_buildtest"
 path = "src/lib.rs"
 
 [dependencies]
-cddlc-parser  = { path = "../cddlc-parser" }
-cddlc-ir      = { path = "../cddlc-ir" }
-cddlc-codegen = { path = "../cddlc-codegen" }
-backend-rust   = { path = "../backend-rust" }
-backend-c      = { path = "../backend-c" }
-backend-cpp    = { path = "../backend-cpp" }
-backend-csharp = { path = "../backend-csharp" }
-backend-nodejs = { path = "../backend-nodejs" }
-backend-python = { path = "../backend-python" }
-backend-go     = { path = "../backend-go" }
-backend-java   = { path = "../backend-java" }
-backend-lua    = { path = "../backend-lua" }
-backend-php    = { path = "../backend-php" }
-backend-schema = { path = "../backend-schema" }
-backend-dart   = { path = "../backend-dart" }
+cddlc-parser  = { workspace = true }
+cddlc-ir      = { workspace = true }
+cddlc-codegen = { workspace = true }
+backend-rust   = { workspace = true }
+backend-c      = { workspace = true }
+backend-cpp    = { workspace = true }
+backend-csharp = { workspace = true }
+backend-nodejs = { workspace = true }
+backend-python = { workspace = true }
+backend-go     = { workspace = true }
+backend-java   = { workspace = true }
+backend-lua    = { workspace = true }
+backend-php    = { workspace = true }
+backend-schema = { workspace = true }
+backend-dart   = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

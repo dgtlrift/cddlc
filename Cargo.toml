@@ -1,19 +1,3 @@
-# The cddlc project as a package, for release-plz: it carries the release version (the
-# workspace version, which every crate shares), tagged `v<version>`; `cddlc --version`
-# reports that tag. It has no code; the compiler is `cddlc-cli`.
-[package]
-name        = "cddlc"
-description = "A CDDL compiler"
-version     = { workspace = true }
-edition     = { workspace = true }
-license     = { workspace = true }
-repository  = "https://github.com/dgtlrift/cddlc"
-readme      = "README.md"
-publish     = false
-
-[lib]
-path = "build-support/project.rs"
-
 [workspace]
 resolver = "2"
 members  = [
@@ -34,10 +18,9 @@ members  = [
     "crates/backend-schema",
     "crates/backend-interop",
     "crates/backend-buildtest",
-    "crates/cddlc-cli",
+    "crates/cddlc",
     "crates/cddlc-validate",
 ]
-# A bare `cargo build` or `cargo test` covers the crates, not just the root package.
 default-members = [
     "crates/cddlc-parser",
     "crates/cddlc-ir",
@@ -56,7 +39,7 @@ default-members = [
     "crates/backend-schema",
     "crates/backend-interop",
     "crates/backend-buildtest",
-    "crates/cddlc-cli",
+    "crates/cddlc",
     "crates/cddlc-validate",
 ]
 
@@ -65,6 +48,7 @@ version  = "1.3.0"
 edition  = "2021"
 license  = "MIT OR Apache-2.0"
 authors  = ["cddlc contributors"]
+repository = "https://github.com/dgtlrift/cddlc"
 
 [workspace.dependencies]
 winnow         = "0.6"
@@ -80,3 +64,22 @@ ciborium       = "0.2"
 regex          = "1"
 base64         = "0.22"
 sha2           = "0.11"
+
+# The workspace's own crates, published to crates.io under these names (dgtlrift/cddlc#111).
+backend-c      = { path = "crates/backend-c", version = "1.3.0", package = "cddlc-backend-c" }
+backend-cpp    = { path = "crates/backend-cpp", version = "1.3.0", package = "cddlc-backend-cpp" }
+backend-csharp = { path = "crates/backend-csharp", version = "1.3.0", package = "cddlc-backend-csharp" }
+backend-dart   = { path = "crates/backend-dart", version = "1.3.0", package = "cddlc-backend-dart" }
+backend-go     = { path = "crates/backend-go", version = "1.3.0", package = "cddlc-backend-go" }
+backend-interop= { path = "crates/backend-interop", version = "1.3.0", package = "cddlc-backend-interop" }
+backend-java   = { path = "crates/backend-java", version = "1.3.0", package = "cddlc-backend-java" }
+backend-lua    = { path = "crates/backend-lua", version = "1.3.0", package = "cddlc-backend-lua" }
+backend-nodejs = { path = "crates/backend-nodejs", version = "1.3.0", package = "cddlc-backend-nodejs" }
+backend-php    = { path = "crates/backend-php", version = "1.3.0", package = "cddlc-backend-php" }
+backend-python = { path = "crates/backend-python", version = "1.3.0", package = "cddlc-backend-python" }
+backend-rust   = { path = "crates/backend-rust", version = "1.3.0", package = "cddlc-backend-rust" }
+backend-schema = { path = "crates/backend-schema", version = "1.3.0", package = "cddlc-backend-schema" }
+cddlc-codegen  = { path = "crates/cddlc-codegen", version = "1.3.0" }
+cddlc-ir       = { path = "crates/cddlc-ir", version = "1.3.0" }
+cddlc-parser   = { path = "crates/cddlc-parser", version = "1.3.0" }
+cddlc-validate = { path = "crates/cddlc-validate", version = "1.3.0" }

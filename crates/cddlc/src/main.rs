@@ -1,6 +1,4 @@
 mod args;
-mod loader;
-mod rfc_modules;
 
 use std::path::PathBuf;
 use std::process;
@@ -8,10 +6,10 @@ use std::process;
 use clap::Parser;
 
 use args::{Cli, Command, GenerateArgs, SampleArgs, SampleFormat, ValidateArgs};
-mod build_info;
-use cddlc_codegen::{Backend, CodegenOptions};
+use cddlc::build_info;
+use cddlc::loader::load;
+use cddlc_codegen::CodegenOptions;
 use cddlc_ir::{lower, IrModule};
-use loader::load;
 
 fn main() {
     let cli = Cli::parse();
@@ -187,64 +185,11 @@ fn run_generate(args: &GenerateArgs) -> Result<bool, Box<dyn std::error::Error>>
         &annotated
     };
 
-    let output = match args.lang {
-        args::Lang::Rust => {
-            let backend = backend_rust::RustBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::C => {
-            let backend = backend_c::CBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Cpp => {
-            let backend = backend_cpp::CppBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Csharp => {
-            let backend = backend_csharp::CSharpBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Nodejs => {
-            let backend = backend_nodejs::NodeJsBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Python => {
-            let backend = backend_python::PythonBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Dart => {
-            let backend = backend_dart::DartBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Go => {
-            let backend = backend_go::GoBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Java => {
-            let backend = backend_java::JavaBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Lua => {
-            let backend = backend_lua::LuaBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Php => {
-            let backend = backend_php::PhpBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::Zod => {
-            let backend = backend_schema::ZodBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-        args::Lang::JsonSchema => {
-            let backend = backend_schema::JsonSchemaBackend;
-            backend.generate(ir, &opts).map_err(|e| e.to_string())?
-        }
-    };
+    let output = cddlc::generate(ir, &opts)?;
 
     std::fs::create_dir_all(&args.output)?;
 
-    for file in &output.files {
+    for file in &output {
         let dest = args.output.join(&file.path);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;

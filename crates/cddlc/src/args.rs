@@ -7,7 +7,7 @@ use std::path::PathBuf;
 /// deserializers for a target language, or validates JSON/CBOR data against
 /// the schema.
 #[derive(Parser, Debug)]
-#[command(name = "cddlc", version = crate::build_info::VERSION, long_version = crate::build_info::LONG_VERSION, about, long_about = None)]
+#[command(name = "cddlc", version = cddlc::build_info::VERSION, long_version = cddlc::build_info::LONG_VERSION, about, long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -261,7 +261,7 @@ impl From<Lang> for cddlc_codegen::Language {
             Lang::C => cddlc_codegen::Language::C,
             Lang::Cpp => cddlc_codegen::Language::Cpp,
             Lang::Csharp => cddlc_codegen::Language::CSharp,
-            Lang::Nodejs => cddlc_codegen::Language::Python, // reuses Python slot
+            Lang::Nodejs => cddlc_codegen::Language::NodeJs,
             Lang::Python => cddlc_codegen::Language::Python,
             Lang::Dart => cddlc_codegen::Language::Dart,
             Lang::Go => cddlc_codegen::Language::Go,

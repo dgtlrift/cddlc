@@ -36,7 +36,7 @@ flowchart TD
     E11["backend-lua\nrockspec + .lua + busted specs"]
     E12["backend-php\ncomposer.json + .php + PHPUnit tests"]
     E8["backend-interop\nvectors.json + per-language\ninterop harnesses"]
-    F["cddlc-cli\nArgument parsing\nImport resolution\nCycle detection\n→ drives the pipeline"]
+    F["cddlc\nCLI and library (build.rs)\nImport resolution\nCycle detection\n→ drives the pipeline"]
     G["backend-buildtest\nReference schemas\nBuild validation harness"]
 
     A --> F
@@ -56,7 +56,7 @@ Every crate is in this repository under `crates/`. Until 1.1.0 each was a submod
 | [`cddlc-parser`](crates/cddlc-parser) | RFC 8610 grammar → AST; pragma extraction |
 | [`cddlc-ir`](crates/cddlc-ir) | Name resolution, generic monomorphisation, constraint lowering, topo-sort → typed IR |
 | [`cddlc-codegen`](crates/cddlc-codegen) | `Backend` trait + shared emit utilities used by all backends |
-| [`cddlc-cli`](crates/cddlc-cli) | CLI argument parsing, `@import` resolution with cycle detection |
+| [`cddlc`](crates/cddlc) | The `cddlc` command, and the library for programs and `build.rs` (`cddlc::Build`, `load`, `generate`); module loading with cycle detection |
 | [`backend-rust`](crates/backend-rust) | Rust + minicbor / ciborium (with `#![no_std]` support) |
 | [`backend-c`](crates/backend-c) | ANSI C + nanocbor / tinycbor / zcbor |
 | [`backend-cpp`](crates/backend-cpp) | C++17 + nanocbor (wraps the C runtime) |
@@ -72,9 +72,40 @@ Every crate is in this repository under `crates/`. Until 1.1.0 each was a submod
 | [`backend-interop`](crates/backend-interop) | Canonical CBOR test vectors + per-language decode/roundtrip harnesses |
 | [`backend-buildtest`](crates/backend-buildtest) | Reference schemas; build validation tests (invoke real toolchains) |
 
+Every crate but `backend-buildtest` is published to crates.io with the workspace's version,
+the backends as `cddlc-backend-<lang>` (their library names stay `backend_<lang>`).
+
 ---
 
 ## Quick Start
+
+### Install with cargo
+
+```bash
+cargo install cddlc
+```
+
+Static x86-64 Linux binaries are on the [releases page](https://github.com/dgtlrift/cddlc/releases).
+
+### Generate from a `build.rs`
+
+The `cddlc` crate is also a library. In a `build.rs`, `cddlc::Build` generates a Rust module
+into `OUT_DIR` and reruns when the schema or anything it imports changes:
+
+```rust
+// build.rs  ([build-dependencies] cddlc = "1"; [dependencies] minicbor = { version = "2.3", features = ["derive", "alloc"] })
+fn main() {
+    cddlc::Build::new().file("schema/sensor.cddl").generate().expect("cddlc");
+}
+
+// src/lib.rs
+mod sensor {
+    include!(concat!(env!("OUT_DIR"), "/sensor.rs"));
+}
+```
+
+`cddlc::load` and `cddlc::generate` do the same in memory, for any language; see
+[`crates/cddlc`](crates/cddlc/README.md).
 
 ### Build from source
 
@@ -642,9 +673,9 @@ with a language that wasn't tested. CI also caches each language's downloads bet
 
 ### Published schemas
 
-`crates/cddlc-cli/tests/corpus/` holds CDDL written by others: the RFC collection that
+`crates/cddlc/tests/corpus/` holds CDDL written by others: the RFC collection that
 [cabo/cddlc](https://github.com/cabo/cddlc) bundles (COSE, CWT, CoSWID, EDHOC, ...) and
-WebDriver BiDi. `cargo test -p cddlc-cli --test corpus` generates each one in every language
+WebDriver BiDi. `cargo test -p cddlc --test corpus` generates each one in every language
 and format. A schema cddlc can't take yet is listed with its error and the issue tracking it,
 and the test fails when one starts working, so the list stays current.
 
@@ -759,7 +790,7 @@ cddlc/
 │   ├── cddlc-parser/          RFC 8610 parser
 │   ├── cddlc-ir/              IR lowering
 │   ├── cddlc-codegen/         Backend trait + utilities
-│   ├── cddlc-cli/             CLI entry point
+│   ├── cddlc/                 the cddlc command and library
 │   ├── backend-rust/
 │   ├── backend-c/
 │   ├── backend-cpp/
@@ -795,7 +826,7 @@ unless the two items sort next to each other.
 
 ## Releasing
 
-Releases are made with [release-plz](https://release-plz.dev): a release PR bumps the workspace version and writes `CHANGELOG.md` from the conventional commit messages (`feat(scope): …`, `fix(scope): …`), and merging it tags `v<version>` and makes the GitHub release, with a static x86-64 Linux binary attached. Nothing is published to crates.io. Release PRs are opened with `scripts/release.sh pr` (with release-plz, rustup and gh installed). When one is merged, `.github/workflows/release-plz.yml` makes the release and attaches the binary; `release` and `binary` do the same by hand. The workflow never opens pull requests, as that needs the repository setting that lets Actions create and approve them, which stays off.
+Releases are made with [release-plz](https://release-plz.dev): a release PR bumps the workspace version and writes `CHANGELOG.md` from the conventional commit messages (`feat(scope): …`, `fix(scope): …`), and merging it tags `v<version>` and makes the GitHub release, with a static x86-64 Linux binary attached, and publishes every crate but `backend-buildtest` to crates.io. Release PRs are opened with `scripts/release.sh pr` (with release-plz, rustup and gh installed). When one is merged, `.github/workflows/release-plz.yml` makes the release, attaches the binary and, when the repository has a `CARGO_REGISTRY_TOKEN` secret, publishes the crates; `release`, `binary` and `publish` do the same by hand. The workflow never opens pull requests, as that needs the repository setting that lets Actions create and approve them, which stays off.
 
 ```bash
 export GIT_TOKEN="$(gh auth token)"
@@ -803,7 +834,11 @@ scripts/release.sh pr        # the release PR; review and merge it
 # The workflow then releases. Without GitHub Actions, by hand:
 scripts/release.sh release   # the tag and the GitHub release
 scripts/release.sh binary    # at the tag: the binary and its .sha256, attached
+CARGO_REGISTRY_TOKEN=… scripts/release.sh publish   # at the tag: every crate to crates.io
 ```
+
+`cargo package --workspace --exclude backend-buildtest` checks the crates can be published:
+each is built from its own `.crate`, against the others'.
 
 ---
 
