@@ -15,7 +15,7 @@ use winnow::{
     ascii::{digit1, hex_digit1, multispace0},
     combinator::{alt, cut_err, peek, separated},
     error::{ContextError, ErrMode, StrContext, StrContextValue},
-    token::{any, literal, none_of, one_of, take_till},
+    token::{literal, none_of, one_of, take_till},
     ModalResult, Parser,
 };
 
@@ -679,9 +679,25 @@ fn parse_tagged(input: &mut &str) -> ModalResult<Type2> {
     })
 }
 
-/// `#mt` or `#mt.ai` (RFC 8610 §3.6); a bare `#` is any data item.
+/// `#mt` or `#mt.ai` (RFC 8610 §3.6); a bare `#` is any data item; and
+/// `#7.<type>`, a simple value given as a type (RFC 9682 §3.2).
 fn parse_major_type(input: &mut &str) -> ModalResult<Type2> {
     literal("#").parse_next(input)?;
+    if let Some(rest) = input.strip_prefix("7.<") {
+        *input = rest;
+        ws0(input);
+        let arg = parse_type(input)?;
+        ws0(input);
+        cut_err(literal(">"))
+            .context(StrContext::Expected(StrContextValue::Description(
+                "'>' to close the simple value's type",
+            )))
+            .parse_next(input)?;
+        return Ok(Type2::SimpleBy(Box::new(Spanned::new(
+            arg,
+            Span::new(0, 0),
+        ))));
+    }
     if let Ok(d) = one_of::<_, _, ()>(['0', '1', '2', '3', '4', '5', '6', '7']).parse_next(input) {
         let mut info = None;
         if input.starts_with('.') && input[1..].starts_with(|c: char| c.is_ascii_digit()) {
@@ -1154,61 +1170,191 @@ fn parse_number_value(input: &mut &str) -> ModalResult<Value> {
 
 fn parse_text_value(input: &mut &str) -> ModalResult<Value> {
     literal("\"").parse_next(input)?;
+    Ok(Value::Text(string_body(input, '"')?))
+}
+
+/// A parse error that stops parsing (no other alternative applies), saying what
+/// was expected there.
+fn cut_expected(input: &&str, what: &'static str) -> ErrMode<ContextError> {
+    use winnow::error::AddContext;
+    use winnow::stream::Stream;
+    ErrMode::Cut(ContextError::new().add_context(
+        input,
+        &input.checkpoint(),
+        StrContext::Expected(StrContextValue::Description(what)),
+    ))
+}
+
+/// The content of a text (`quote` `"`) or byte (`'`) string literal after its
+/// opening quote, through the closing one, its escapes decoded (RFC 8610 as
+/// RFC 9682 §2.1 updates it, dgtlrift/cddlc#137): `\" \/ \\ \b \f \n \r \t`,
+/// `\uXXXX` (a surrogate pair as two), `\u{hex}`, and `\'` in a byte string.
+/// Raw control characters, DEL and C1 aren't allowed, but a byte string may
+/// hold line breaks.
+fn string_body(input: &mut &str, quote: char) -> ModalResult<String> {
+    let bytes = quote == '\'';
     let mut s = String::new();
     loop {
-        match any::<_, ContextError>.parse_next(input)? {
-            '"' => break,
-            '\\' => {
-                let esc = any::<_, ContextError>.parse_next(input)?;
-                match esc {
-                    '"' => s.push('"'),
-                    '\\' => s.push('\\'),
-                    'n' => s.push('\n'),
-                    'r' => s.push('\r'),
-                    't' => s.push('\t'),
-                    other => {
-                        s.push('\\');
-                        s.push(other);
-                    }
-                }
-            }
-            c => s.push(c),
+        let Some(c) = input.chars().next() else {
+            return Err(cut_expected(
+                input,
+                if bytes {
+                    "' to close the byte string"
+                } else {
+                    "'\"' to close the text string"
+                },
+            ));
+        };
+        if c == quote {
+            *input = &input[1..];
+            return Ok(s);
         }
+        let control = (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32));
+        if control && !(bytes && (c == '\n' || c == '\r')) {
+            return Err(cut_expected(
+                input,
+                "a printable character (escape a control character, as \\n or \\u{7f})",
+            ));
+        }
+        *input = &input[c.len_utf8()..];
+        if c != '\\' {
+            s.push(c);
+            continue;
+        }
+        let Some(e) = input.chars().next() else {
+            return Err(cut_expected(input, "an escape after '\\'"));
+        };
+        *input = &input[e.len_utf8()..];
+        s.push(match e {
+            '"' => '"',
+            '/' => '/',
+            '\\' => '\\',
+            '\'' if bytes => '\'',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => unicode_escape(input)?,
+            _ => {
+                return Err(cut_expected(
+                    input,
+                    "an escape: \\\" \\/ \\\\ \\b \\f \\n \\r \\t \\uXXXX or \\u{hex} (and \\' in a byte string)",
+                ))
+            }
+        });
     }
-    Ok(Value::Text(s))
+}
+
+/// The character of a `\u` escape, after the `u`: `{hex}` or `XXXX`, a high
+/// surrogate followed by `\u` and a low one.
+fn unicode_escape(input: &mut &str) -> ModalResult<char> {
+    fn hex4(input: &mut &str) -> Option<u32> {
+        let h = input.get(..4)?;
+        if !h.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        *input = &input[4..];
+        u32::from_str_radix(h, 16).ok()
+    }
+    if let Some(rest) = input.strip_prefix('{') {
+        let end = rest.find('}').unwrap_or(0);
+        let hex = &rest[..end];
+        // Leading zeros don't count: up to six digits of value (10FFFF).
+        let digits = hex.trim_start_matches('0');
+        let value =
+            (!hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) && digits.len() <= 6)
+                .then(|| u32::from_str_radix(if digits.is_empty() { "0" } else { digits }, 16).ok())
+                .flatten();
+        return match value.and_then(char::from_u32) {
+            Some(c) => {
+                *input = &rest[end + 1..];
+                Ok(c)
+            }
+            None => Err(cut_expected(
+                input,
+                "a Unicode scalar value in \\u{...}: hex up to 10FFFF, not a surrogate",
+            )),
+        };
+    }
+    let Some(first) = hex4(input) else {
+        return Err(cut_expected(input, "four hex digits or {hex} after \\u"));
+    };
+    match first {
+        0xD800..=0xDBFF => {
+            let low = input.strip_prefix("\\u").and_then(|mut rest| {
+                let v = hex4(&mut rest).filter(|v| (0xDC00..=0xDFFF).contains(v))?;
+                *input = rest;
+                Some(v)
+            });
+            match low {
+                Some(low) => Ok(char::from_u32(
+                    0x10000 + ((first - 0xD800) << 10) + (low - 0xDC00),
+                )
+                .expect("a surrogate pair is a scalar value")),
+                None => Err(cut_expected(
+                    input,
+                    "\\u and a low surrogate (DC00..DFFF) after a high one",
+                )),
+            }
+        }
+        0xDC00..=0xDFFF => Err(cut_expected(input, "a high surrogate before a low one")),
+        v => Ok(char::from_u32(v).expect("not a surrogate")),
+    }
+}
+
+/// `b64'...'` content as bytes: base64 or base64url, with or without padding,
+/// whitespace ignored (RFC 8610 Appendix G.2).
+fn decode_b64(text: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let clean = clean.trim_end_matches('=');
+    if clean.contains(['-', '_']) {
+        URL_SAFE_NO_PAD.decode(clean).ok()
+    } else {
+        STANDARD_NO_PAD.decode(clean).ok()
+    }
 }
 
 fn parse_bytes_value(input: &mut &str) -> ModalResult<Value> {
-    // h'...' hex bytes
+    // h'...' hex bytes; whitespace between the digits is ignored.
     if input.starts_with("h'") {
         let _ = literal::<_, _, ContextError>("h'").parse_next(input)?;
         let hex = take_till::<_, _, ContextError>(0.., |c| c == '\'').parse_next(input)?;
-        let _ = literal::<_, _, ContextError>("'").parse_next(input)?;
+        if input.is_empty() {
+            return Err(cut_expected(input, "' to close the h'' byte string"));
+        }
         let hex_clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+        if hex_clean.len() % 2 != 0 || !hex_clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(cut_expected(input, "an even number of hex digits in h''"));
+        }
+        let _ = literal::<_, _, ContextError>("'").parse_next(input)?;
         let bytes = (0..hex_clean.len())
             .step_by(2)
-            .map(|i| u8::from_str_radix(&hex_clean[i..i + 2], 16))
-            .collect::<Result<Vec<u8>, _>>()
-            .map_err(|_| ErrMode::Backtrack(ContextError::new()))?;
+            .map(|i| u8::from_str_radix(&hex_clean[i..i + 2], 16).expect("checked"))
+            .collect();
         return Ok(Value::Bytes(bytes));
     }
 
-    // b64'...' base64 bytes
+    // b64'...' base64 or base64url bytes
     if input.starts_with("b64'") {
         let _ = literal::<_, _, ContextError>("b64'").parse_next(input)?;
         let b64 = take_till::<_, _, ContextError>(0.., |c| c == '\'').parse_next(input)?;
+        if input.is_empty() {
+            return Err(cut_expected(input, "' to close the b64'' byte string"));
+        }
+        let Some(bytes) = decode_b64(b64) else {
+            return Err(cut_expected(input, "base64 or base64url in b64''"));
+        };
         let _ = literal::<_, _, ContextError>("'").parse_next(input)?;
-        // Minimal base64 decode (stdlib has none; produce raw for now)
-        // In a real build, use the `base64` crate.
-        return Ok(Value::Bytes(b64.as_bytes().to_vec()));
+        return Ok(Value::Bytes(bytes));
     }
 
-    // '...' UTF-8 bytes
+    // '...' UTF-8 bytes, with the escapes of a text string and \'.
     if input.starts_with('\'') {
         let _ = one_of::<_, _, ContextError>('\'').parse_next(input)?;
-        let content = take_till::<_, _, ContextError>(0.., |c| c == '\'').parse_next(input)?;
-        let _ = one_of::<_, _, ContextError>('\'').parse_next(input)?;
-        return Ok(Value::Bytes(content.as_bytes().to_vec()));
+        return Ok(Value::Bytes(string_body(input, '\'')?.into_bytes()));
     }
 
     Err(ErrMode::Backtrack(ContextError::new()))

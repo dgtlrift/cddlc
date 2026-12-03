@@ -22,3 +22,4 @@ smol_str     = "0.2"
 [dev-dependencies]
 cddlc-parser      = { path = "../cddlc-parser" }
 pretty_assertions = "1"
+regex             = { workspace = true }

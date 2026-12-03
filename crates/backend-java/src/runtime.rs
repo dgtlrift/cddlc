@@ -25,6 +25,9 @@ public final class Cddl {
     /** A float written at float32 width. */
     public record F32(float value) {}
 
+    /** A float16 member's value, written as a CBOR float16 (dgtlrift/cddlc#137). */
+    public record F16(float value) {}
+
     private static final BigInteger TWO_64 = BigInteger.ONE.shiftLeft(64);
 
     // ── Java values to raw ─────────────────────────────────────────────────────
@@ -37,6 +40,29 @@ public final class Cddl {
     public static Object integer(long v) { return v; }
 
     public static Object f32(float v) { return new F32(v); }
+
+    public static Object f16(float v) { return new F16(v); }
+
+    /** {@code v}'s IEEE 754 half-precision bits, rounded to nearest even. */
+    static int halfBits(float v) {
+        int f = Float.floatToRawIntBits(v);
+        int sign = (f >>> 16) & 0x8000;
+        int exp = (f >>> 23) & 0xff, mant = f & 0x7fffff;
+        if (exp == 0xff) return sign | 0x7c00 | (mant != 0 ? 0x200 : 0);
+        int e = exp - 127 + 15;
+        if (e >= 0x1f) return sign | 0x7c00;
+        if (e <= 0) {
+            if (e < -10) return sign;
+            mant |= 0x800000;
+            int shift = 14 - e;
+            int h = mant >>> shift, rem = mant & ((1 << shift) - 1), half = 1 << (shift - 1);
+            if (rem > half || (rem == half && (h & 1) == 1)) h++;
+            return sign | h;
+        }
+        int h = (e << 10) | (mant >>> 13), rem = mant & 0x1fff;
+        if (rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1)) h++;
+        return sign | h;
+    }
 
     public static Object f64(double v) { return v; }
 
@@ -284,6 +310,9 @@ pub const CBOR_JACKSON: &str = r#"
                 head(out, 2, mag.length - skip);
                 out.write(mag, skip, mag.length - skip);
             }
+        } else if (v instanceof F16 f) {
+            out.write(0xf9);
+            be(out, halfBits(f.value()), 2);
         } else if (v instanceof F32 f) {
             out.write(0xfa);
             be(out, Float.floatToRawIntBits(f.value()) & 0xffffffffL, 4);
@@ -432,6 +461,8 @@ const JSON_JACKSON_CODEC: &str = r#"
             g.writeNumber(l.longValue());
         } else if (v instanceof BigInteger b) {
             g.writeNumber(b);
+        } else if (v instanceof F16 f) {
+            g.writeNumber(f.value());
         } else if (v instanceof F32 f) {
             g.writeNumber(f.value());
         } else if (v instanceof Double d) {
@@ -545,6 +576,7 @@ const JSON_JSONP_CODEC: &str = r#"
         if (v instanceof BigInteger b) return Json.createValue(b);
         // The shortest decimal that reads back as the same float32.
         if (v instanceof F32 f) return Json.createValue(new BigDecimal(Float.toString(f.value())));
+        if (v instanceof F16 f) return Json.createValue(new BigDecimal(Float.toString(f.value())));
         if (v instanceof Double d) return Json.createValue(d.doubleValue());
         if (v instanceof String s) return Json.createValue(s);
         if (v instanceof Map<?, ?> m) {

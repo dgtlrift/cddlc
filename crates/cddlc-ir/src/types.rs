@@ -471,6 +471,20 @@ pub enum Constraint {
         ty: Box<TypeRef>,
         constraints: Vec<Constraint>,
     },
+    /// `.abnf` / `.abnfb` (RFC 9165 §3): the text or bytes are `grammar`'s
+    /// start element; `bytes` for `.abnfb`, matching bytes, not code points.
+    /// `cddlc validate` checks it; generated code checks the equivalent
+    /// `Regexp` lowering adds alongside, when the grammar has one.
+    Abnf { grammar: String, bytes: bool },
+    /// A tag whose number is any of `numbers` (inclusive ranges), around a
+    /// value of `ty` with `constraints`: `#6.<1668546817..1668612095>(bstr)`
+    /// (RFC 9682 §3.2). Generated code holds the whole item as `any`; `cddlc
+    /// validate` checks it.
+    TagNumbers {
+        numbers: Vec<(u64, u64)>,
+        ty: Box<TypeRef>,
+        constraints: Vec<Constraint>,
+    },
 }
 
 /// A literal constant value.

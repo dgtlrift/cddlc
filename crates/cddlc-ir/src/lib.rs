@@ -25,10 +25,12 @@
 //! }
 //! ```
 
+pub mod abnf;
 pub mod error;
 pub mod lower;
 pub mod lower_constraints;
 pub mod prelude;
+pub mod subst;
 pub mod types;
 
 pub use error::{IrError, IrWarning, IrWarningKind, LowerResult};

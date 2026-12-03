@@ -103,6 +103,10 @@ failed=()
 unavailable=()
 for schema in crates/backend-buildtest/schemas/*.cddl; do
     name="$(basename "$schema" .cddl)"
+    # CDDLC_INTEROP_SCHEMAS=records,tagged runs just those (file names, no .cddl).
+    if [[ -n "${CDDLC_INTEROP_SCHEMAS:-}" && ! ",$CDDLC_INTEROP_SCHEMAS," == *",$name,"* ]]; then
+        continue
+    fi
     out="$work/$name"
     # A map's other entries with integer keys: only these languages hold them
     # (dgtlrift/cddlc#181), as the build tests' CBOR_ONLY_SCHEMAS says.

@@ -10,6 +10,7 @@ keywords    = ["cddl", "cbor", "codegen", "rfc8610"]
 categories  = ["encoding", "development-tools::build-utils"]
 
 [dependencies]
+base64      = { workspace = true }
 # Parsing
 winnow      = "0.6"
 

@@ -42,6 +42,11 @@ pub fn lower(
     default_capacity: usize,
     default_str_capacity: usize,
 ) -> Result<LowerResult, IrError> {
+    if module.rules.is_empty() {
+        return Err(IrError::NoRules {
+            path: module.source_path.display().to_string(),
+        });
+    }
     let mut ctx = LowerCtx::new(module, default_capacity, default_str_capacity);
     ctx.run()
 }
@@ -65,6 +70,9 @@ struct LowerCtx<'m> {
     /// Where each type and field was written (dgtlrift/cddlc#9).
     sources: Sources,
 
+    /// The generic parameters whose argument is a literal (`g<1>`), while
+    /// that instance is lowered: substituted as the literal.
+    literal_args: HashMap<SmolStr, Value>,
     warnings: Vec<IrWarning>,
 
     /// The type an inline map or array of just a group rule (`{ g }`, `[ g ]`)
@@ -89,6 +97,7 @@ impl<'m> LowerCtx<'m> {
             generics: HashMap::new(),
             output: IndexMap::new(),
             sources: Sources::default(),
+            literal_args: HashMap::new(),
             warnings: Vec::new(),
             inline_groups: HashMap::new(),
             and_merges: Vec::new(),
@@ -393,6 +402,8 @@ impl<'m> LowerCtx<'m> {
         ty: &Type,
         meta: &PragmaMeta,
     ) -> Result<TypeDef, IrError> {
+        let simplified = self.without_parens(ty, name, true)?;
+        let ty = &simplified;
         // A type with multiple choices → Enum
         if ty.choices.len() > 1 {
             return self.lower_as_enum(name, ty, meta);
@@ -439,11 +450,11 @@ impl<'m> LowerCtx<'m> {
                     self.lower_tagged_type(name, &inner.node, &inner_meta)
                 }
                 None => {
-                    self.warn_any_tag(name);
+                    let constraints = self.tag_numbers_constraint(&tag.node, &inner.node, name)?;
                     Ok(TypeDef::Alias(AliasDef {
                         name: name.into(),
                         ty: TypeRef::Primitive(Primitive::Any),
-                        constraints: vec![],
+                        constraints,
                         tagged: meta.tag,
                         doc: meta.doc.clone(),
                         deprecated: meta.deprecated,
@@ -491,8 +502,12 @@ impl<'m> LowerCtx<'m> {
             }
 
             // `#mt.ai` → the type it stands for (RFC 8610 §3.6)
-            Type2::MajorType(mt, ai) => {
-                let (ty, constraints) = major_type(*mt, *ai);
+            Type2::MajorType(..) | Type2::SimpleBy(_) => {
+                let (ty, constraints) = match &t1.base.node {
+                    Type2::SimpleBy(arg) => self.simple_by(&arg.node, name),
+                    Type2::MajorType(mt, ai) => major_type(*mt, *ai),
+                    _ => unreachable!(),
+                };
                 Ok(TypeDef::Alias(AliasDef {
                     name: name.into(),
                     ty,
@@ -695,6 +710,7 @@ impl<'m> LowerCtx<'m> {
         let mut fields = Vec::new();
         let mut computed = None;
         for e in choices.iter().flat_map(|gc| gc.entries.iter()) {
+            let e = &self.literal_key(e);
             match &e.node.kind {
                 MemberKind::KeyValue { key, value, .. }
                     if matches!(key.node, cddlc_parser::MemberKey::Type(_)) =>
@@ -876,6 +892,17 @@ impl<'m> LowerCtx<'m> {
                         }
                     }
                 }
+                // A generic group (`interval<X>`): its members, the arguments
+                // substituted as written (RFC 9165 Figure 1).
+                Some(Type2::Typename { name, args }) => {
+                    match self.generic_group_alternatives(name.node.as_str(), args) {
+                        Some(g) => g,
+                        None => {
+                            plain(&mut alts);
+                            continue;
+                        }
+                    }
+                }
                 Some(Type2::Unwrap(name)) => match self.unwrap_alternatives(name.node.as_str()) {
                     Some(g) => g,
                     None => return Err(unsupported("`~` on a type other than a map or array")),
@@ -979,33 +1006,75 @@ impl<'m> LowerCtx<'m> {
                 Some(bits) => Ok(vec![Constraint::Bits(bits)]),
                 None => unchecked(self, "'.bits' with this operand".into()),
             },
-            // `1 .plus 2` and `"a" .cat "b"` (RFC 9165) compute a literal.
-            CtlOp::Other(name) if name == "plus" || name == "cat" => match (base, operand) {
-                (Type2::Value(a), Type2::Value(b)) => match fold_literal(name, a, b) {
-                    Some(v) => Ok(vec![Constraint::Eq(v)]),
-                    None => Err(IrError::InvalidControlOp {
+            // `1 .plus 2`, `"a" .cat "b"` and `"a" .det "b"` (RFC 9165 §2)
+            // compute a literal, from literals or rules that are one.
+            CtlOp::Other(name) if name == "plus" || name == "cat" || name == "det" => {
+                let a = self.const_value_of(base, depth);
+                let b = self.const_value_of(operand, depth);
+                match (a, b) {
+                    (Some(a), Some(b)) => match fold_computed(name, a, b) {
+                        Some(v) => Ok(vec![Constraint::Eq(v)]),
+                        None => Err(IrError::InvalidControlOp {
+                            op: format!(".{name}"),
+                            ty: "operands of these kinds".into(),
+                            rule: rule.to_owned(),
+                        }),
+                    },
+                    _ => unchecked(
+                        self,
+                        format!("'.{name}' on a type that isn't one literal value"),
+                    ),
+                }
+            }
+            // `tstr .abnf grammar` (RFC 9165 §3): checked by validate, and by
+            // generated code as a regular expression when the grammar has one.
+            CtlOp::Other(name) if name == "abnf" || name == "abnfb" => {
+                let src = match self.const_value_of(operand, depth) {
+                    Some(LiteralValue::Text(t)) => t,
+                    Some(LiteralValue::Bytes(b)) => match String::from_utf8(b) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            return Err(IrError::InvalidAbnf {
+                                op: format!(".{name}"),
+                                rule: rule.to_owned(),
+                                reason: "the ABNF isn't UTF-8".into(),
+                            })
+                        }
+                    },
+                    _ => {
+                        return unchecked(
+                            self,
+                            format!("'.{name}' whose ABNF isn't a string cddlc can work out"),
+                        )
+                    }
+                };
+                let grammar =
+                    crate::abnf::Grammar::parse(&src).map_err(|reason| IrError::InvalidAbnf {
                         op: format!(".{name}"),
-                        ty: "operands of these kinds".into(),
                         rule: rule.to_owned(),
+                        reason,
+                    })?;
+                let text = matches!(base, Type2::Typename { name: t, args } if args.is_empty()
+                    && Primitive::from_prelude(t.node.as_str()) == Some(Primitive::Tstr));
+                let mut out = vec![Constraint::Abnf {
+                    grammar: src,
+                    bytes: name == "abnfb",
+                }];
+                match grammar.to_regexp() {
+                    Some(pattern) if text => out.push(Constraint::Regexp {
+                        pattern,
+                        hook: hook.map(str::to_owned),
                     }),
-                },
-                _ => unchecked(self, format!("'.{name}' on a value other than a literal")),
-            },
-            // `"a" .det "b"` (RFC 9165 §3): `.cat` of the operands, each dedented.
-            CtlOp::Other(name) if name == "det" => match (base, operand) {
-                (Type2::Value(Value::Text(a)), Type2::Value(Value::Text(b))) => {
-                    Ok(vec![Constraint::Eq(LiteralValue::Text(
-                        dedent(a) + &dedent(b),
-                    ))])
+                    _ => self.warn_once(
+                        rule,
+                        format!(
+                            "'.{name}' is checked by cddlc validate, not by generated code \
+                             (its grammar is recursive, goes beyond ASCII, or applies to bytes)"
+                        ),
+                    ),
                 }
-                (Type2::Value(Value::Bytes(a)), Type2::Value(Value::Bytes(b))) => {
-                    let (a, b) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
-                    Ok(vec![Constraint::Eq(LiteralValue::Bytes(
-                        (dedent(&a) + &dedent(&b)).into_bytes(),
-                    ))])
-                }
-                _ => unchecked(self, "'.det' on a value other than a literal".into()),
-            },
+                Ok(out)
+            }
             // `T .feature "name"` (RFC 9165 §4) is `T`: the feature only names what
             // the schema uses.
             CtlOp::Other(name) if name == "feature" => Ok(vec![]),
@@ -1033,9 +1102,7 @@ impl<'m> LowerCtx<'m> {
                     None => unchecked(self, format!("'.{name}' with this operand")),
                 }
             }
-            CtlOp::Other(name)
-                if name == "abnf" || name == "abnfb" || name == "printf" || name == "join" =>
-            {
+            CtlOp::Other(name) if name == "printf" || name == "join" => {
                 unchecked(self, format!("'.{name}'"))
             }
             _ => lower_type_op(op, base, rule, hook, &mut self.warnings),
@@ -1328,6 +1395,38 @@ impl<'m> LowerCtx<'m> {
     /// The alternatives of the group named `name` (each a list of entries), when
     /// it is a group: a group rule, extensions with `//=`, or a group socket
     /// (`$$g`), which may have none. `None` when `name` is a type.
+    /// A generic group rule's alternatives, with `args` substituted: `None`
+    /// when `name` isn't a generic group taking that many arguments.
+    fn generic_group_alternatives(
+        &self,
+        name: &str,
+        args: &[Spanned<Type>],
+    ) -> Option<Vec<Vec<Spanned<cddlc_parser::MemberEntry>>>> {
+        let r = self.module.rules.iter().map(|sr| &sr.node).find(|r| {
+            r.name.node.0 == name && r.generic_params.len() == args.len() && !args.is_empty()
+        })?;
+        let RuleKind::Group { group, .. } = &r.kind else {
+            return None;
+        };
+        let group = strip_parens(&group.node);
+        // `t<T> = (T / null)`: a parenthesized type, not a group of members.
+        if let [gc] = group.choices.as_slice() {
+            if let [e] = gc.entries.as_slice() {
+                if e.node.occurrence.is_none() && matches!(e.node.kind, MemberKind::Type(_)) {
+                    return None;
+                }
+            }
+        }
+        let map: crate::subst::Args = r
+            .generic_params
+            .iter()
+            .zip(args)
+            .map(|(p, a)| (p.node.0.to_string(), a.node.clone()))
+            .collect();
+        let g = crate::subst::group(group, &map);
+        Some(g.choices.into_iter().map(|c| c.entries).collect())
+    }
+
     fn group_alternatives(
         &self,
         name: &str,
@@ -1520,6 +1619,7 @@ impl<'m> LowerCtx<'m> {
         entry: &Spanned<cddlc_parser::MemberEntry>,
         rule_name: &str,
     ) -> Result<FieldDef, IrError> {
+        let entry = &self.literal_key(entry);
         let me = &entry.node;
 
         // Occurrence
@@ -1906,13 +2006,30 @@ impl<'m> LowerCtx<'m> {
 
         // Build substitution map: param name → concrete TypeRef
         let mut subst: HashMap<SmolStr, TypeRef> = HashMap::new();
+        let saved = self.literal_args.clone();
         for (param, arg) in params.iter().zip(args.iter()) {
             let tr = self.lower_type_single(&arg.node, instance_name)?;
             subst.insert(param.clone(), tr);
+            // A literal argument stays that literal (`g<1>`), not its type.
+            match arg.node.choices.as_slice() {
+                [c] if c.node.ops.is_empty() => match &c.node.base.node {
+                    Type2::Value(v) => {
+                        self.literal_args.insert(param.clone(), v.clone());
+                    }
+                    _ => {
+                        self.literal_args.remove(param);
+                    }
+                },
+                _ => {
+                    self.literal_args.remove(param);
+                }
+            }
         }
 
         // Substitute into the template rule and lower it under the instance name
-        self.lower_rule_with_subst(instance_name, template_rule, &subst, meta)
+        let lowered = self.lower_rule_with_subst(instance_name, template_rule, &subst, meta);
+        self.literal_args = saved;
+        lowered
     }
 
     fn lower_rule_with_subst(
@@ -1979,12 +2096,46 @@ impl<'m> LowerCtx<'m> {
         );
 
         match &me.kind {
-            MemberKind::KeyValue { key, .. }
+            MemberKind::KeyValue { key, value, .. }
                 if matches!(key.node, cddlc_parser::MemberKey::Type(_)) =>
             {
-                Err(IrError::Unsupported {
-                    rule: rule_name.into(),
-                    reason: "a member with a computed key in a generic group".into(),
+                // A key computed from the parameters (`(BASE .plus 1) => int`,
+                // RFC 9165 Figure 1): one literal once they're substituted.
+                let cddlc_parser::MemberKey::Type(k) = &key.node else {
+                    unreachable!()
+                };
+                let field_key = match self.const_value(&self.substitute_type(k, subst), 0) {
+                    Some(LiteralValue::Uint(n)) => FieldKey::Uint(n),
+                    Some(LiteralValue::Int(n)) => FieldKey::Int(n),
+                    Some(LiteralValue::Text(t)) => FieldKey::Text(t.as_str().into()),
+                    _ => {
+                        return Err(IrError::Unsupported {
+                            rule: rule_name.into(),
+                            reason: "a member with a computed key in a generic group that \
+                                     isn't one integer or text value"
+                                .into(),
+                        })
+                    }
+                };
+                let field_name: SmolStr = match &field_key {
+                    FieldKey::Text(t) => t.clone(),
+                    FieldKey::Uint(n) => format!("key_{n}").into(),
+                    FieldKey::Int(n) => format!("key_neg{}", n.unsigned_abs()).into(),
+                    #[allow(unreachable_patterns)]
+                    _ => "field".into(),
+                };
+                let subst_type = self.substitute_type(&value.node, subst);
+                let (ty, constraints) =
+                    self.lower_field_type(&subst_type, rule_name, &field_name)?;
+                Ok(FieldDef {
+                    name: field_name,
+                    key: field_key,
+                    ty,
+                    occurrence,
+                    constraints,
+                    default: None,
+                    doc: None,
+                    deprecated: false,
                 })
             }
             MemberKind::KeyValue { key, value, .. } => {
@@ -2068,6 +2219,11 @@ impl<'m> LowerCtx<'m> {
         match &t2.node {
             // Direct type parameter reference — substitute it
             Type2::Typename { name, args } if args.is_empty() => {
+                if subst.contains_key(name.node.as_str()) {
+                    if let Some(v) = self.literal_args.get(name.node.as_str()) {
+                        return Spanned::new(Type2::Value(v.clone()), t2.span);
+                    }
+                }
                 if let Some(replacement) = subst.get(name.node.as_str()) {
                     if let TypeRef::Primitive(p) = replacement {
                         let new_name = primitive_to_prelude_name(p);
@@ -2105,6 +2261,37 @@ impl<'m> LowerCtx<'m> {
                 let new_group = self.substitute_group(&group.node, subst);
                 Spanned::new(Type2::Group(Spanned::new(new_group, group.span)), t2.span)
             }
+            // Into a tag's content and number, and a simple value's number.
+            Type2::Tagged { tag, inner } => Spanned::new(
+                Type2::Tagged {
+                    tag: *tag,
+                    inner: Box::new(Spanned::new(
+                        self.substitute_type(&inner.node, subst),
+                        inner.span,
+                    )),
+                },
+                t2.span,
+            ),
+            Type2::TaggedBy { tag, inner } => Spanned::new(
+                Type2::TaggedBy {
+                    tag: Box::new(Spanned::new(
+                        self.substitute_type(&tag.node, subst),
+                        tag.span,
+                    )),
+                    inner: Box::new(Spanned::new(
+                        self.substitute_type(&inner.node, subst),
+                        inner.span,
+                    )),
+                },
+                t2.span,
+            ),
+            Type2::SimpleBy(arg) => Spanned::new(
+                Type2::SimpleBy(Box::new(Spanned::new(
+                    self.substitute_type(&arg.node, subst),
+                    arg.span,
+                ))),
+                t2.span,
+            ),
 
             _ => t2.clone(),
         }
@@ -2132,8 +2319,18 @@ impl<'m> LowerCtx<'m> {
                                     self.substitute_type(&value.node, subst),
                                     value.span,
                                 );
+                                // A computed key (`(BASE .plus 1) => int`, RFC 9165).
+                                let key = match &key.node {
+                                    cddlc_parser::MemberKey::Type(t) => Spanned::new(
+                                        cddlc_parser::MemberKey::Type(
+                                            self.substitute_type(t, subst),
+                                        ),
+                                        key.span,
+                                    ),
+                                    _ => key.clone(),
+                                };
                                 MemberKind::KeyValue {
-                                    key: key.clone(),
+                                    key,
                                     value: new_value,
                                     cut: *cut,
                                 }
@@ -2409,6 +2606,8 @@ impl<'m> LowerCtx<'m> {
         ty: &Type,
         rule_name: &str,
     ) -> Result<(TypeRef, Vec<Constraint>), IrError> {
+        let simplified = self.without_parens(ty, rule_name, false)?;
+        let ty = &simplified;
         if ty.choices.len() > 1 {
             // Inline choice — produce TypeRef::Choice
             let refs: Vec<TypeRef> = ty
@@ -2433,6 +2632,20 @@ impl<'m> LowerCtx<'m> {
         // A major type's constraints (`#1` is a negative integer).
         if let Type2::MajorType(mt, ai) = &t1.base.node {
             constraints.extend(major_type(*mt, *ai).1);
+        }
+        // A simple value given as a type (`#7.<...>`).
+        if let Type2::SimpleBy(arg) = &t1.base.node {
+            constraints.extend(self.simple_by(&arg.node, rule_name).1);
+        }
+        // A tag whose number is a type of several numbers: checked by validate.
+        if let Type2::TaggedBy { tag, inner } = &t1.base.node {
+            if self.tag_number(&tag.node, 0).is_none() {
+                constraints.extend(self.tag_numbers_constraint(
+                    &tag.node,
+                    &inner.node,
+                    rule_name,
+                )?);
+            }
         }
         // The prelude's `nint` is `#1`.
         if matches!(&t1.base.node, Type2::Typename { name, args } if args.is_empty() && name.node.as_str() == "nint")
@@ -2495,12 +2708,11 @@ impl<'m> LowerCtx<'m> {
                     let inner_tr = self.lower_type_single(&inner.node, rule_name)?;
                     Ok(TypeRef::Tagged(CborTag(n), Box::new(inner_tr)))
                 }
-                None => {
-                    self.warn_any_tag(rule_name);
-                    Ok(TypeRef::Primitive(Primitive::Any))
-                }
+                // Its constraint comes with the member's (lower_type_to_ref).
+                None => Ok(TypeRef::Primitive(Primitive::Any)),
             },
             Type2::MajorType(mt, ai) => Ok(major_type(*mt, *ai).0),
+            Type2::SimpleBy(arg) => Ok(self.simple_by(&arg.node, rule_name).0),
             Type2::Any => Ok(TypeRef::Primitive(Primitive::Any)),
             Type2::Unwrap(id) => self.resolve_typeref(id.node.as_str(), rule_name),
             Type2::Map(_) | Type2::Array(_) | Type2::Group(_) => {
@@ -2570,20 +2782,19 @@ impl<'m> LowerCtx<'m> {
     }
 }
 
-/// `a .plus b` (numbers) or `a .cat b` (text or bytes) as one literal.
-/// `text` without the leading whitespace its non-blank lines share (RFC 9165
+/// `text` without the leading spaces its non-blank lines share (RFC 9165 §2.3,
 /// `.det`).
 fn dedent(text: &str) -> String {
     let indent = text
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start_matches([' ', '\t']).len())
+        .map(|l| l.len() - l.trim_start_matches(' ').len())
         .min()
         .unwrap_or(0);
     text.split_inclusive('\n')
         .map(|l| {
             if l.trim().is_empty() {
-                l.trim_start_matches([' ', '\t'])
+                l.trim_start_matches(' ')
             } else {
                 &l[indent.min(l.len())..]
             }
@@ -2591,37 +2802,53 @@ fn dedent(text: &str) -> String {
         .collect()
 }
 
-fn fold_literal(op: &str, a: &Value, b: &Value) -> Option<LiteralValue> {
-    let (a, b) = (lower_value(a), lower_value(b));
-    Some(match (op, a, b) {
-        ("plus", LiteralValue::Uint(x), LiteralValue::Uint(y)) => {
-            LiteralValue::Uint(x.checked_add(y)?)
+/// `a .plus b`, `a .cat b` or `a .det b` (RFC 9165 §2). `.plus` keeps the
+/// target's kind: a float plus an integer is a float, an integer plus a float
+/// the floor of the sum. `.cat` and `.det` join the strings' bytes, the result
+/// the target's kind (text that must stay UTF-8); `.det` dedents both first.
+fn fold_computed(op: &str, a: LiteralValue, b: LiteralValue) -> Option<LiteralValue> {
+    let int = |v: &LiteralValue| match v {
+        LiteralValue::Uint(n) => Some(*n as i128),
+        LiteralValue::Int(n) => Some(*n as i128),
+        _ => None,
+    };
+    let from_i = |sum: i128| {
+        if sum >= 0 {
+            u64::try_from(sum).ok().map(LiteralValue::Uint)
+        } else {
+            i64::try_from(sum).ok().map(LiteralValue::Int)
         }
-        (
-            "plus",
-            x @ (LiteralValue::Uint(_) | LiteralValue::Int(_)),
-            y @ (LiteralValue::Uint(_) | LiteralValue::Int(_)),
-        ) => {
-            let as_i = |v: LiteralValue| match v {
-                LiteralValue::Uint(n) => n as i128,
-                LiteralValue::Int(n) => n as i128,
-                _ => 0,
-            };
-            let sum = as_i(x) + as_i(y);
-            if sum >= 0 {
-                LiteralValue::Uint(u64::try_from(sum).ok()?)
-            } else {
-                LiteralValue::Int(i64::try_from(sum).ok()?)
+    };
+    let bytes_of = |v: LiteralValue, dedented: bool| match v {
+        LiteralValue::Text(t) => Some(if dedented { dedent(&t) } else { t }.into_bytes()),
+        LiteralValue::Bytes(b) if dedented => {
+            Some(dedent(&String::from_utf8(b).ok()?).into_bytes())
+        }
+        LiteralValue::Bytes(b) => Some(b),
+        _ => None,
+    };
+    match op {
+        "plus" => match (&a, &b) {
+            (LiteralValue::Float(x), LiteralValue::Float(y)) => Some(LiteralValue::Float(x + y)),
+            (LiteralValue::Float(x), y) => Some(LiteralValue::Float(x + int(y)? as f64)),
+            (x, LiteralValue::Float(y)) => from_i(int(x)? + (*y).floor() as i128),
+            (x, y) => from_i(int(x)? + int(y)?),
+        },
+        "cat" | "det" => {
+            let text = matches!(a, LiteralValue::Text(_));
+            if !matches!(a, LiteralValue::Text(_) | LiteralValue::Bytes(_)) {
+                return None;
             }
+            let mut joined = bytes_of(a, op == "det")?;
+            joined.extend(bytes_of(b, op == "det")?);
+            Some(if text {
+                LiteralValue::Text(String::from_utf8(joined).ok()?)
+            } else {
+                LiteralValue::Bytes(joined)
+            })
         }
-        ("plus", LiteralValue::Float(x), LiteralValue::Float(y)) => LiteralValue::Float(x + y),
-        ("cat", LiteralValue::Text(x), LiteralValue::Text(y)) => LiteralValue::Text(x + &y),
-        ("cat", LiteralValue::Bytes(mut x), LiteralValue::Bytes(y)) => {
-            x.extend(y);
-            LiteralValue::Bytes(x)
-        }
-        _ => return None,
-    })
+        _ => None,
+    }
 }
 
 /// The most alternatives group choices can make one map or array (the product
@@ -2921,41 +3148,291 @@ impl LowerCtx<'_> {
     /// The one tag number a type given for it stands for (RFC 9682 §3.2):
     /// an unsigned integer, or a rule that is one (`TAG = 1234`). `None` for
     /// a type of several numbers (`uint`, `1..5`).
-    fn tag_number(&self, t: &Type, depth: usize) -> Option<u64> {
-        if depth > 16 || t.choices.len() != 1 {
+    /// The literal a type is, when it's exactly one: a literal, a rule or a
+    /// parenthesized type that is one, or `.plus` / `.cat` / `.det` of such
+    /// (RFC 9165 §2), as `"full-date" .cat rfc3339` with `rfc3339 = '...'`.
+    fn const_value(&self, t: &Type, depth: usize) -> Option<LiteralValue> {
+        if depth > 32 {
             return None;
         }
-        let t1 = &t.choices[0].node;
-        if !t1.ops.is_empty() {
+        let [t1] = t.choices.as_slice() else {
+            return None;
+        };
+        let t1 = &t1.node;
+        let mut v = self.const_value_of(&t1.base.node, depth + 1)?;
+        for op in &t1.ops {
+            let cddlc_parser::TypeOp::Control { op, operand } = op else {
+                return None;
+            };
+            let cddlc_parser::CtlOp::Other(name) = &op.node else {
+                return None;
+            };
+            if !matches!(name.as_str(), "plus" | "cat" | "det") {
+                return None;
+            }
+            let w = self.const_value_of(&operand.node, depth + 1)?;
+            v = fold_computed(name, v, w)?;
+        }
+        Some(v)
+    }
+
+    fn const_value_of(&self, t2: &Type2, depth: usize) -> Option<LiteralValue> {
+        if depth > 32 {
             return None;
         }
-        match &t1.base.node {
-            Type2::Value(Value::Uint(n)) => Some(*n),
+        match t2 {
+            Type2::Value(v) => Some(lower_value(v)),
             Type2::Typename { name, args } if args.is_empty() => {
                 self.module.rules.iter().find_map(|r| match &r.node.kind {
                     cddlc_parser::RuleKind::Type { ty, extend: false }
-                        if r.node.name.node.as_str() == name.node.as_str() =>
+                        if r.node.name.node.as_str() == name.node.as_str()
+                            && r.node.generic_params.is_empty() =>
                     {
-                        self.tag_number(&ty.node, depth + 1)
+                        self.const_value(&ty.node, depth + 1)
                     }
                     _ => None,
                 })
             }
+            Type2::Group(g) => match strip_parens(&g.node).choices.as_slice() {
+                [gc] => match gc.entries.as_slice() {
+                    [e] if e.node.occurrence.is_none() => match &e.node.kind {
+                        MemberKind::Type(t) => self.const_value(&t.node, depth + 1),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
             _ => None,
         }
     }
 
-    /// A tag whose number is a type of several numbers: held as any item, as
-    /// `#6` is, so neither its number nor its content is checked.
-    fn warn_any_tag(&mut self, rule: &str) {
+    /// `ty` without a parenthesized type that operators apply to: `("a" .cat
+    /// "b") .cat "c"` as the literal it computes to, `(tstr) .size 3` as `tstr
+    /// .size 3`. A parenthesized choice with operators (`(1 / 2) .ne 1`) isn't
+    /// supported as a rule (it was taken for a map); a member's is left as it
+    /// is (`? origin: ("viewport" / "document") .default "viewport"`).
+    fn without_parens(&self, ty: &Type, rule: &str, rule_level: bool) -> Result<Type, IrError> {
+        let [c] = ty.choices.as_slice() else {
+            return Ok(ty.clone());
+        };
+        let t1 = &c.node;
+        let Type2::Group(g) = &t1.base.node else {
+            return Ok(ty.clone());
+        };
+        if t1.ops.is_empty() {
+            return Ok(ty.clone());
+        }
+        let inner = match strip_parens(&g.node).choices.as_slice() {
+            [gc] => match gc.entries.as_slice() {
+                [e] if e.node.occurrence.is_none() => match &e.node.kind {
+                    MemberKind::Type(t) => t.node.clone(),
+                    _ => return Ok(ty.clone()),
+                },
+                _ => return Ok(ty.clone()),
+            },
+            _ => return Ok(ty.clone()),
+        };
+        let one = |t2: Type2, ops: Vec<cddlc_parser::TypeOp>| Type {
+            choices: vec![Spanned::new(
+                cddlc_parser::Type1 {
+                    base: Spanned::new(t2, t1.base.span),
+                    ops,
+                },
+                c.span,
+            )],
+        };
+        if let Some(v) = self.const_value(ty, 0) {
+            let v = match v {
+                LiteralValue::Uint(n) => Value::Uint(n),
+                LiteralValue::Int(n) => Value::Int(n),
+                LiteralValue::Float(f) => Value::Float(f),
+                LiteralValue::Text(t) => Value::Text(t),
+                LiteralValue::Bytes(b) => Value::Bytes(b),
+                LiteralValue::Bool(_) | LiteralValue::Null => return Ok(ty.clone()),
+            };
+            return Ok(one(Type2::Value(v), vec![]));
+        }
+        match inner.choices.as_slice() {
+            [ic] if ic.node.ops.is_empty() => Ok(one(ic.node.base.node.clone(), t1.ops.clone())),
+            _ if !rule_level => Ok(ty.clone()),
+            _ => Err(IrError::Unsupported {
+                rule: rule.into(),
+                reason: "a control operator or range on a parenthesized choice or operation \
+                         (`(a / b) .op x`)"
+                    .into(),
+            }),
+        }
+    }
+
+    /// A member whose key is a type that is one literal (`(X .plus 1) => int`
+    /// with `X = 0`, RFC 9165 Figure 1) as a member with that literal key.
+    fn literal_key(
+        &self,
+        entry: &Spanned<cddlc_parser::MemberEntry>,
+    ) -> Spanned<cddlc_parser::MemberEntry> {
+        let MemberKind::KeyValue { key, value, cut } = &entry.node.kind else {
+            return entry.clone();
+        };
+        let cddlc_parser::MemberKey::Type(t) = &key.node else {
+            return entry.clone();
+        };
+        let v = match self.const_value(t, 0) {
+            Some(LiteralValue::Uint(n)) => Value::Uint(n),
+            Some(LiteralValue::Int(n)) => Value::Int(n),
+            Some(LiteralValue::Text(s)) => Value::Text(s),
+            Some(LiteralValue::Bytes(b)) => Value::Bytes(b),
+            _ => return entry.clone(),
+        };
+        let mut out = entry.clone();
+        out.node.kind = MemberKind::KeyValue {
+            key: Spanned::new(cddlc_parser::MemberKey::Value(v), key.span),
+            value: value.clone(),
+            cut: *cut,
+        };
+        out
+    }
+
+    fn tag_number(&self, t: &Type, depth: usize) -> Option<u64> {
+        match self.head_numbers(t, depth)?.as_slice() {
+            [(a, b)] if a == b => Some(*a),
+            _ => None,
+        }
+    }
+
+    /// The numbers a head-number type names (RFC 9682 §3.2), as inclusive
+    /// ranges: an unsigned integer, a range of them, `uint`, a choice of these,
+    /// or a rule that is one. `None` when the type isn't a set of unsigned
+    /// integers cddlc can work out.
+    fn head_numbers(&self, t: &Type, depth: usize) -> Option<Vec<(u64, u64)>> {
+        if depth > 16 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for c in &t.choices {
+            let t1 = &c.node;
+            match t1.ops.as_slice() {
+                [] => out.extend(self.head_numbers_of(&t1.base.node, depth)?),
+                [cddlc_parser::TypeOp::Range { upper, inclusive }] => {
+                    let lo = self.one_number(&t1.base.node, depth)?;
+                    let hi = self.one_number(&upper.node, depth)?;
+                    let hi = if *inclusive { hi } else { hi.checked_sub(1)? };
+                    if lo <= hi {
+                        out.push((lo, hi));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        // Sorted and merged, so one number reads as one range.
+        out.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (lo, hi) in out {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        Some(merged)
+    }
+
+    fn head_numbers_of(&self, t2: &Type2, depth: usize) -> Option<Vec<(u64, u64)>> {
+        match t2 {
+            Type2::Value(Value::Uint(n)) => Some(vec![(*n, *n)]),
+            Type2::Typename { name, args } if args.is_empty() => {
+                if name.node.as_str() == "uint" {
+                    return Some(vec![(0, u64::MAX)]);
+                }
+                self.module.rules.iter().find_map(|r| match &r.node.kind {
+                    cddlc_parser::RuleKind::Type { ty, extend: false }
+                        if r.node.name.node.as_str() == name.node.as_str() =>
+                    {
+                        self.head_numbers(&ty.node, depth + 1)
+                    }
+                    _ => None,
+                })
+            }
+            Type2::Group(g) => match strip_parens(&g.node).choices.as_slice() {
+                [gc] => match gc.entries.as_slice() {
+                    [e] if e.node.occurrence.is_none() => match &e.node.kind {
+                        MemberKind::Type(t) => self.head_numbers(&t.node, depth + 1),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn one_number(&self, t2: &Type2, depth: usize) -> Option<u64> {
+        match self.head_numbers_of(t2, depth)?.as_slice() {
+            [(a, b)] if a == b => Some(*a),
+            _ => None,
+        }
+    }
+
+    /// The constraint of a tag whose number is a type of several numbers
+    /// (`#6.<1668546817..1668612095>(bstr)`): the numbers and the content, for
+    /// `cddlc validate`; generated code holds the item as `any`.
+    fn tag_numbers_constraint(
+        &mut self,
+        tag: &Type,
+        inner: &Type,
+        rule: &str,
+    ) -> Result<Vec<Constraint>, IrError> {
+        let Some(numbers) = self.head_numbers(tag, 0) else {
+            self.warn_once(
+                rule,
+                "its tag number is a type cddlc can't reduce to numbers (`#6.<type>(...)`, \
+                 RFC 9682): it's held as any item, and neither the tag number nor its content is \
+                 checked"
+                    .into(),
+            );
+            return Ok(vec![]);
+        };
+        self.warn_once(
+            rule,
+            "its tag number is a type of several numbers (`#6.<type>(...)`, RFC 9682): \
+             generated code holds it as any item; cddlc validate checks the tag number and \
+             content"
+                .into(),
+        );
+        let (ty, constraints) = self.lower_type_to_ref(inner, rule)?;
+        Ok(vec![Constraint::TagNumbers {
+            numbers,
+            ty: Box::new(ty),
+            constraints,
+        }])
+    }
+
+    /// `#7.<type>` (RFC 9682 §3.2): one number is `#7.n`; `20` and `21`
+    /// together are `bool`; any other is any simple value or float, held as any.
+    fn simple_by(&mut self, arg: &Type, rule: &str) -> (TypeRef, Vec<Constraint>) {
+        match self.head_numbers(arg, 0).as_deref() {
+            Some([(a, b)]) if a == b => major_type(7, Some(*a)),
+            Some([(20, 21)]) => (TypeRef::Primitive(Primitive::Bool), vec![]),
+            _ => {
+                self.warn_once(
+                    rule,
+                    "its simple value is a type of several numbers (`#7.<type>`, RFC 9682): \
+                     it's held as any item, and not checked"
+                        .into(),
+                );
+                (TypeRef::Primitive(Primitive::Any), vec![])
+            }
+        }
+    }
+
+    /// An unchecked-construct warning, once per rule: a member's type may be
+    /// lowered more than once.
+    fn warn_once(&mut self, rule: &str, message: String) {
         let w = IrWarning {
             rule: Some(rule.to_owned()),
-            message: "its tag number is a type of several numbers (`#6.<type>(...)`, RFC 9682): \
-                      it's held as any item, and neither the tag number nor its content is checked"
-                .into(),
+            message,
             kind: crate::error::IrWarningKind::UncheckedControlOp,
         };
-        // Once per rule: a member's type may be lowered more than once.
         if !self
             .warnings
             .iter()

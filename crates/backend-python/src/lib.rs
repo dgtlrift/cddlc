@@ -569,7 +569,8 @@ fn emit_constraint_checks(w: &mut IndentWriter, constraints: &[Constraint], expr
             w.line(&format!("if not ({check}):"));
             w.indent();
             w.line(&format!(
-                "raise DecodeError({at}, {desc:?}, _diag({expr}), constraint=True)"
+                "raise DecodeError({at}, {desc_lit}, _diag({expr}), constraint=True)",
+                desc_lit = q_lit(&desc)
             ));
             w.dedent();
         }
@@ -583,8 +584,8 @@ fn emit_constraint_checks(w: &mut IndentWriter, constraints: &[Constraint], expr
 /// dgtlrift/cddlc#176).
 fn py_key(key: &cddlc_ir::FieldKey, opts: &CodegenOptions) -> String {
     match key {
-        cddlc_ir::FieldKey::Text(t) => format!("{:?}", t.as_str()),
-        _ if opts.is_json() => format!("{:?}", cddlc_codegen::field_key_json(key)),
+        cddlc_ir::FieldKey::Text(t) => format!("{}", q_lit(&t.as_str())),
+        _ if opts.is_json() => format!("{}", q_lit(&cddlc_codegen::field_key_json(key))),
         _ => cddlc_codegen::field_key_json(key),
     }
 }
@@ -930,7 +931,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
         let named: Vec<String> = s
             .fields
             .iter()
-            .map(|f| format!("{:?}", f.name.as_str()))
+            .map(|f| format!("{}", q_lit(&f.name.as_str())))
             .collect();
         let key = py_from_raw(&r.key_ty, "key", "at + _seg(key)", opts);
         let val = py_from_raw(&r.val_ty, "value", "at + _seg(key)", opts);
@@ -1125,7 +1126,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     let kinds: Vec<String> = e
         .variants
         .iter()
-        .map(|v| format!("{:?}", to_pascal_case(&v.name)))
+        .map(|v| format!("{}", q_lit(&to_pascal_case(&v.name))))
         .collect();
 
     let mut value_types: Vec<String> = Vec::new();
@@ -1168,11 +1169,17 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
                 "def make_{vname}(cls, value: {t}) -> \"{class_name}\":"
             ));
             w.indent();
-            w.line(&format!("return cls(kind={vname:?}, value=value)"));
+            w.line(&format!(
+                "return cls(kind={vname_lit}, value=value)",
+                vname_lit = q_lit(&vname)
+            ));
         } else {
             w.line(&format!("def make_{vname}(cls) -> \"{class_name}\":"));
             w.indent();
-            w.line(&format!("return cls(kind={vname:?})"));
+            w.line(&format!(
+                "return cls(kind={vname_lit})",
+                vname_lit = q_lit(&vname)
+            ));
         }
         w.dedent();
         w.blank();
@@ -1185,7 +1192,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     w.indent();
     for v in &e.variants {
         let vname = to_pascal_case(&v.name);
-        w.line(&format!("case {vname:?}:"));
+        w.line(&format!("case {vname_lit}:", vname_lit = q_lit(&vname)));
         w.indent();
         let raw = if let Some(n) = int_literal(v) {
             n.to_string()
@@ -1196,7 +1203,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
             "None".to_owned()
         } else {
             // A text literal is written as its text.
-            format!("{:?}", cddlc_codegen::enum_variant_text(v))
+            format!("{}", q_lit(&cddlc_codegen::enum_variant_text(v)))
         };
         w.line(&format!("raw: Any = {raw}"));
         w.dedent();
@@ -1231,7 +1238,10 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     if let Some(v) = e.variants.iter().find(|v| is_nil(v)) {
         w.line("if raw is None:");
         w.indent();
-        w.line(&format!("return cls(kind={:?})", to_pascal_case(&v.name)));
+        w.line(&format!(
+            "return cls(kind={})",
+            q_lit(&to_pascal_case(&v.name))
+        ));
         w.dedent();
     }
     let text_lits: Vec<&EnumVariant> = e
@@ -1245,15 +1255,18 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         w.indent();
         for v in &text_lits {
             let text = cddlc_codegen::enum_variant_text(v);
-            w.line(&format!("if raw == {text:?}:"));
+            w.line(&format!("if raw == {text_lit}:", text_lit = q_lit(&text)));
             w.indent();
-            w.line(&format!("return cls(kind={:?})", to_pascal_case(&v.name)));
+            w.line(&format!(
+                "return cls(kind={})",
+                q_lit(&to_pascal_case(&v.name))
+            ));
             w.dedent();
         }
         if let Some(v) = tstr_payload {
             w.line(&format!(
-                "return cls(kind={:?}, value=raw)",
-                to_pascal_case(&v.name)
+                "return cls(kind={}, value=raw)",
+                q_lit(&to_pascal_case(&v.name))
             ));
         }
         w.dedent();
@@ -1273,22 +1286,25 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
             let n = int_literal(v).unwrap_or_default();
             w.line(&format!("if raw == {n}:"));
             w.indent();
-            w.line(&format!("return cls(kind={:?})", to_pascal_case(&v.name)));
+            w.line(&format!(
+                "return cls(kind={})",
+                q_lit(&to_pascal_case(&v.name))
+            ));
             w.dedent();
         }
         if let Some(v) = uint_payload {
             w.line("if raw >= 0:");
             w.indent();
             w.line(&format!(
-                "return cls(kind={:?}, value=raw)",
-                to_pascal_case(&v.name)
+                "return cls(kind={}, value=raw)",
+                q_lit(&to_pascal_case(&v.name))
             ));
             w.dedent();
         }
         if let Some(v) = int_payload {
             w.line(&format!(
-                "return cls(kind={:?}, value=raw)",
-                to_pascal_case(&v.name)
+                "return cls(kind={}, value=raw)",
+                q_lit(&to_pascal_case(&v.name))
             ));
         }
         w.dedent();
@@ -1298,8 +1314,8 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         w.line("if isinstance(raw, bool):");
         w.indent();
         w.line(&format!(
-            "return cls(kind={:?}, value=raw)",
-            to_pascal_case(&v.name)
+            "return cls(kind={}, value=raw)",
+            q_lit(&to_pascal_case(&v.name))
         ));
         w.dedent();
     }
@@ -1313,8 +1329,8 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         w.line("if isinstance(raw, (int, float)) and not isinstance(raw, bool):");
         w.indent();
         w.line(&format!(
-            "return cls(kind={:?}, value=float(raw))",
-            to_pascal_case(&v.name)
+            "return cls(kind={}, value=float(raw))",
+            q_lit(&to_pascal_case(&v.name))
         ));
         w.dedent();
     }
@@ -1323,8 +1339,8 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
             w.line("if isinstance(raw, bytes):");
             w.indent();
             w.line(&format!(
-                "return cls(kind={:?}, value=raw)",
-                to_pascal_case(&v.name)
+                "return cls(kind={}, value=raw)",
+                q_lit(&to_pascal_case(&v.name))
             ));
             w.dedent();
         }
@@ -1338,8 +1354,8 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         w.line("try:");
         w.indent();
         w.line(&format!(
-            "return cls(kind={:?}, value={}._from_raw(raw, at))",
-            to_pascal_case(&v.name),
+            "return cls(kind={}, value={}._from_raw(raw, at))",
+            q_lit(&to_pascal_case(&v.name)),
             to_pascal_case(n)
         ));
         w.dedent();
@@ -1356,8 +1372,8 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         .find(|v| has_payload(v) && matches!(&v.ty, TypeRef::Primitive(Primitive::Any)))
     {
         Some(v) => w.line(&format!(
-            "return cls(kind={:?}, value=raw)",
-            to_pascal_case(&v.name)
+            "return cls(kind={}, value=raw)",
+            q_lit(&to_pascal_case(&v.name))
         )),
         None => w.line(&format!(
             "raise DecodeError(at, \"one of {class_name}'s alternatives\", _diag(raw), attempts=attempts)"
@@ -1686,7 +1702,7 @@ fn py_literal(v: &LiteralValue) -> String {
         LiteralValue::Uint(n) => n.to_string(),
         LiteralValue::Int(n) => n.to_string(),
         LiteralValue::Float(f) => format!("{f:?}"),
-        LiteralValue::Text(s) => format!("{s:?}"),
+        LiteralValue::Text(s) => format!("{s_lit}", s_lit = q_lit(&s)),
         LiteralValue::Bytes(b) => format!(
             "bytes([{}])",
             b.iter()
@@ -1748,8 +1764,8 @@ fn py_to_raw(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> String {
                 ));
             }
             out.push_str(&format!(
-                "_no_alternative({expr}, {:?}))",
-                cddlc_codegen::cddl_type_text(ty)
+                "_no_alternative({expr}, {}))",
+                q_lit(&cddlc_codegen::cddl_type_text(ty))
             ));
             out
         }
@@ -1802,7 +1818,7 @@ fn py_member_at(key: &cddlc_ir::FieldKey, opts: &CodegenOptions) -> String {
         cddlc_ir::FieldKey::Uint(n) if !opts.is_json() => format!("[{n}]"),
         _ => text(&cddlc_codegen::field_key_json(key)),
     };
-    format!("at + {seg:?}")
+    format!("at + {seg_lit}", seg_lit = q_lit(&seg))
 }
 
 /// An item's path, as a Python expression: index `i` (an expression) after
@@ -1850,15 +1866,15 @@ fn py_from_raw(ty: &TypeRef, expr: &str, at: &str, opts: &CodegenOptions) -> Str
                 .iter()
                 .map(|t| {
                     format!(
-                        "({:?}, lambda _v: {})",
-                        cddlc_codegen::cddl_type_text(t),
+                        "({}, lambda _v: {})",
+                        q_lit(&cddlc_codegen::cddl_type_text(t)),
                         py_from_raw(t, "_v", at, opts)
                     )
                 })
                 .collect();
             format!(
-                "_choice({expr}, {at}, {:?}, {})",
-                cddlc_codegen::cddl_type_text(ty),
+                "_choice({expr}, {at}, {}, {})",
+                q_lit(&cddlc_codegen::cddl_type_text(ty)),
                 alts.join(", ")
             )
         }
@@ -2883,4 +2899,10 @@ fn not_a_test(w: &mut IndentWriter, class_name: &str) {
     if class_name.starts_with("Test") {
         w.line("__test__ = False");
     }
+}
+
+/// Text as a Python string literal: control characters escaped as Python
+/// writes them, not as Rust's `\u{7}` (dgtlrift/cddlc#137).
+fn q_lit<S: AsRef<str> + ?Sized>(s: &S) -> String {
+    cddlc_codegen::string_literal(s.as_ref(), cddlc_codegen::StringSyntax::Python)
 }

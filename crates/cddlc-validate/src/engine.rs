@@ -671,7 +671,13 @@ impl<'m> Ctx<'m> {
                         );
                     }
                 }
+                // The regular expression `.abnf` lowers to as well, for generated
+                // code: the grammar itself is checked below.
+                Constraint::Regexp { pattern, .. } if from_abnf(constraints, pattern) => {}
                 Constraint::Regexp { pattern, .. } => self.check_regexp(value, pattern, path),
+                Constraint::Abnf { grammar, bytes } => {
+                    self.check_abnf(value, grammar, *bytes, path)
+                }
                 Constraint::CborEmbedded(inner) => {
                     self.check_cbor_embedded(value, inner, false, path)
                 }
@@ -684,8 +690,100 @@ impl<'m> Ctx<'m> {
                     ty,
                     constraints,
                 } => self.check_text_encoded(value, *encoding, ty, constraints, path),
+                Constraint::TagNumbers {
+                    numbers,
+                    ty,
+                    constraints,
+                } => self.check_tag_numbers(value, numbers, ty, constraints, path),
             }
         }
+    }
+
+    /// `.abnf` / `.abnfb` (RFC 9165 §3): text or bytes that are the grammar's
+    /// start element, as code points (`.abnf`) or bytes (`.abnfb`).
+    fn check_abnf(&mut self, value: &Value, grammar: &str, bytes: bool, path: &mut Vec<PathSeg>) {
+        let op = if bytes { ".abnfb" } else { ".abnf" };
+        let input: Vec<u32> = match (value, bytes) {
+            (Value::Text(t), false) => t.chars().map(|c| c as u32).collect(),
+            (Value::Text(t), true) => t.bytes().map(u32::from).collect(),
+            (Value::Bytes(b), true) => b.iter().copied().map(u32::from).collect(),
+            (Value::Bytes(b), false) => match std::str::from_utf8(b) {
+                Ok(t) => t.chars().map(|c| c as u32).collect(),
+                Err(_) => {
+                    self.err(path, format!("{op}: the bytes aren't UTF-8 text"));
+                    return;
+                }
+            },
+            _ => {
+                self.err(
+                    path,
+                    format!("{op} applies to a string, found {}", kind_name(value)),
+                );
+                return;
+            }
+        };
+        match abnf_grammar(grammar) {
+            Ok(g) if g.matches(&input) => {}
+            Ok(_) => {
+                let first = grammar
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                self.err(
+                    path,
+                    format!("value doesn't match the {op} grammar ({first})"),
+                );
+            }
+            Err(e) => self.err(path, format!("schema error: invalid {op} grammar: {e}")),
+        }
+    }
+
+    /// A tag whose number is a type (RFC 9682 §3.2): its number in `numbers`,
+    /// its content `ty` with `constraints`.
+    fn check_tag_numbers(
+        &mut self,
+        value: &Value,
+        numbers: &[(u64, u64)],
+        ty: &TypeRef,
+        constraints: &[Constraint],
+        path: &mut Vec<PathSeg>,
+    ) {
+        let Value::Tag(n, inner) = value else {
+            // JSON has no tags: its value is the content.
+            if self.require_tags {
+                self.err(
+                    path,
+                    format!("expected a CBOR tag, found {}", kind_name(value)),
+                );
+            } else {
+                self.check_typeref(ty, value, path);
+                self.check_constraints(constraints, ty, value, path);
+            }
+            return;
+        };
+        if !numbers.iter().any(|(lo, hi)| (lo..=hi).contains(&n)) {
+            let want: Vec<String> = numbers
+                .iter()
+                .map(|(lo, hi)| {
+                    if lo == hi {
+                        lo.to_string()
+                    } else {
+                        format!("{lo}..{hi}")
+                    }
+                })
+                .collect();
+            self.err(
+                path,
+                format!(
+                    "expected a CBOR tag numbered {}, found tag {n}",
+                    want.join(" or ")
+                ),
+            );
+            return;
+        }
+        self.check_typeref(ty, inner, path);
+        self.check_constraints(constraints, ty, inner, path);
     }
 
     /// RFC 9741: text holding bytes, an integer or JSON, which must match `ty`.
@@ -1113,4 +1211,31 @@ fn primitive_name(p: &Primitive) -> &'static str {
         Primitive::Tstr => "tstr",
         Primitive::Any => "any",
     }
+}
+
+/// Whether `pattern` is the regular expression an `.abnf` among `constraints`
+/// lowered to.
+fn from_abnf(constraints: &[Constraint], pattern: &str) -> bool {
+    constraints.iter().any(|c| match c {
+        Constraint::Abnf { grammar, .. } => abnf_grammar(grammar)
+            .ok()
+            .and_then(|g| g.to_regexp())
+            .is_some_and(|re| re == pattern),
+        _ => false,
+    })
+}
+
+thread_local! {
+    /// Each `.abnf` grammar, parsed once.
+    static GRAMMARS: std::cell::RefCell<std::collections::HashMap<String, Result<std::rc::Rc<cddlc_ir::abnf::Grammar>, String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn abnf_grammar(src: &str) -> Result<std::rc::Rc<cddlc_ir::abnf::Grammar>, String> {
+    GRAMMARS.with(|g| {
+        g.borrow_mut()
+            .entry(src.to_owned())
+            .or_insert_with(|| cddlc_ir::abnf::Grammar::parse(src).map(std::rc::Rc::new))
+            .clone()
+    })
 }

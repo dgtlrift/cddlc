@@ -361,9 +361,9 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
     // error at the root, then the runtime.
     for (_, def) in &module.types {
         w.line(&format!(
-            "inline const char *cddl_name(const {} *) {{ return {:?}; }}",
+            "inline const char *cddl_name(const {} *) {{ return {}; }}",
             to_pascal_case(def.name()),
-            def.name()
+            q_lit(&def.name())
         ));
     }
     w.blank();
@@ -598,7 +598,7 @@ fn cpp_int_literal(v: &EnumVariant) -> Option<i128> {
 
 /// A C++ string literal and its byte length, for `nanocbor_put_tstrn`.
 fn cpp_str_lit(s: &str) -> (String, usize) {
-    (format!("{s:?}"), s.len())
+    (format!("{s_lit}", s_lit = q_lit(&s)), s.len())
 }
 
 fn emit_array_hpp(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
@@ -708,10 +708,49 @@ fn emit_alias_hpp(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
             Constraint::SizeRange { min: Some(n), .. } => Some(*n),
             _ => None,
         });
+        // A value pinned to a literal holds it (`greeting = "Domino's"`, `version
+        // = 1 .plus minor`), so a member of the type is valid as it starts
+        // (dgtlrift/cddlc#137); otherwise one its constraints allow.
+        let pinned = a.constraints.iter().find_map(|c| match c {
+            Constraint::Eq(LiteralValue::Text(t))
+                if matches!(a.ty, TypeRef::Primitive(Primitive::Tstr)) =>
+            {
+                Some(format!(
+                    "value{{std::string_view({}, {})}}",
+                    q_lit(t),
+                    t.len()
+                ))
+            }
+            Constraint::Eq(LiteralValue::Bytes(b))
+                if matches!(a.ty, TypeRef::Primitive(Primitive::Bstr)) =>
+            {
+                Some(format!("value{{{}}}", cpp_bytes_view(b)))
+            }
+            Constraint::Eq(LiteralValue::Uint(n)) => Some(format!("value{{{n}u}}")),
+            Constraint::Eq(LiteralValue::Int(n)) => Some(format!("value{{{n}}}")),
+            Constraint::Eq(LiteralValue::Bool(b)) => Some(format!("value{{{b}}}")),
+            _ => None,
+        });
+        let sampled = || match &a.ty {
+            TypeRef::Primitive(p) if size_n.is_none() => {
+                match cddlc_codegen::constrained_sample(p, &a.constraints) {
+                    Some(cddlc_codegen::SampleValue::Text(t)) => Some(format!(
+                        "value{{std::string_view({}, {})}}",
+                        q_lit(&t),
+                        t.len()
+                    )),
+                    Some(cddlc_codegen::SampleValue::Uint(n)) => Some(format!("value{{{n}u}}")),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let value_default = match (&a.ty, size_n) {
+            _ if pinned.is_some() => pinned.clone().expect("checked"),
+            _ if sampled().is_some() => sampled().expect("checked"),
             (TypeRef::Primitive(Primitive::Tstr), Some(n)) => {
                 let s = "a".repeat(n);
-                format!("value{{std::string_view({:?}, {n})}}", s)
+                format!("value{{std::string_view({}, {n})}}", q_lit(&s))
             }
             // An `any` is the `null` item by default (an empty one isn't one).
             (TypeRef::Primitive(Primitive::Any), _) => format!("value{CPP_NULL_ITEM}"),
@@ -1488,7 +1527,7 @@ fn rest_key_cpp(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> String {
 /// (dgtlrift/cddlc#176).
 fn cpp_key_write(key: &cddlc_ir::FieldKey) -> String {
     match key {
-        cddlc_ir::FieldKey::Text(t) => format!("nanocbor_put_tstr(enc, {:?});", t.as_str()),
+        cddlc_ir::FieldKey::Text(t) => format!("nanocbor_put_tstr(enc, {});", q_lit(&t.as_str())),
         cddlc_ir::FieldKey::Uint(n) => format!("nanocbor_fmt_uint(enc, {n}ULL);"),
         cddlc_ir::FieldKey::Int(n) if *n >= 0 => format!("nanocbor_fmt_uint(enc, {n}ULL);"),
         cddlc_ir::FieldKey::Int(n) => format!("nanocbor_fmt_int(enc, {n}LL);"),
@@ -2027,9 +2066,9 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 let fkey = f.name.as_str();
                 let cond = match &f.key {
                     cddlc_ir::FieldKey::Text(t) if int_keys => {
-                        format!("!key_is_int && key == {:?}", t.as_str())
+                        format!("!key_is_int && key == {}", q_lit(&t.as_str()))
                     }
-                    cddlc_ir::FieldKey::Text(t) => format!("key == {:?}", t.as_str()),
+                    cddlc_ir::FieldKey::Text(t) => format!("key == {}", q_lit(&t.as_str())),
                     cddlc_ir::FieldKey::Int(n) => format!("key_is_int && key_int == {n}LL"),
                     cddlc_ir::FieldKey::Uint(n) => {
                         format!("key_is_int && key_int == {}LL", (*n).min(i64::MAX as u64))
@@ -2096,13 +2135,13 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     }
                     if int_keys {
                         w.line(&format!(
-                            "if (key_is_int) detail::enter_index(key_int, {0:?}); else detail::enter(key, {0:?});",
-                            cddlc_codegen::cddl_type_text(&r.val_ty)
+                            "if (key_is_int) detail::enter_index(key_int, {0}); else detail::enter(key, {0});",
+                            q_lit(&cddlc_codegen::cddl_type_text(&r.val_ty))
                         ));
                     } else {
                         w.line(&format!(
-                            "detail::enter(key, {:?});",
-                            cddlc_codegen::cddl_type_text(&r.val_ty)
+                            "detail::enter(key, {});",
+                            q_lit(&cddlc_codegen::cddl_type_text(&r.val_ty))
                         ));
                     }
                     emit_cpp_decode_field(w, &r.val_ty, "e.second", &[], &r.name, "&map", opts);
@@ -2285,8 +2324,8 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             w.line(&format!("{entry} e{{}};"));
             emit_cpp_decode_field(w, &m.key_ty, "e.first", &[], "key", "&map", opts);
             w.line(&format!(
-                "detail::enter_key(e.first, {:?});",
-                cddlc_codegen::cddl_type_text(&m.val_ty)
+                "detail::enter_key(e.first, {});",
+                q_lit(&cddlc_codegen::cddl_type_text(&m.val_ty))
             ));
             emit_cpp_decode_field(w, &m.val_ty, "e.second", &[], "value", "&map", opts);
             cpp_leave(w);
@@ -2377,8 +2416,9 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
         {
             let text = cddlc_codegen::enum_variant_text(v);
             w.line(&format!(
-                "if (sv == std::string_view({text:?})) {{ {} }}",
-                make(v, "")
+                "if (sv == std::string_view({text_lit})) {{ {} }}",
+                make(v, ""),
+                text_lit = q_lit(&text)
             ));
         }
     }
@@ -2534,8 +2574,8 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
             w.dedent();
             w.line("}");
             w.line(&format!(
-                "detail::attempt(_attempts, {:?}, _depth);",
-                cddlc_codegen::cddl_variant_text(v)
+                "detail::attempt(_attempts, {}, _depth);",
+                q_lit(&cddlc_codegen::cddl_variant_text(v))
             ));
             w.dedent();
             w.line("}");
@@ -2557,7 +2597,8 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
             w.line("}");
         }
         None if named => w.line(&format!(
-            "return detail::fail({choice:?}, false, std::move(_attempts));"
+            "return detail::fail({choice_lit}, false, std::move(_attempts));",
+            choice_lit = q_lit(&choice)
         )),
         None => w.line(&fail_choice),
     }
@@ -2568,21 +2609,27 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
 fn cpp_enter_key(w: &mut IndentWriter, key: &cddlc_ir::FieldKey, ty: &TypeRef) {
     let expected = cddlc_codegen::cddl_type_text(ty);
     match key {
-        cddlc_ir::FieldKey::Text(t) => {
-            w.line(&format!("detail::enter({:?}, {expected:?});", t.as_str()))
-        }
-        cddlc_ir::FieldKey::Int(n) => w.line(&format!("detail::enter_index({n}LL, {expected:?});")),
+        cddlc_ir::FieldKey::Text(t) => w.line(&format!(
+            "detail::enter({}, {expected_lit});",
+            q_lit(&t.as_str()),
+            expected_lit = q_lit(&expected)
+        )),
+        cddlc_ir::FieldKey::Int(n) => w.line(&format!(
+            "detail::enter_index({n}LL, {expected_lit});",
+            expected_lit = q_lit(&expected)
+        )),
         cddlc_ir::FieldKey::Uint(n) => w.line(&format!(
-            "detail::enter_index({}LL, {expected:?});",
-            (*n).min(i64::MAX as u64)
+            "detail::enter_index({}LL, {expected_lit});",
+            (*n).min(i64::MAX as u64),
+            expected_lit = q_lit(&expected)
         )),
     }
 }
 
 fn cpp_enter_index(w: &mut IndentWriter, index: &str, ty: &TypeRef) {
     w.line(&format!(
-        "detail::enter_index(static_cast<long long>({index}), {:?});",
-        cddlc_codegen::cddl_type_text(ty)
+        "detail::enter_index(static_cast<long long>({index}), {});",
+        q_lit(&cddlc_codegen::cddl_type_text(ty))
     ));
 }
 
@@ -2592,7 +2639,10 @@ fn cpp_leave(w: &mut IndentWriter) {
 
 /// `return detail::fail("...")`: fails, saying what was expected.
 fn cpp_fail(expected: &str) -> String {
-    format!("return detail::fail({expected:?});")
+    format!(
+        "return detail::fail({expected_lit});",
+        expected_lit = q_lit(&expected)
+    )
 }
 
 fn emit_cpp_decode_field(
@@ -2613,12 +2663,12 @@ fn emit_cpp_decode_field(
                     w.line(&format!("if (!({check})) {{"));
                     w.indent();
                     w.line(&format!(
-                        "if (cb.on_error) cb.on_error(ctx, {{ErrorCode::ValidationFailed, {:?}}});",
-                        field_name
+                        "if (cb.on_error) cb.on_error(ctx, {{ErrorCode::ValidationFailed, {}}});",
+                        q_lit(&field_name)
                     ));
                     w.line(&format!(
-                        "return detail::fail({:?}, true);",
-                        cddlc_codegen::constraint_description(c)
+                        "return detail::fail({}, true);",
+                        q_lit(&cddlc_codegen::constraint_description(c))
                     ));
                     w.dedent();
                     w.line("}");
@@ -2668,15 +2718,15 @@ fn emit_cpp_decode_field(
                         "if ({read} >= 0) {{ *({dec_expr}) = _probe; {dest} = std::move(_alt); _matched = true; }}"
                     ));
                     w.line(&format!(
-                        "else detail::attempt(_attempts, {:?}, _depth);",
-                        cddlc_codegen::cddl_type_text(a)
+                        "else detail::attempt(_attempts, {}, _depth);",
+                        q_lit(&cddlc_codegen::cddl_type_text(a))
                     ));
                     w.dedent();
                     w.line("}");
                 }
                 w.line(&format!(
-                    "if (!_matched) return detail::fail({:?}, false, std::move(_attempts));",
-                    format!("one of {}", cddlc_codegen::cddl_type_text(ty))
+                    "if (!_matched) return detail::fail({}, false, std::move(_attempts));",
+                    q_lit(&format!("one of {}", cddlc_codegen::cddl_type_text(ty)))
                 ));
                 w.dedent();
                 w.line("}");
@@ -2803,7 +2853,7 @@ fn cpp_sample_lit(v: &cddlc_codegen::SampleValue) -> String {
         cddlc_codegen::SampleValue::Int(n) if *n == i64::MIN => "INT64_MIN".into(),
         cddlc_codegen::SampleValue::Int(n) => format!("{n}LL"),
         cddlc_codegen::SampleValue::Float(x) => format!("{x:?}"),
-        cddlc_codegen::SampleValue::Text(t) => format!("std::string({t:?})"),
+        cddlc_codegen::SampleValue::Text(t) => format!("std::string({t_lit})", t_lit = q_lit(&t)),
     }
 }
 
@@ -2831,7 +2881,7 @@ fn cpp_pinned_init(f: &cddlc_ir::FieldDef, json: bool) -> String {
         return CPP_NULL_ITEM.into();
     }
     if let Some(lit) = f.constraints.iter().find_map(|c| match c {
-        Constraint::Eq(LiteralValue::Text(t)) => Some(format!("{{{t:?}}}")),
+        Constraint::Eq(LiteralValue::Text(t)) => Some(format!("{{{t_lit}}}", t_lit = q_lit(&t))),
         Constraint::Eq(LiteralValue::Bool(b)) => Some(format!("{{{b}}}")),
         Constraint::Eq(LiteralValue::Uint(n)) => Some(format!("{{{n}u}}")),
         Constraint::Eq(LiteralValue::Int(n)) => Some(format!("{{{n}}}")),
@@ -2846,7 +2896,7 @@ fn cpp_pinned_init(f: &cddlc_ir::FieldDef, json: bool) -> String {
         unreachable!()
     };
     match cddlc_codegen::constrained_sample(p, &f.constraints) {
-        Some(cddlc_codegen::SampleValue::Text(t)) => format!("{{{t:?}}}"),
+        Some(cddlc_codegen::SampleValue::Text(t)) => format!("{{{t_lit}}}", t_lit = q_lit(&t)),
         Some(cddlc_codegen::SampleValue::Uint(n)) => format!("{{{n}u}}"),
         Some(cddlc_codegen::SampleValue::Int(n)) if n == i64::MIN => "{INT64_MIN}".into(),
         Some(cddlc_codegen::SampleValue::Int(n)) => format!("{{{n}}}"),
@@ -3058,8 +3108,8 @@ fn emit_cpp_type_test(
                     TypeRef::Primitive(Primitive::Tstr) => {
                         let s = "a".repeat(n);
                         w.line(&format!(
-                            "{type_name} original{{ std::string_view({:?}, {n}) }};",
-                            s
+                            "{type_name} original{{ std::string_view({}, {n}) }};",
+                            q_lit(&s)
                         ));
                     }
                     TypeRef::Primitive(Primitive::Bstr | Primitive::Any) => {
@@ -3080,7 +3130,7 @@ fn emit_cpp_type_test(
                 // `uint .within (1..5)`; dgtlrift/cddlc#86).
                 let value = a.constraints.iter().find_map(|c| match c {
                     cddlc_ir::Constraint::Eq(LiteralValue::Text(t)) => {
-                        Some(format!("std::string_view({t:?})"))
+                        Some(format!("std::string_view({t_lit})", t_lit = q_lit(&t)))
                     }
                     cddlc_ir::Constraint::Eq(LiteralValue::Bytes(b)) => Some(cpp_bytes_view(b)),
                     cddlc_ir::Constraint::Eq(LiteralValue::Uint(n)) => Some(format!("{n}u")),
@@ -3199,7 +3249,7 @@ fn emit_cpp_type_test(
                     Constraint::Eq(LiteralValue::Uint(n)) => Some(format!("{n}u")),
                     Constraint::Eq(LiteralValue::Int(n)) => Some(format!("{n}")),
                     Constraint::Eq(LiteralValue::Text(t)) => {
-                        Some(format!("std::string_view({t:?})"))
+                        Some(format!("std::string_view({t_lit})", t_lit = q_lit(&t)))
                     }
                     _ => None,
                 }) {
@@ -3211,7 +3261,10 @@ fn emit_cpp_type_test(
                     if let Some(v) = cddlc_codegen::constrained_sample(p, &f.constraints) {
                         match v {
                             cddlc_codegen::SampleValue::Text(t) => {
-                                w.line(&format!("static const char _{fname}_str[] = {t:?};"));
+                                w.line(&format!(
+                                    "static const char _{fname}_str[] = {t_lit};",
+                                    t_lit = q_lit(&t)
+                                ));
                                 w.line(&format!(
                                     "original.{fname} = std::string_view(_{fname}_str);"
                                 ));
@@ -3299,7 +3352,7 @@ fn emit_cpp_type_test(
                     TypeRef::Named(n) => {
                         if let Some(sz) = tstr_size_constraint_for(n, module) {
                             let s = "a".repeat(sz);
-                            w.line(&format!("{{ static const char _{fname}_str[] = {s:?}; original.{fname} = {}{{ std::string_view(_{fname}_str, {sz}) }}; }}", to_pascal_case(n)));
+                            w.line(&format!("{{ static const char _{fname}_str[] = {s_lit}; original.{fname} = {}{{ std::string_view(_{fname}_str, {sz}) }}; }}", to_pascal_case(n), s_lit = q_lit(&s)));
                         }
                         // Otherwise leave as default {}
                     }
@@ -3676,7 +3729,7 @@ fn emit_cpp_json_type_decl(
                 let variants: Vec<String> = e
                     .variants
                     .iter()
-                    .map(|v| format!("{:?}", cddlc_codegen::enum_variant_text(v)))
+                    .map(|v| format!("{}", q_lit(&cddlc_codegen::enum_variant_text(v))))
                     .collect();
                 w.line(&format!(
                     "// {ctype}: string enum ({} variants)",
@@ -3956,14 +4009,14 @@ fn emit_cpp_json_impl(
             let bounds = |w: &mut IndentWriter, n: &str| {
                 if min > 0 {
                     w.line(&format!(
-                        "if ({n} < {min}) throw std::runtime_error({:?});",
-                        format!("{ctype}.{}: needs at least {min} items", rf.name)
+                        "if ({n} < {min}) throw std::runtime_error({});",
+                        q_lit(&format!("{ctype}.{}: needs at least {min} items", rf.name))
                     ));
                 }
                 if let Some(max) = max {
                     w.line(&format!(
-                        "if ({n} > {max}) throw std::runtime_error({:?});",
-                        format!("{ctype}.{}: has more than {max} items", rf.name)
+                        "if ({n} > {max}) throw std::runtime_error({});",
+                        q_lit(&format!("{ctype}.{}: has more than {max} items", rf.name))
                     ));
                 }
             };
@@ -3997,8 +4050,10 @@ fn emit_cpp_json_impl(
             w.line("auto j = nlohmann::json::parse(data.begin(), data.end());");
             w.line(&format!("if (!j.is_array() || j.size() < {fixed}) {{"));
             w.line(&format!(
-                "    throw std::runtime_error({:?});",
-                format!("{ctype}: expected an array of at least {fixed} items")
+                "    throw std::runtime_error({});",
+                q_lit(&format!(
+                    "{ctype}: expected an array of at least {fixed} items"
+                ))
             ));
             w.line("}");
             w.line(&format!("std::size_t reps = j.size() - {fixed};"));
@@ -4039,9 +4094,9 @@ fn emit_cpp_json_impl(
             w.indent();
             for pair in optional.windows(2) {
                 w.line(&format!(
-                    "if (this->{}.has_value() && !this->{}.has_value()) throw std::runtime_error({:?});",
+                    "if (this->{}.has_value() && !this->{}.has_value()) throw std::runtime_error({});",
                     cddlc_codegen::cpp_ident(&pair[1].name), cddlc_codegen::cpp_ident(&pair[0].name),
-                    format!("{ctype}.{}: set, but an optional member before it isn't", pair[1].name)
+                    q_lit(&format!("{ctype}.{}: set, but an optional member before it isn't", pair[1].name))
                 ));
             }
             w.line("nlohmann::json j = nlohmann::json::array();");
@@ -4076,11 +4131,11 @@ fn emit_cpp_json_impl(
                 s.fields.len()
             ));
             w.line(&format!(
-                "    throw std::runtime_error({:?});",
-                format!(
+                "    throw std::runtime_error({});",
+                q_lit(&format!(
                     "{ctype}: expected an array of {required} to {} items",
                     s.fields.len()
-                )
+                ))
             ));
             w.line("}");
             w.line(&format!("{ctype} out{{}};"));
@@ -4125,15 +4180,17 @@ fn emit_cpp_json_impl(
                 match &f.occurrence {
                     Occurrence::Optional => {
                         w.line(&format!(
-                            "if ({fname}.has_value()) j[{key:?}] = {val};",
+                            "if ({fname}.has_value()) j[{key_lit}] = {val};",
                             fname = format!("this->{fname}"),
-                            val = cpp_json_to_val(&f.ty, &format!("this->{fname}.value()"), module)
+                            val = cpp_json_to_val(&f.ty, &format!("this->{fname}.value()"), module),
+                            key_lit = q_lit(&key)
                         ));
                     }
                     _ => {
                         w.line(&format!(
-                            "j[{key:?}] = {};",
-                            cpp_json_to_val(&f.ty, &json_member(&s.name, f), module)
+                            "j[{key_lit}] = {};",
+                            cpp_json_to_val(&f.ty, &json_member(&s.name, f), module),
+                            key_lit = q_lit(&key)
                         ));
                     }
                 }
@@ -4142,7 +4199,7 @@ fn emit_cpp_json_impl(
                 let named: Vec<String> = s
                     .fields
                     .iter()
-                    .map(|f| format!("{:?}", cddlc_codegen::field_key_json(&f.key)))
+                    .map(|f| format!("{}", q_lit(&cddlc_codegen::field_key_json(&f.key))))
                     .collect();
                 w.line(&format!(
                     "for (const auto& [key, value] : this->{}) {{",
@@ -4179,7 +4236,7 @@ fn emit_cpp_json_impl(
                 let named: Vec<String> = s
                     .fields
                     .iter()
-                    .map(|f| format!("key == {:?}", cddlc_codegen::field_key_json(&f.key)))
+                    .map(|f| format!("key == {}", q_lit(&cddlc_codegen::field_key_json(&f.key))))
                     .collect();
                 w.line(&format!(
                     "for (const auto& [key, value] : j.items()) if (!({})) throw std::invalid_argument(\"{ctype}: unknown member \" + key);",
@@ -4193,14 +4250,20 @@ fn emit_cpp_json_impl(
                 match &f.occurrence {
                     Occurrence::Optional => {
                         w.line(&format!(
-                            "if (j.contains({key:?})) out.{fname} = {};",
-                            cpp_json_from_val(&f.ty, &format!("j[{key:?}]"), opts, module)
+                            "if (j.contains({key_lit})) out.{fname} = {};",
+                            cpp_json_from_val(&f.ty, &format!("j[{key:?}]"), opts, module),
+                            key_lit = q_lit(&key)
                         ));
                     }
                     _ => {
                         w.line(&format!(
                             "out.{fname} = {};",
-                            cpp_json_from_val(&f.ty, &format!("j.at({key:?})"), opts, module)
+                            cpp_json_from_val(
+                                &f.ty,
+                                &format!("j.at({key_lit})", key_lit = q_lit(&key)),
+                                opts,
+                                module
+                            )
                         ));
                     }
                 }
@@ -4212,7 +4275,7 @@ fn emit_cpp_json_impl(
                 let named: Vec<String> = s
                     .fields
                     .iter()
-                    .map(|f| format!("key == {:?}", cddlc_codegen::field_key_json(&f.key)))
+                    .map(|f| format!("key == {}", q_lit(&cddlc_codegen::field_key_json(&f.key))))
                     .collect();
                 w.line("for (const auto& [key, value] : j.items()) {");
                 w.indent();
@@ -4436,7 +4499,7 @@ fn emit_tests_json_cpp(module: &IrModule, opts: &CodegenOptions) -> String {
                         Constraint::Eq(LiteralValue::Uint(n)) => Some(format!("{n}ULL")),
                         Constraint::Eq(LiteralValue::Int(n)) => Some(format!("{n}LL")),
                         Constraint::Eq(LiteralValue::Text(t)) => {
-                            Some(format!("std::string({t:?})"))
+                            Some(format!("std::string({t_lit})", t_lit = q_lit(&t)))
                         }
                         _ => None,
                     }) {
@@ -4575,4 +4638,10 @@ fn emit_tests_json_cpp(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("}");
 
     w.finish()
+}
+
+/// Text as a Cpp string literal: control characters escaped as Cpp
+/// writes them, not as Rust's `\u{7}` (dgtlrift/cddlc#137).
+fn q_lit<S: AsRef<str> + ?Sized>(s: &S) -> String {
+    cddlc_codegen::string_literal(s.as_ref(), cddlc_codegen::StringSyntax::C)
 }

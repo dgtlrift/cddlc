@@ -351,6 +351,7 @@ dependencies = [
  "cddlc-parser",
  "indexmap",
  "pretty_assertions",
+ "regex",
  "smol_str",
  "thiserror",
 ]
@@ -359,6 +360,7 @@ dependencies = [
 name = "cddlc-parser"
 version = "1.3.0"
 dependencies = [
+ "base64",
  "cddlc-ir",
  "insta",
  "pretty_assertions",

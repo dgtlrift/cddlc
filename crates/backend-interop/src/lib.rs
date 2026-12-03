@@ -234,11 +234,13 @@ pub struct FieldValue {
 pub enum FieldVal {
     Uint(u64),
     Int(i64),
-    /// `single` writes it as a CBOR float32 (a `float32`/`float16` member);
-    /// otherwise float64.
+    /// `half` writes it as a CBOR float16 (a `float16` member), `single` as a
+    /// float32 (a `float32` member, or a `float16` one in a harness's own
+    /// types); otherwise float64.
     Float {
         value: f64,
         single: bool,
+        half: bool,
     },
     Bool(bool),
     Text(String),
@@ -473,6 +475,7 @@ fn literal_val(v: &LiteralValue) -> Option<FieldVal> {
         LiteralValue::Float(f) => FieldVal::Float {
             value: *f,
             single: false,
+            half: false,
         },
         LiteralValue::Text(t) => FieldVal::Text(t.clone()),
         LiteralValue::Bytes(b) => FieldVal::Bytes(b.clone()),
@@ -764,13 +767,22 @@ fn encode_field_val(enc: &mut Encoder<&mut Vec<u8>>, val: &FieldVal) -> Option<(
     match val {
         FieldVal::Uint(n) => enc.u64(*n).ok().map(|_| ()),
         FieldVal::Int(n) => enc.i64(*n).ok().map(|_| ()),
+        // .NET reads a float16 member only from a float16 (dgtlrift/cddlc#137).
+        FieldVal::Float {
+            value, half: true, ..
+        } => {
+            let [hi, lo] = f16_bits(*value)?.to_be_bytes();
+            minicbor::encode::Write::write_all(enc.writer_mut(), &[0xf9, hi, lo]).ok()
+        }
         FieldVal::Float {
             value,
             single: true,
+            ..
         } => enc.f32(*value as f32).ok().map(|_| ()),
         FieldVal::Float {
             value,
             single: false,
+            ..
         } => enc.f64(*value).ok().map(|_| ()),
         FieldVal::Bool(b) => enc.bool(*b).ok().map(|_| ()),
         FieldVal::Text(s) => enc.str(s).ok().map(|_| ()),
@@ -785,13 +797,15 @@ fn default_field_val(ty: &TypeRef) -> FieldVal {
     match ty {
         TypeRef::Primitive(Primitive::Uint) => FieldVal::Uint(0),
         TypeRef::Primitive(Primitive::Int) => FieldVal::Int(0),
-        TypeRef::Primitive(Primitive::Float32 | Primitive::Float16) => FieldVal::Float {
+        TypeRef::Primitive(p @ (Primitive::Float32 | Primitive::Float16)) => FieldVal::Float {
             value: 0.0,
             single: true,
+            half: matches!(p, Primitive::Float16),
         },
         TypeRef::Primitive(Primitive::Float | Primitive::Float64) => FieldVal::Float {
             value: 0.0,
             single: false,
+            half: false,
         },
         TypeRef::Primitive(Primitive::Bool) => FieldVal::Bool(false),
         TypeRef::Primitive(Primitive::Tstr) => FieldVal::Text(String::new()),
@@ -808,13 +822,15 @@ fn explicit_field_val(ty: &TypeRef) -> FieldVal {
         TypeRef::Primitive(Primitive::Uint) => FieldVal::Uint(42),
         TypeRef::Primitive(Primitive::Int) => FieldVal::Int(-1),
         // 1.5 is exact as a float32, so every decoder reads back the same value.
-        TypeRef::Primitive(Primitive::Float32 | Primitive::Float16) => FieldVal::Float {
+        TypeRef::Primitive(p @ (Primitive::Float32 | Primitive::Float16)) => FieldVal::Float {
             value: 1.5,
             single: true,
+            half: matches!(p, Primitive::Float16),
         },
         TypeRef::Primitive(Primitive::Float | Primitive::Float64) => FieldVal::Float {
             value: 3.14,
             single: false,
+            half: false,
         },
         TypeRef::Primitive(Primitive::Bool) => FieldVal::Bool(true),
         TypeRef::Primitive(Primitive::Tstr) => FieldVal::Text("hello".into()),
@@ -833,6 +849,39 @@ fn valid_alias_val(constraints: &[Constraint], ty: &TypeRef) -> FieldVal {
         _ => None,
     }) {
         return v;
+    }
+    // `.regexp` (an `.abnf` too): text the pattern accepts (dgtlrift/cddlc#137).
+    if let TypeRef::Primitive(p @ Primitive::Tstr) = ty {
+        if constraints
+            .iter()
+            .any(|c| matches!(c, Constraint::Regexp { .. }))
+        {
+            if let Some(cddlc_codegen::SampleValue::Text(t)) =
+                cddlc_codegen::constrained_sample(p, constraints)
+            {
+                return FieldVal::Text(t);
+            }
+        }
+    }
+    // A tag whose number is a type (RFC 9682): its lowest number, around a
+    // value of its content.
+    if let Some((numbers, inner, inner_cs)) = constraints.iter().find_map(|c| match c {
+        Constraint::TagNumbers {
+            numbers,
+            ty,
+            constraints,
+        } => Some((numbers, ty, constraints)),
+        _ => None,
+    }) {
+        let content = valid_alias_val(inner_cs, inner);
+        let mut buf = Vec::new();
+        let mut enc = Encoder::new(&mut buf);
+        let lo = numbers.first().map_or(0, |r| r.0);
+        if enc.tag(minicbor::data::Tag::new(lo)).is_ok()
+            && encode_field_val(&mut enc, &content).is_some()
+        {
+            return FieldVal::Item(buf);
+        }
     }
     for c in constraints {
         match c {
@@ -918,7 +967,8 @@ fn json_value(v: &FieldVal) -> String {
             }
         }
         FieldVal::Bool(b) => b.to_string(),
-        FieldVal::Text(s) => format!("\"{}\"", s.replace('"', "\\\"")),
+        // JSON text: `"`, `\` and control characters escaped (dgtlrift/cddlc#137).
+        FieldVal::Text(s) => json_text(s),
         FieldVal::Bytes(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             format!("\"0x{hex}\"")
@@ -1132,8 +1182,8 @@ fn emit_c_harness(vectors: &[TestVector], schema: &str, opts: &CodegenOptions) -
                 FieldVal::Float { value: f, .. } =>
                     w.line(&format!("assert((decoded.{fname} - {f}) < 1e-6 && ({f} - decoded.{fname}) < 1e-6);")),
                 FieldVal::Text(s) =>
-                    w.line(&format!("assert(decoded.{fname}.len == {} && memcmp(decoded.{fname}.ptr, {:?}, {}) == 0);",
-                        s.len(), s, s.len())),
+                    w.line(&format!("assert(decoded.{fname}.len == {} && memcmp(decoded.{fname}.ptr, {}, {}) == 0);",
+                        s.len(), lit(s, cddlc_codegen::StringSyntax::C), s.len())),
                 FieldVal::Enum { kind, .. } =>
                     w.line(&format!("assert(decoded.tag == {}_{});",
                         cddlc_codegen::to_screaming_snake(&v.cddl_name),
@@ -1233,8 +1283,9 @@ fn emit_cpp_harness(vectors: &[TestVector], schema: &str, opts: &CodegenOptions)
                     w.line(&format!("assert(std::abs(decoded.{fname} - {f}) < 1e-6);"))
                 }
                 FieldVal::Text(s) => w.line(&format!(
-                    "assert(decoded.{fname} == std::string_view({:?}));",
-                    s
+                    "assert(decoded.{fname} == std::string_view({}, {}));",
+                    lit(s, cddlc_codegen::StringSyntax::C),
+                    s.len()
                 )),
                 // A C++ enum records its variant in `kind`.
                 FieldVal::Enum { kind, .. } => w.line(&format!(
@@ -1316,7 +1367,10 @@ fn emit_csharp_harness(vectors: &[TestVector], schema: &str, opts: &CodegenOptio
                 FieldVal::Float { value: f, .. } => w.line(&format!(
                     "Assert.True(Math.Abs(decoded.{pname} - {f}) < 1e-6);"
                 )),
-                FieldVal::Text(s) => w.line(&format!("Assert.Equal({:?}, decoded.{pname});", s)),
+                FieldVal::Text(s) => w.line(&format!(
+                    "Assert.Equal({}, decoded.{pname});",
+                    lit(s, cddlc_codegen::StringSyntax::CSharp)
+                )),
                 FieldVal::Enum { kind, .. } => {
                     // As the C# backend names a variant's class.
                     w.line(&format!(
@@ -1563,7 +1617,10 @@ fn emit_python_harness(vectors: &[TestVector], schema: &str, opts: &CodegenOptio
                     FieldVal::Float { value: f, .. } => {
                         w.line(&format!("assert abs(decoded.{fname} - {f}) < 1e-4"))
                     }
-                    FieldVal::Text(s) => w.line(&format!("assert decoded.{fname} == {s:?}")),
+                    FieldVal::Text(s) => w.line(&format!(
+                        "assert decoded.{fname} == {}",
+                        lit(s, cddlc_codegen::StringSyntax::Python)
+                    )),
                     FieldVal::Enum { kind, .. } => {
                         w.line(&format!("assert decoded.kind == {kind:?}"))
                     }
@@ -2051,4 +2108,48 @@ fn emit_php_harness(vectors: &[TestVector], module: &IrModule, opts: &CodegenOpt
     w.line("}");
     out.push_str(&w.finish());
     out
+}
+
+/// Expected text as a string literal of the harness's language (dgtlrift/cddlc#137).
+fn lit(s: &str, syntax: cddlc_codegen::StringSyntax) -> String {
+    cddlc_codegen::string_literal(s, syntax)
+}
+
+/// `s` as a JSON string.
+fn json_text(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `x` as IEEE 754 half-precision bits, when it is one exactly (0.0, 1.5).
+fn f16_bits(x: f64) -> Option<u16> {
+    if x == 0.0 {
+        return Some(if x.is_sign_negative() { 0x8000 } else { 0 });
+    }
+    let sign = if x < 0.0 { 0x8000u16 } else { 0 };
+    let a = x.abs();
+    let exp = a.log2().floor() as i32;
+    if !(-14..=15).contains(&exp) {
+        return None;
+    }
+    let mant = a / 2f64.powi(exp) - 1.0;
+    let m = mant * 1024.0;
+    if m.fract() != 0.0 {
+        return None;
+    }
+    Some(sign | (((exp + 15) as u16) << 10) | m as u16)
 }

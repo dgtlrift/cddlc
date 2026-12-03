@@ -382,7 +382,8 @@ fn to_raw(ty: &TypeRef, x: &str) -> String {
         TypeRef::Primitive(p) => match p {
             Primitive::Uint => format!("R.uint({x})"),
             Primitive::Int => format!("R.int({x})"),
-            Primitive::Float16 | Primitive::Float32 => format!("R.f32({x})"),
+            Primitive::Float16 => format!("R.f16({x})"),
+            Primitive::Float32 => format!("R.f32({x})"),
             Primitive::Float64 | Primitive::Float => format!("R.f64({x})"),
             Primitive::Bool => format!("R.bool({x})"),
             Primitive::Tstr => format!("R.text({x})"),

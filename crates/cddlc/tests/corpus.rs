@@ -38,9 +38,11 @@ const MAP_GROUP: &str = "a repeated group in a map";
 const COMPUTED_KEYS: &str = "a map with more than one member with a computed key";
 
 const CASES: &[Case] = &[
+    // Its keys are rules that are literals (`iodef-version => text` with
+    // `iodef-version = 1`), worked out as such (dgtlrift/cddlc#137).
     Case {
         files: &["rfc/rfc8727.cddl"],
-        expect: Expect::Fails(COMPUTED_KEYS, 136),
+        expect: Expect::Ok,
     },
     Case {
         files: &["rfc/rfc8927.cddl"],

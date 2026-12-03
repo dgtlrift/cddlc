@@ -379,8 +379,8 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         if opts.is_json() && !record {
             // JsonPropertyName attribute
             w.line(&format!(
-                "[JsonPropertyName({:?})]",
-                cddlc_codegen::field_key_json(&f.key)
+                "[JsonPropertyName({})]",
+                q_lit(&cddlc_codegen::field_key_json(&f.key))
             ));
             // Skip null for optional fields
             if matches!(f.occurrence, Occurrence::Optional) {
@@ -450,7 +450,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             let named: Vec<String> = s
                 .fields
                 .iter()
-                .map(|f| format!("{:?}", cddlc_codegen::field_key_json(&f.key)))
+                .map(|f| format!("{}", q_lit(&cddlc_codegen::field_key_json(&f.key))))
                 .collect();
             if !named.is_empty() {
                 w.line(&format!("foreach (var k in {pname}.Keys)"));
@@ -563,7 +563,7 @@ fn rest_key_cs(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> String {
 /// (dgtlrift/cddlc#176).
 fn cs_key_write(key: &cddlc_ir::FieldKey) -> String {
     match key {
-        cddlc_ir::FieldKey::Text(t) => format!("writer.WriteTextString({:?});", t.as_str()),
+        cddlc_ir::FieldKey::Text(t) => format!("writer.WriteTextString({});", q_lit(&t.as_str())),
         cddlc_ir::FieldKey::Uint(n) => format!("writer.WriteUInt64({n}UL);"),
         cddlc_ir::FieldKey::Int(n) if *n >= 0 => format!("writer.WriteUInt64({n}UL);"),
         cddlc_ir::FieldKey::Int(n) => format!("writer.WriteInt64({n}L);"),
@@ -586,9 +586,13 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
     w.indent();
     for pair in optional.windows(2) {
         w.line(&format!(
-            "if (this.{} is not null && this.{} is null) throw new InvalidOperationException({:?});",
-            to_pascal_case(&pair[1].name), to_pascal_case(&pair[0].name),
-            format!("{type_name}.{}: set, but an optional member before it isn't", pair[1].name)
+            "if (this.{} is not null && this.{} is null) throw new InvalidOperationException({});",
+            to_pascal_case(&pair[1].name),
+            to_pascal_case(&pair[0].name),
+            q_lit(&format!(
+                "{type_name}.{}: set, but an optional member before it isn't",
+                pair[1].name
+            ))
         ));
     }
     if let Some(tag) = s.tagged {
@@ -689,8 +693,8 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
             w.line("}");
         } else {
             w.line(&format!(
-                "if (!More()) throw Cddl_.Fail({:?});",
-                format!("item '{}' ({type_name})", f.name)
+                "if (!More()) throw Cddl_.Fail({});",
+                q_lit(&format!("item '{}' ({type_name})", f.name))
             ));
             cs_enter(w, "$\"[{read}]\"", &f.ty);
             emit_cs_decode_field(
@@ -707,8 +711,8 @@ fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: 
         }
     }
     w.line(&format!(
-        "if (More()) throw Cddl_.Fail({:?});",
-        format!("no more items ({type_name})")
+        "if (More()) throw Cddl_.Fail({});",
+        q_lit(&format!("no more items ({type_name})"))
     ));
     w.line("reader.ReadEndArray();");
     w.line(&format!("return new {type_name}"));
@@ -739,14 +743,20 @@ fn emit_cs_repeat_check(
     let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
     if min > 0 {
         w.line(&format!(
-            "if ({n} < {min}) throw new {exc}({:?});",
-            format!("{type_name}.{}: needs at least {min} items", f.name)
+            "if ({n} < {min}) throw new {exc}({});",
+            q_lit(&format!(
+                "{type_name}.{}: needs at least {min} items",
+                f.name
+            ))
         ));
     }
     if let Some(max) = max {
         w.line(&format!(
-            "if ({n} > {max}) throw new {exc}({:?});",
-            format!("{type_name}.{}: has more than {max} items", f.name)
+            "if ({n} > {max}) throw new {exc}({});",
+            q_lit(&format!(
+                "{type_name}.{}: has more than {max} items",
+                f.name
+            ))
         ));
     }
 }
@@ -834,8 +844,8 @@ fn emit_record_cbor_repeated(
     w.line("while (probe.PeekState() != CborReaderState.EndArray) { probe.SkipValue(); count++; }");
     w.line("reader = new CborReader(encoded, reader.ConformanceMode);");
     w.line(&format!(
-        "if (count < {fixed}) throw Cddl_.Fail({:?});",
-        format!("at least {fixed} items ({type_name})")
+        "if (count < {fixed}) throw Cddl_.Fail({});",
+        q_lit(&format!("at least {fixed} items ({type_name})"))
     ));
     w.line(&format!("int reps = count - {fixed};"));
     emit_cs_repeat_check(w, type_name, rf, "reps", "CborContentException");
@@ -912,8 +922,10 @@ fn emit_record_json_repeated(
         "if (a.ValueKind != JsonValueKind.Array || a.GetArrayLength() < {fixed})"
     ));
     w.line(&format!(
-        "    throw new JsonException({:?});",
-        format!("{type_name}: expected an array of at least {fixed} items")
+        "    throw new JsonException({});",
+        q_lit(&format!(
+            "{type_name}: expected an array of at least {fixed} items"
+        ))
     ));
     w.line(&format!("int reps = a.GetArrayLength() - {fixed};"));
     emit_cs_repeat_check(w, type_name, rf, "reps", "JsonException");
@@ -1017,8 +1029,10 @@ fn emit_record_json_converter(
         "if (a.ValueKind != JsonValueKind.Array || a.GetArrayLength() < {required} || a.GetArrayLength() > {total})"
     ));
     w.line(&format!(
-        "    throw new JsonException({:?});",
-        format!("{type_name}: expected an array of {required} to {total} items")
+        "    throw new JsonException({});",
+        q_lit(&format!(
+            "{type_name}: expected an array of {required} to {total} items"
+        ))
     ));
     w.line("int n = a.GetArrayLength();");
     w.line(&format!("return new {type_name}"));
@@ -1070,13 +1084,13 @@ fn emit_record_json_converter(
     w.indent();
     for pair in optional.windows(2) {
         w.line(&format!(
-            "if (value.{} is not null && value.{} is null) throw new JsonException({:?});",
+            "if (value.{} is not null && value.{} is null) throw new JsonException({});",
             to_pascal_case(&pair[1].name),
             to_pascal_case(&pair[0].name),
-            format!(
+            q_lit(&format!(
                 "{type_name}.{}: set, but an optional member before it isn't",
                 pair[1].name
-            )
+            ))
         ));
     }
     w.line("writer.WriteStartArray();");
@@ -1169,7 +1183,7 @@ fn emit_struct_encode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
             .fields
             .iter()
             .filter_map(|f| match &f.key {
-                cddlc_ir::FieldKey::Text(t) => Some(format!("{:?}", t.as_str())),
+                cddlc_ir::FieldKey::Text(t) => Some(format!("{}", q_lit(&t.as_str()))),
                 _ => None,
             })
             .collect();
@@ -1213,7 +1227,7 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
             .filter_map(|f| {
                 f.constraints.iter().find_map(|c| match c {
                     Constraint::Eq(cddlc_ir::LiteralValue::Text(t)) => {
-                        Some((to_pascal_case(&f.name), format!("{:?}", t.as_str())))
+                        Some((to_pascal_case(&f.name), format!("{}", q_lit(&t.as_str()))))
                     }
                     Constraint::Eq(cddlc_ir::LiteralValue::Uint(n)) => {
                         Some((to_pascal_case(&f.name), format!("{n}UL")))
@@ -1252,8 +1266,8 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         ));
         for (prop, lit) in pinned {
             w.line(&format!(
-                "if (!Equals(v.{prop}, {lit})) throw new JsonException({:?});",
-                format!("{type_name}.{prop}: must be {lit}")
+                "if (!Equals(v.{prop}, {lit})) throw new JsonException({});",
+                q_lit(&format!("{type_name}.{prop}: must be {lit}"))
             ));
         }
         for f in checked {
@@ -1363,14 +1377,14 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     for f in &s.fields {
         let local = cs_local(&f.name);
         match &f.key {
-            cddlc_ir::FieldKey::Text(t) => w.line(&format!("case {:?}:", t.as_str())),
+            cddlc_ir::FieldKey::Text(t) => w.line(&format!("case {}:", q_lit(&t.as_str()))),
             cddlc_ir::FieldKey::Int(n) => w.line(&format!("case {n}L:")),
             cddlc_ir::FieldKey::Uint(n) => w.line(&format!("case {}L:", (*n).min(i64::MAX as u64))),
         }
         w.indent();
         cs_enter(
             w,
-            &format!("{:?}", cddlc_codegen::path_step(&f.key, false)),
+            &format!("{}", q_lit(&cddlc_codegen::path_step(&f.key, false))),
             &f.ty,
         );
         emit_cs_decode_field(
@@ -1410,9 +1424,9 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         Some(r) if int_keys => {
             cs_enter(w, "Cddl_.Seg(key)", &r.val_ty);
             w.line(&format!(
-                "if (key is string textKey) rest[textKey] = {}; else throw Cddl_.Fail({:?});",
+                "if (key is string textKey) rest[textKey] = {}; else throw Cddl_.Fail({});",
                 cs_decode_expr(&r.val_ty, opts),
-                format!("no other members ({})", to_pascal_case(&s.name))
+                q_lit(&format!("no other members ({})", to_pascal_case(&s.name)))
             ));
             cs_leave(w);
         }
@@ -1423,8 +1437,8 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         }
         // A map has only the members its schema gives it (dgtlrift/cddlc#102).
         None => w.line(&format!(
-            "throw Cddl_.Fail({:?}, Cddl_.Seg(key));",
-            format!("no other members ({})", to_pascal_case(&s.name))
+            "throw Cddl_.Fail({}, Cddl_.Seg(key));",
+            q_lit(&format!("no other members ({})", to_pascal_case(&s.name)))
         )),
     }
     // After a `throw`, a `break` is unreachable code (warning CS0162).
@@ -1440,11 +1454,11 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     w.line("reader.ReadEndMap();");
     for (i, f) in required.iter().enumerate() {
         w.line(&format!(
-            "if (!have{i}) throw Cddl_.Fail({:?});",
-            format!(
+            "if (!have{i}) throw Cddl_.Fail({});",
+            q_lit(&format!(
                 "member '{}' ({type_name})",
                 cddlc_codegen::field_key_json(&f.key)
-            )
+            ))
         ));
     }
     w.blank();
@@ -1587,8 +1601,8 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, ns: &str, opts: &CodegenOptions)
         .map(cddlc_codegen::cddl_variant_text)
         .collect();
     w.line(&format!(
-        "return ({type_name})Cddl_.Choice(reader, {:?},",
-        choice.join(" / ")
+        "return ({type_name})Cddl_.Choice(reader, {},",
+        q_lit(&choice.join(" / "))
     ));
     w.indent();
     let n = e.variants.len();
@@ -2637,7 +2651,8 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
             w.line(&format!("if (!({check}))"));
             w.indent();
             w.line(&format!(
-                "throw new {exc_name}(nameof({type_name}), {msg:?});"
+                "throw new {exc_name}(nameof({type_name}), {msg_lit});",
+                msg_lit = q_lit(&msg)
             ));
             w.dedent();
         }
@@ -3257,7 +3272,11 @@ fn emit_cs_validation(
             let msg = constraint_description(c);
             w.line(&format!("if (!({check}))"));
             w.indent();
-            w.line(&format!("throw new {exc_name}({:?}, {msg:?});", field_name));
+            w.line(&format!(
+                "throw new {exc_name}({}, {msg_lit});",
+                q_lit(&field_name),
+                msg_lit = q_lit(&msg)
+            ));
             w.dedent();
         }
     }
@@ -3293,8 +3312,8 @@ fn cs_decode_expr_from(ty: &TypeRef, reader: &str, opts: &CodegenOptions) -> Str
                 .map(|a| format!("{r} => (object?){}", cs_decode_expr_from(a, &r, opts)))
                 .collect();
             let call = format!(
-                "Cddl_.Choice({reader}, {:?}, {})",
-                cddlc_codegen::cddl_type_text(ty),
+                "Cddl_.Choice({reader}, {}, {})",
+                q_lit(&cddlc_codegen::cddl_type_text(ty)),
                 tries.join(", ")
             );
             match cs_typeref(ty, opts).as_str() {
@@ -3473,8 +3492,8 @@ fn cs_constraint_check(c: &Constraint, expr: &str, ty: &TypeRef) -> Option<Strin
 /// for a decode error (dgtlrift/cddlc#164); `cs_leave` after.
 fn cs_enter(w: &mut IndentWriter, step: &str, ty: &TypeRef) {
     w.line(&format!(
-        "Cddl_.Enter({step}, {:?});",
-        cddlc_codegen::cddl_type_text(ty)
+        "Cddl_.Enter({step}, {});",
+        q_lit(&cddlc_codegen::cddl_type_text(ty))
     ));
 }
 
@@ -3493,7 +3512,7 @@ fn cs_literal(v: &LiteralValue) -> String {
         LiteralValue::Uint(n) => format!("{n}UL"),
         LiteralValue::Int(n) => format!("{n}L"),
         LiteralValue::Float(f) => format!("{f:?}"),
-        LiteralValue::Text(s) => format!("{s:?}"),
+        LiteralValue::Text(s) => format!("{s_lit}", s_lit = q_lit(&s)),
         LiteralValue::Bytes(_) => "null /* bytes */".into(),
     }
 }
@@ -3968,7 +3987,7 @@ fn cs_valid_constrained_value(
             Constraint::Regexp { pattern, .. } => cddlc_codegen::regexp_sample(pattern),
             _ => None,
         }) {
-            return format!("{t:?}");
+            return format!("{t_lit}", t_lit = q_lit(&t));
         }
     }
     // Sizes: the smallest allowed.
@@ -4074,4 +4093,10 @@ fn cs_invalid_constrained_value(
 
 fn emit_doc_comment(w: &mut IndentWriter, doc: Option<&str>) {
     cddlc_codegen::emit_doc_lines(w, doc, cddlc_codegen::DocStyle::CSharpXml);
+}
+
+/// Text as a C# string literal: control characters as `\uXXXX`, not Rust's
+/// `\u{7}` (dgtlrift/cddlc#137).
+fn q_lit<S: AsRef<str> + ?Sized>(s: &S) -> String {
+    cddlc_codegen::string_literal(s.as_ref(), cddlc_codegen::StringSyntax::CSharp)
 }

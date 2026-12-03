@@ -157,6 +157,7 @@ fn walk_type2(t: &mut Type2, f: &mut dyn FnMut(&mut Ident)) {
             walk_type(&mut tag.node, f);
             walk_type(&mut inner.node, f);
         }
+        Type2::SimpleBy(arg) => walk_type(&mut arg.node, f),
         Type2::Value(_) | Type2::MajorType(..) | Type2::Any => {}
     }
 }
