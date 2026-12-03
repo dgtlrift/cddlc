@@ -71,23 +71,65 @@ pub fn load(
     verbose: bool,
     debug_parse: bool,
 ) -> Result<LoadedModule, LoadError> {
+    load_with(
+        Some(entry_path),
+        &LoadOptions {
+            include_dirs: include_dirs.to_vec(),
+            verbose,
+            debug_parse,
+            ..LoadOptions::default()
+        },
+    )
+}
+
+/// How [`load_with`] loads: where to look, and what the command line adds
+/// to the entry module (draft-ietf-cbor-cddl-modules §2.7).
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    pub include_dirs: Vec<PathBuf>,
+    pub verbose: bool,
+    pub debug_parse: bool,
+    /// Directives carried out as if the entry module ended with them
+    /// (`--import cose=rfc9052` is `;# import rfc9052 as cose`).
+    pub directives: Vec<cddlc_parser::modules::Directive>,
+    /// The root rule (`--start`): an `import` brings in what it refers to,
+    /// as it does for the module's own rules.
+    pub start: Option<String>,
+}
+
+/// Loads the module `entry` with its imports and directives, and those of
+/// `opts`. With no `entry`, the module is only `opts`' directives, in the
+/// current directory.
+pub fn load_with(entry: Option<&Path>, opts: &LoadOptions) -> Result<LoadedModule, LoadError> {
     let mut loader = Loader {
-        include_dirs,
+        include_dirs: &opts.include_dirs,
         modules: HashMap::new(),
         seen: HashSet::new(),
         stack: Vec::new(),
         warnings: Vec::new(),
-        verbose,
-        debug_parse,
+        verbose: opts.verbose,
+        debug_parse: opts.debug_parse,
         read: Vec::new(),
+        entry_directives: opts.directives.clone(),
+        entry_refs: opts.start.iter().cloned().collect(),
     };
 
-    let canonical = entry_path.canonicalize().map_err(|e| LoadError::Io {
-        path: entry_path.to_owned(),
-        source: e,
-    })?;
-
-    let mut loaded = loader.load_file(&canonical)?;
+    let mut loaded = match entry {
+        Some(entry_path) => {
+            let canonical = entry_path.canonicalize().map_err(|e| LoadError::Io {
+                path: entry_path.to_owned(),
+                source: e,
+            })?;
+            loader.load_file(&canonical)?
+        }
+        None => {
+            let here = std::env::current_dir().map_err(|e| LoadError::Io {
+                path: PathBuf::from("."),
+                source: e,
+            })?;
+            loader.load_source(&here.join("<command line>"), "")?
+        }
+    };
     loaded.sources = loader.read;
     Ok(loaded)
 }
@@ -106,6 +148,10 @@ struct Loader<'a> {
     debug_parse: bool,
     /// The files read, in order.
     read: Vec<PathBuf>,
+    /// The command line's directives and references, for the entry module
+    /// only (taken by the first module loaded).
+    entry_directives: Vec<cddlc_parser::modules::Directive>,
+    entry_refs: Vec<String>,
 }
 
 impl<'a> Loader<'a> {
@@ -188,18 +234,27 @@ impl<'a> Loader<'a> {
 
         // The module structure directives (dgtlrift/cddlc#112): their rules
         // after the module's own, so its first rule is still the root.
-        let directives =
+        let mut directives =
             cddlc_parser::modules::directives(&src).map_err(|message| LoadError::Directive {
                 path: canonical.to_owned(),
                 message,
             })?;
+        // The command line's, for the entry module (the first loaded).
+        let entry = self.stack.len() == 1;
+        let extra_refs = if entry {
+            directives.append(&mut self.entry_directives);
+            std::mem::take(&mut self.entry_refs)
+        } else {
+            vec![]
+        };
         for d in &directives {
             let (key, found) = self.find_module(&d.module, canonical)?;
             let rules = self.module_rules(&key, found)?;
-            let selected = select(d, &rules, &own).map_err(|message| LoadError::Directive {
-                path: canonical.to_owned(),
-                message: format!("line {}: {message}", d.line),
-            })?;
+            let selected =
+                select(d, &rules, &own, &extra_refs).map_err(|message| LoadError::Directive {
+                    path: canonical.to_owned(),
+                    message: format!("line {}: {message}", d.line),
+                })?;
             for r in selected {
                 // The same rule, brought in by two directives, once.
                 if !all_rules.iter().any(|x| x.node == r.node) {
@@ -359,11 +414,13 @@ fn rule_name(r: &Spanned<Rule>) -> &str {
 
 /// The rules a directive brings in from its module's `rules`, renamed into
 /// its namespace (dgtlrift/cddlc#112). `own` are the importing module's own
-/// rules, whose references an `import` without a `from` clause follows.
+/// rules, whose references an `import` without a `from` clause follows, as
+/// it does `extra_refs` (the command line's `--start`).
 fn select(
     d: &cddlc_parser::modules::Directive,
     rules: &[Spanned<Rule>],
     own: &[Spanned<Rule>],
+    extra_refs: &[String],
 ) -> Result<Vec<Spanned<Rule>>, String> {
     use cddlc_parser::modules::{references, rename_references, DirectiveKind};
 
@@ -396,19 +453,21 @@ fn select(
         None => {
             let own_names: HashSet<&str> = own.iter().map(rule_name).collect();
             let mut out = Vec::new();
-            for r in own {
-                for n in references(&r.node) {
-                    let b = match &prefix {
-                        Some(p) => match n.strip_prefix(p.as_str()) {
-                            Some(b) => b.to_owned(),
-                            None => continue,
-                        },
-                        None if own_names.contains(n.as_str()) => continue,
-                        None => n.to_string(),
-                    };
-                    if defined.contains(b.as_str()) && !out.contains(&b) {
-                        out.push(b);
-                    }
+            let refs = own
+                .iter()
+                .flat_map(|r| references(&r.node).into_iter().map(|s| s.to_string()))
+                .chain(extra_refs.iter().cloned());
+            for n in refs {
+                let b = match &prefix {
+                    Some(p) => match n.strip_prefix(p.as_str()) {
+                        Some(b) => b.to_owned(),
+                        None => continue,
+                    },
+                    None if own_names.contains(n.as_str()) => continue,
+                    None => n.to_string(),
+                };
+                if defined.contains(b.as_str()) && !out.contains(&b) {
+                    out.push(b);
                 }
             }
             out

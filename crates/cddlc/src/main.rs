@@ -7,7 +7,6 @@ use clap::Parser;
 
 use args::{Cli, Command, GenerateArgs, SampleArgs, SampleFormat, ValidateArgs};
 use cddlc::build_info;
-use cddlc::loader::load;
 use cddlc_codegen::CodegenOptions;
 use cddlc_ir::{lower, IrModule};
 
@@ -18,6 +17,7 @@ fn main() {
         Command::Generate(args) => run_generate(args),
         Command::Validate(args) => run_validate(args),
         Command::Sample(args) => run_sample(args),
+        Command::Flatten(args) => run_flatten(args),
     };
 
     match result {
@@ -56,6 +56,7 @@ fn parse_interop_langs(s: &str) -> backend_interop::InteropLangs {
 fn load_and_lower(
     inputs: &[PathBuf],
     include_dirs: &[PathBuf],
+    modules: &args::ModuleArgs,
     verbose: bool,
     debug_parse: bool,
     default_capacity: usize,
@@ -65,41 +66,11 @@ fn load_and_lower(
         eprintln!("cddlc: loading {} input file(s)...", inputs.len());
     }
 
-    let mut merged_rules = Vec::new();
-    let mut merged_pragmas = Vec::new();
-    let mut all_warnings = Vec::new();
-    let mut primary_path = PathBuf::from("module.cddl");
-
-    for (i, input) in inputs.iter().enumerate() {
-        let loaded = load(input, include_dirs, verbose, debug_parse).map_err(|e| e.to_string())?;
-
-        all_warnings.extend(loaded.warnings);
-
-        if i == 0 {
-            primary_path = loaded.module.source_path.clone();
-            merged_pragmas = loaded.module.file_pragmas;
-        } else {
-            merged_pragmas.extend(
-                loaded
-                    .module
-                    .file_pragmas
-                    .into_iter()
-                    .filter(|p| p.keyword == "import"),
-            );
-        }
-
-        merged_rules.extend(loaded.module.rules);
-    }
-
+    let opts = load_options(include_dirs, modules, verbose, debug_parse)?;
+    let (merged_module, all_warnings, _) = cddlc::load_rules(inputs, &opts)?;
     for w in &all_warnings {
         eprintln!("warning: {w}");
     }
-
-    let merged_module = cddlc_parser::CddlModule {
-        source_path: primary_path,
-        file_pragmas: merged_pragmas,
-        rules: merged_rules,
-    };
 
     if verbose {
         eprintln!("cddlc: running semantic analysis...");
@@ -138,6 +109,7 @@ fn run_generate(args: &GenerateArgs) -> Result<bool, Box<dyn std::error::Error>>
     let lower_result = load_and_lower(
         &args.inputs,
         &args.include_dir,
+        &args.modules,
         args.verbose,
         args.debug_parse,
         args.max_array,
@@ -221,8 +193,9 @@ fn run_generate(args: &GenerateArgs) -> Result<bool, Box<dyn std::error::Error>>
 /// caller maps this to a process exit code.
 fn run_validate(args: &ValidateArgs) -> Result<bool, Box<dyn std::error::Error>> {
     let lower_result = load_and_lower(
-        std::slice::from_ref(&args.cddl),
+        args.cddl.as_slice(),
         &args.include_dir,
+        &args.modules,
         args.verbose,
         args.debug_parse,
         16,
@@ -270,8 +243,9 @@ fn run_sample(args: &SampleArgs) -> Result<bool, Box<dyn std::error::Error>> {
     use std::io::Write as _;
 
     let lower_result = load_and_lower(
-        std::slice::from_ref(&args.cddl),
+        args.cddl.as_slice(),
         &args.include_dir,
+        &args.modules,
         args.verbose,
         args.debug_parse,
         16,
@@ -498,4 +472,44 @@ fn validate_one(
             false
         }
     }
+}
+
+// ── flatten ──────────────────────────────────────────────────────────────────
+
+/// How to load, with the command line's directives (draft-ietf-cbor-cddl-modules §2.7).
+fn load_options(
+    include_dirs: &[PathBuf],
+    modules: &args::ModuleArgs,
+    verbose: bool,
+    debug_parse: bool,
+) -> Result<cddlc::LoadOptions, Box<dyn std::error::Error>> {
+    let mut directives = Vec::new();
+    for m in &modules.import {
+        directives.push(cddlc::directive("import", m)?);
+    }
+    for m in &modules.include {
+        directives.push(cddlc::directive("include", m)?);
+    }
+    Ok(cddlc::LoadOptions {
+        include_dirs: include_dirs.to_vec(),
+        verbose,
+        debug_parse,
+        directives,
+        start: modules.start.clone(),
+    })
+}
+
+/// The schema as basic CDDL, its imports and directives carried out.
+fn run_flatten(args: &args::FlattenArgs) -> Result<bool, Box<dyn std::error::Error>> {
+    let opts = load_options(&args.include_dir, &args.modules, false, args.debug_parse)?;
+    let (module, warnings, _) = cddlc::load_rules(&args.inputs, &opts)?;
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    let text = cddlc::flatten(&module);
+    match &args.output {
+        Some(path) => std::fs::write(path, text)?,
+        None => print!("{text}"),
+    }
+    Ok(true)
 }

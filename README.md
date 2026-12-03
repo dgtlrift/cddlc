@@ -227,9 +227,10 @@ warning listing why, and a non-zero exit.
 
 ## CLI Reference
 
-`cddlc` has three subcommands: `generate` (compile a schema to target-language
-code), `validate` (check JSON/CBOR data against a schema) and `sample` (print an
-example value of a schema type).
+`cddlc` has four subcommands: `generate` (compile a schema to target-language
+code), `validate` (check JSON/CBOR data against a schema), `sample` (print an
+example value of a schema type) and `flatten` (print a schema as basic CDDL, its
+imports carried out).
 
 ```
 cddlc <COMMAND>
@@ -238,6 +239,17 @@ Commands:
   generate    Generate serialization/deserialization code for a target language
   validate    Validate JSON/CBOR documents against a CDDL schema
   sample      Print an example value of a schema type, as JSON, CBOR or diagnostic notation
+  flatten     Print the schema as basic CDDL, its imports and `;# import` / `;# include`
+              directives carried out (draft-ietf-cbor-cddl-modules)
+```
+
+`generate`, `validate`, `sample` and `flatten` also take the module directives on the command
+line (draft-ietf-cbor-cddl-modules §2.7), and then need no file:
+
+```
+      --import <[NS=]MODULE>   As `;# import MODULE [as NS]` (repeatable)
+      --include <[NS=]MODULE>  As `;# include MODULE [as NS]` (repeatable)
+      --start <RULE>           The root rule: first, and referred to, so --import brings it in
 ```
 
 ### `cddlc generate`
@@ -389,6 +401,21 @@ a whole line, starting `;#`, with nothing after it.
   `; @import "file.cddl"` still works as before, merging every rule of the file.
 - A file may hold only directives and no rules of its own (RFC 9682 §3.1); it's an error when
   no rule is left once they're carried out.
+
+`cddlc flatten` prints the result as basic CDDL, for tools that don't read directives (the
+draft's `-2tcddl`). The directives also work from the command line, as the draft's §2.7 has
+them (`-icose=rfc9052 -scose.COSE_Key`), with no file at all:
+
+```bash
+cddlc flatten schema.cddl                                   # its rules, directives carried out
+cddlc flatten --import cose=rfc9052 --start cose.COSE_Key   # COSE_Key and what it uses
+cddlc sample --import cose=rfc9052 --start cose.COSE_Key    # an example COSE_Key
+cddlc generate msg.cddl --import rfc9052 -l rust -o out     # msg.cddl, with COSE as it needs
+```
+
+The flattened schema means the same: for every reference and published schema, its samples are
+the original's (`crates/cddlc/tests/flatten_semantics.rs`), and the draft's own examples give
+the rules the draft lists (`crates/cddlc/tests/module_cli.rs`).
 
 ## Pragma Reference
 

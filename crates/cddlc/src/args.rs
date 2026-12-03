@@ -21,6 +21,51 @@ pub enum Command {
     Validate(ValidateArgs),
     /// Print an example value of a schema type, as JSON, CBOR or diagnostic notation
     Sample(SampleArgs),
+    /// Print the schema as basic CDDL, its imports and `;# import` / `;# include`
+    /// directives carried out (draft-ietf-cbor-cddl-modules)
+    Flatten(FlattenArgs),
+}
+
+/// Module directives from the command line (draft-ietf-cbor-cddl-modules §2.7).
+#[derive(Args, Debug, Clone, Default)]
+pub struct ModuleArgs {
+    /// Import a module as `;# import MODULE` does, or `NS=MODULE` as `;# import
+    /// MODULE as NS` (repeatable): what the schema and --start refer to, and what
+    /// that refers to
+    #[arg(long = "import", value_name = "[NS=]MODULE")]
+    pub import: Vec<String>,
+
+    /// Include every rule of a module, as `;# include MODULE` does (`NS=MODULE`
+    /// for a namespace; repeatable)
+    #[arg(long = "include", value_name = "[NS=]MODULE")]
+    pub include: Vec<String>,
+
+    /// The root rule: first, so the default type of validate and sample, and
+    /// referred to, so --import brings it in
+    #[arg(long, value_name = "RULE")]
+    pub start: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct FlattenArgs {
+    /// The .cddl files (none with --import or --include)
+    #[arg(value_name = "INPUT", required_unless_present_any = ["import", "include"])]
+    pub inputs: Vec<PathBuf>,
+
+    /// Write to FILE instead of standard output
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// Additional search paths for imported .cddl files (repeatable)
+    #[arg(long, value_name = "DIR")]
+    pub include_dir: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub modules: ModuleArgs,
+
+    /// Print rich parse diagnostics on failure (also enabled by CDDLC_TRACE=1)
+    #[arg(long)]
+    pub debug_parse: bool,
 }
 
 /// A language `cddlc sample --as` writes values in.
@@ -34,9 +79,9 @@ pub enum SampleCode {
 
 #[derive(Args, Debug)]
 pub struct SampleArgs {
-    /// CDDL schema entry point
-    #[arg(long, value_name = "FILE")]
-    pub cddl: PathBuf,
+    /// CDDL schema entry point (none with --import or --include)
+    #[arg(long, value_name = "FILE", required_unless_present_any = ["import", "include"])]
+    pub cddl: Option<PathBuf>,
 
     /// Type to give an example of (defaults to the schema's root rule)
     #[arg(long = "type", value_name = "NAME")]
@@ -76,6 +121,9 @@ pub struct SampleArgs {
     #[arg(long, value_name = "DIR")]
     pub include_dir: Vec<PathBuf>,
 
+    #[command(flatten)]
+    pub modules: ModuleArgs,
+
     /// Print rich parse diagnostics on failure (also enabled by CDDLC_TRACE=1)
     #[arg(long)]
     pub debug_parse: bool,
@@ -94,8 +142,8 @@ pub enum SampleFormat {
 
 #[derive(Args, Debug)]
 pub struct GenerateArgs {
-    /// One or more .cddl source files (entry points)
-    #[arg(required = true, value_name = "INPUT")]
+    /// One or more .cddl source files (entry points); none with --import or --include
+    #[arg(value_name = "INPUT", required_unless_present_any = ["import", "include"])]
     pub inputs: Vec<PathBuf>,
 
     /// Target language
@@ -148,6 +196,9 @@ pub struct GenerateArgs {
     #[arg(long, value_name = "DIR")]
     pub include_dir: Vec<PathBuf>,
 
+    #[command(flatten)]
+    pub modules: ModuleArgs,
+
     /// Print rich parse diagnostics on failure (also enabled by CDDLC_TRACE=1)
     #[arg(long)]
     pub debug_parse: bool,
@@ -185,9 +236,9 @@ pub struct GenerateArgs {
 
 #[derive(Args, Debug)]
 pub struct ValidateArgs {
-    /// CDDL schema entry point
-    #[arg(long, value_name = "FILE")]
-    pub cddl: PathBuf,
+    /// CDDL schema entry point (none with --import or --include)
+    #[arg(long, value_name = "FILE", required_unless_present_any = ["import", "include"])]
+    pub cddl: Option<PathBuf>,
 
     /// Type name to validate against (defaults to the schema's root rule —
     /// the first rule declared in the file)
@@ -205,6 +256,9 @@ pub struct ValidateArgs {
     /// Additional search paths for imported .cddl files (repeatable)
     #[arg(long, value_name = "DIR")]
     pub include_dir: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub modules: ModuleArgs,
 
     /// Print rich parse diagnostics on failure (also enabled by CDDLC_TRACE=1)
     #[arg(long)]

@@ -28,6 +28,7 @@ pub mod error;
 pub mod modules;
 pub mod parser;
 pub mod pragma;
+pub mod print;
 
 // Flat re-exports for convenience
 pub use ast::{
