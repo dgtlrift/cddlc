@@ -730,7 +730,15 @@ fn from_raw(ty: &TypeRef, raw: &str, at: &str, qual: Option<&str>) -> String {
         TypeRef::Choice(cs) if cs.iter().all(|c| matches!(c, TypeRef::Primitive(_))) => {
             let alts: Vec<String> = cs
                 .iter()
-                .map(|c| format!("r -> {}", from_raw(c, "r", at, qual)))
+                .map(|c| match c {
+                    // A uint is an Object here, not a long's bits: one above
+                    // Long.MAX_VALUE is a BigInteger, written back unsigned
+                    // (it was written as a negative int).
+                    TypeRef::Primitive(Primitive::Uint) => {
+                        format!("r -> Cddl.uint({})", from_raw(c, "r", at, qual))
+                    }
+                    _ => format!("r -> {}", from_raw(c, "r", at, qual)),
+                })
                 .collect();
             format!("Cddl.choice({raw}, {at_lit}, {})", alts.join(", "))
         }

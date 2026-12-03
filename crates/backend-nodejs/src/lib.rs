@@ -277,39 +277,79 @@ export class CborFloat {
 /// terminal, so its value is returned as is) (dgtlrift/cddlc#52).
 const FLOAT_MARKING_TOKENIZER: &str = r#"/** cborg tokenizer that decodes every CBOR float as a `CborFloat`. */
 class FloatMarkingTokenizer {
-  private readonly inner: Tokenizer;
-  constructor(data: Uint8Array) { this.inner = new Tokenizer(data, {}); }
+  private readonly inner: CborgTokenizer;
+  // cborg's own defaults: a tokenizer given {} rejects integers beyond 2^53,
+  // indefinite lengths and undefined (decode() fills them in only for its own).
+  constructor(data: Uint8Array) {
+    this.inner = new CborgTokenizer(data, { strict: false, allowIndefinite: true, allowUndefined: true, allowBigInt: true });
+  }
   done(): boolean { return this.inner.done(); }
   pos(): number { return this.inner.pos(); }
-  next(): Token {
+  next(): CborgToken {
     const t = this.inner.next();
-    return t.type === Type.float ? new Token(Type.float, new CborFloat(t.value), t.encodedLength) : t;
+    return t.type === CborgType.float ? new CborgToken(CborgType.float, new CborFloat(t.value), t.encodedLength) : t;
   }
 }"#;
 
 /// Whether some enum has both an integer and a float variant, so decoding must
 /// keep CBOR floats apart from integers.
 fn module_needs_float_marking(module: &IrModule) -> bool {
-    module.types.values().any(|def| match def {
-        TypeDef::Enum(e) => {
-            let has = |f: &dyn Fn(&Primitive) -> bool| {
-                e.variants
-                    .iter()
-                    .any(|v| matches!(&v.ty, TypeRef::Primitive(p) if f(p)))
-            };
-            has(&|p| matches!(p, Primitive::Uint | Primitive::Int))
-                && has(&|p| {
-                    matches!(
-                        p,
-                        Primitive::Float
-                            | Primitive::Float16
-                            | Primitive::Float32
-                            | Primitive::Float64
-                    )
-                })
+    // A choice of an integer and a float anywhere (`value: int / float`): its
+    // float alternative must stay a float (dgtlrift/cddlc#322).
+    fn mixed(ty: &TypeRef) -> bool {
+        match ty {
+            TypeRef::Choice(cs) => {
+                (cs.iter()
+                    .any(|c| matches!(c, TypeRef::Primitive(Primitive::Uint | Primitive::Int)))
+                    && cs
+                        .iter()
+                        .any(|c| matches!(c, TypeRef::Primitive(p) if is_float(p))))
+                    || cs.iter().any(mixed)
+            }
+            TypeRef::Tagged(_, inner) => mixed(inner),
+            _ => false,
         }
-        _ => false,
-    })
+    }
+    let member_choices = module.types.values().any(|def| match def {
+        TypeDef::Struct(s) => {
+            s.fields.iter().any(|f| mixed(&f.ty))
+                || s.rest
+                    .as_ref()
+                    .is_some_and(|r| mixed(&r.key_ty) || mixed(&r.val_ty))
+        }
+        TypeDef::Array(a) => mixed(&a.element),
+        TypeDef::Map(m) => mixed(&m.key_ty) || mixed(&m.val_ty),
+        TypeDef::Alias(a) => mixed(&a.ty),
+        TypeDef::Enum(e) => e.variants.iter().any(|v| mixed(&v.ty)),
+    });
+    member_choices
+        || module.types.values().any(|def| match def {
+            TypeDef::Enum(e) => {
+                let has = |f: &dyn Fn(&Primitive) -> bool| {
+                    e.variants
+                        .iter()
+                        .any(|v| matches!(&v.ty, TypeRef::Primitive(p) if f(p)))
+                };
+                has(&|p| matches!(p, Primitive::Uint | Primitive::Int))
+                    && has(&|p| {
+                        matches!(
+                            p,
+                            Primitive::Float
+                                | Primitive::Float16
+                                | Primitive::Float32
+                                | Primitive::Float64
+                        )
+                    })
+            }
+            _ => false,
+        })
+}
+
+fn is_float(p: &Primitive) -> bool {
+    matches!(
+        p,
+        Primitive::Float | Primitive::Float16 | Primitive::Float32 | Primitive::Float64
+    )
 }
 
 // ── CBOR tags ─────────────────────────────────────────────────────────────────
@@ -351,8 +391,50 @@ function encodeAnyInto(enc: CborEncoder, v: unknown): void {
     for (const x of v) encodeAnyInto(enc, x);
     enc.endArray();
   } else {
-    enc.writeBytes(cborgEncode(v));
+    enc.writeBytes($encodeItem(v));
   }
+}
+
+/** One item as cborg writes it, but a float as a float: a marked one (`CborFloat`,
+ *  in a map too) and -0, which cborg writes as integers. */
+function $encodeItem(v: unknown): Uint8Array {
+  if (v instanceof CborTagged) { const enc = new CborEncoder(); encodeAnyInto(enc, v); return enc.finish(); }
+  if (v instanceof CborFloat) return $encodeFloat(v.value);
+  if (Object.is(v, -0)) return $encodeFloat(-0);
+  if (v instanceof Map) {
+    const enc = new CborEncoder();
+    enc.startMap(v.size);
+    for (const [k, x] of v) { enc.writeBytes($encodeItem(k)); enc.writeBytes($encodeItem(x)); }
+    return enc.finish();
+  }
+  if (v !== null && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+    const entries = Object.entries(v as Record<string, unknown>);
+    const enc = new CborEncoder();
+    enc.startMap(entries.length);
+    for (const [k, x] of entries) { enc.text(k); enc.writeBytes($encodeItem(x)); }
+    return enc.finish();
+  }
+  if (Array.isArray(v)) {
+    const enc = new CborEncoder();
+    enc.startArray(v.length);
+    for (const x of v) enc.writeBytes($encodeItem(x));
+    return enc.finish();
+  }
+  return cborgEncode(v);
+}
+
+/** A float as the shortest CBOR float that holds it exactly. */
+function $encodeFloat(x: number): Uint8Array {
+  const enc = new CborEncoder();
+  const half = new CborEncoder();
+  half.float16(x);
+  const h = half.finish();
+  const bits = ((h[1] ?? 0) << 8) | (h[2] ?? 0);
+  const e = (bits >> 10) & 0x1f, m = bits & 0x3ff, sign = bits & 0x8000 ? -1 : 1;
+  const back = e === 0 ? sign * m * 2 ** -24 : e === 31 ? (m ? NaN : sign * Infinity) : sign * (1 + m / 1024) * 2 ** (e - 15);
+  if (Object.is(back, x) || (Number.isNaN(back) && Number.isNaN(x))) return h;
+  if (Math.fround(x) === x) enc.float32(x); else enc.float64(x);
+  return enc.finish();
 }
 
 /** The value inside CBOR tag `tag`; throws if `v` is not that tag. */
@@ -461,7 +543,7 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         // JSON is a Node.js/browser built-in — no imports needed
     } else {
         if module_needs_float_marking(module) {
-            w.line("import { encode as cborgEncode, decode as cborgDecode, Tokenizer, Token, Type } from 'cborg';");
+            w.line("import { encode as cborgEncode, decode as cborgDecode, Tokenizer as CborgTokenizer, Token as CborgToken, Type as CborgType } from 'cborg';");
         } else {
             w.line("import { encode as cborgEncode, decode as cborgDecode } from 'cborg';");
         }
@@ -1516,19 +1598,22 @@ function $seg(k: unknown): string {
   return "[" + $diag(k) + "]";
 }
 
+// cborg reads an integer that fits as a number, as it reads a float: a float
+// too large to be exact (1e300) or -0 is no integer.
 function $uint(v: unknown, at: string): bigint {
   if (typeof v === "bigint" && v >= 0n) return v;
-  if (typeof v === "number" && Number.isInteger(v) && v >= 0) return BigInt(v);
+  if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0)) return BigInt(v);
   throw new DecodeError(at, "an unsigned integer", $diag(v));
 }
 
 function $int(v: unknown, at: string): bigint {
   if (typeof v === "bigint") return v;
-  if (typeof v === "number" && Number.isInteger(v)) return BigInt(v);
+  if (typeof v === "number" && Number.isSafeInteger(v) && !Object.is(v, -0)) return BigInt(v);
   throw new DecodeError(at, "an integer", $diag(v));
 }
 
 function $float(v: unknown, at: string): number {
+  if (v instanceof CborFloat) return v.value;
   if (typeof v === "number") return v;
   if (typeof v === "bigint") return Number(v);
   throw new DecodeError(at, "a number", $diag(v));
@@ -1943,7 +2028,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
                 }
                 // The value cborg decoded, written back (dgtlrift/cddlc#178).
                 TypeRef::Primitive(Primitive::Any) => {
-                    w.line("enc.writeBytes(cborgEncode((val as any).value)); break;")
+                    w.line("enc.writeBytes($encodeItem((val as any).value)); break;")
                 }
                 _ => w.line("enc.null(); break;"),
             }
@@ -2747,8 +2832,20 @@ fn emit_ts_encode_primitive_or_named(
             w.dedent();
             w.line("}");
         }
+        // A choice with a float alternative: a number is that float (its
+        // integers are bigints), written as a float even when it's whole
+        // (dgtlrift/cddlc#322).
+        TypeRef::Choice(cs)
+            if cs
+                .iter()
+                .any(|c| matches!(c, TypeRef::Primitive(p) if is_float(p))) =>
+        {
+            w.line(&format!(
+                "enc.writeBytes(typeof {expr} === \"number\" ? $encodeFloat({expr}) : $encodeItem({expr}));"
+            ));
+        }
         TypeRef::Choice(_) => {
-            w.line(&format!("enc.writeBytes(cborgEncode({expr}));"));
+            w.line(&format!("enc.writeBytes($encodeItem({expr}));"));
         }
     }
 }
