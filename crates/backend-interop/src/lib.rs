@@ -174,6 +174,12 @@ pub fn generate(
     if langs.php {
         files.push(refapp::php_file(module, &dir, opts));
     }
+    if langs.go {
+        files.push(refapp::go_file(module, &dir, opts));
+    }
+    if langs.java {
+        files.push(refapp::java_file(module, &dir, opts));
+    }
 
     files
 }

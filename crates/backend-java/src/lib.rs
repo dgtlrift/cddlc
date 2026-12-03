@@ -254,6 +254,7 @@ const RESERVED_TYPES: &[&str] = &[
     "Objects",
     "Override",
     "Record",
+    "RefApp",
     "RoundtripTest",
     "RuntimeException",
     "Short",

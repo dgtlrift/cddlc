@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interop matrix of the reference applications (dgtlrift/cddlc#163, #164).
 
-    scripts/refapp-matrix.py SCHEMA.cddl [--langs cpp,csharp,python,php] [--work DIR]
+    scripts/refapp-matrix.py SCHEMA.cddl [--langs cpp,csharp,python,php,go,java] [--work DIR]
 
 For each language: generates the library and its reference application
 (`cddlc generate --interop`), and builds the application. Then, for each type
@@ -139,6 +139,28 @@ def build(lang, schema, work, cddlc, python, include_dirs=()):
         if r.returncode:
             raise SystemExit(f"php: composer dump-autoload failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
         return ["php", str(pkg / "refapp.php")], None
+    if lang == "go":
+        # A main package in the generated module, which it imports.
+        (pkg / "cmd" / "refapp").mkdir(parents=True, exist_ok=True)
+        shutil.copy(app / "refapp" / "main.go", pkg / "cmd" / "refapp" / "main.go")
+        for step in (["go", "mod", "tidy"], ["go", "build", "-o", str(pkg / "refapp"), "./cmd/refapp"]):
+            r = run(step, cwd=pkg)
+            if r.returncode:
+                raise SystemExit(f"go: {' '.join(step)} failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
+        return [str(pkg / "refapp")], None
+    if lang == "java":
+        # A class in the generated package, run with the library's classpath.
+        src = app / "RefApp.java"
+        package = next(l.split()[1].rstrip(";") for l in src.read_text().splitlines() if l.startswith("package "))
+        dest = pkg / "src" / "main" / "java" / Path(*package.split("."))
+        shutil.copy(src, dest / "RefApp.java")
+        for step in (["mvn", "-q", "-B", "-ntp", "-DskipTests", "package"],
+                     ["mvn", "-q", "-B", "-ntp", "dependency:build-classpath", "-Dmdep.outputFile=cp.txt"]):
+            r = run(step, cwd=pkg)
+            if r.returncode:
+                raise SystemExit(f"java: {' '.join(step)} failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
+        cp = (pkg / "cp.txt").read_text().strip()
+        return ["java", "-cp", f"{pkg / 'target' / 'classes'}{os.pathsep}{cp}", f"{package}.RefApp"], None
     raise SystemExit(f"no reference application for {lang}")
 
 
@@ -194,7 +216,7 @@ def classify(report, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="cpp,csharp,python,php")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java")
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))

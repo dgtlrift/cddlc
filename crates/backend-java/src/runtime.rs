@@ -223,49 +223,93 @@ pub const CBOR_JACKSON: &str = r#"
         throw invalid(at, "expected CBOR tag " + tag);
     }
 
+    /**
+     * A raw value as CBOR. Written here rather than by Jackson's generator, which
+     * writes an integer past a long as a bignum (tag 2 or 3), where CBOR has an
+     * integer item for it up to 2^64 - 1 and down to -2^64, and takes a tag
+     * number as an int.
+     */
     public static byte[] encode(Object raw) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (CBORGenerator g = FACTORY.createGenerator(out)) {
-            write(g, raw);
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        write(out, raw);
         return out.toByteArray();
     }
 
-    private static void write(CBORGenerator g, Object v) throws IOException {
+    /** An item's head: its major type and argument, unsigned (a long's 64-bit pattern). */
+    private static void head(ByteArrayOutputStream out, int major, long n) {
+        int m = major << 5;
+        if (Long.compareUnsigned(n, 24) < 0) {
+            out.write(m | (int) n);
+        } else if (Long.compareUnsigned(n, 0x100) < 0) {
+            out.write(m | 24);
+            out.write((int) n);
+        } else if (Long.compareUnsigned(n, 0x10000) < 0) {
+            out.write(m | 25);
+            be(out, n, 2);
+        } else if (Long.compareUnsigned(n, 0x100000000L) < 0) {
+            out.write(m | 26);
+            be(out, n, 4);
+        } else {
+            out.write(m | 27);
+            be(out, n, 8);
+        }
+    }
+
+    /** The low `bytes` bytes of `n`, big-endian. */
+    private static void be(ByteArrayOutputStream out, long n, int bytes) {
+        for (int i = bytes - 1; i >= 0; i--) {
+            out.write((int) (n >>> (8 * i)));
+        }
+    }
+
+    private static void write(ByteArrayOutputStream out, Object v) {
         if (v == null) {
-            g.writeNull();
+            out.write(0xf6);
         } else if (v instanceof Boolean b) {
-            g.writeBoolean(b);
+            out.write(b ? 0xf5 : 0xf4);
         } else if (v instanceof Long l) {
-            g.writeNumber(l.longValue());
+            if (l >= 0) head(out, 0, l);
+            else head(out, 1, -1 - l);
         } else if (v instanceof BigInteger b) {
-            g.writeNumber(b);
+            if (b.signum() >= 0 && b.compareTo(TWO_64) < 0) {
+                head(out, 0, b.longValue());
+            } else if (b.signum() < 0 && b.negate().compareTo(TWO_64) <= 0) {
+                head(out, 1, b.negate().subtract(BigInteger.ONE).longValue());
+            } else {
+                // Past 64 bits: a bignum (RFC 8949 §3.4.3).
+                BigInteger m = b.signum() >= 0 ? b : b.negate().subtract(BigInteger.ONE);
+                byte[] mag = m.toByteArray();
+                int skip = mag.length > 1 && mag[0] == 0 ? 1 : 0;
+                head(out, 6, b.signum() >= 0 ? 2 : 3);
+                head(out, 2, mag.length - skip);
+                out.write(mag, skip, mag.length - skip);
+            }
         } else if (v instanceof F32 f) {
-            g.writeNumber(f.value());
+            out.write(0xfa);
+            be(out, Float.floatToRawIntBits(f.value()) & 0xffffffffL, 4);
         } else if (v instanceof Double d) {
-            g.writeNumber(d.doubleValue());
+            out.write(0xfb);
+            be(out, Double.doubleToRawLongBits(d), 8);
         } else if (v instanceof String s) {
-            g.writeString(s);
+            byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+            head(out, 3, utf8.length);
+            out.write(utf8, 0, utf8.length);
         } else if (v instanceof byte[] b) {
-            g.writeBinary(b);
+            head(out, 2, b.length);
+            out.write(b, 0, b.length);
         } else if (v instanceof Tagged t) {
-            g.writeTag((int) t.tag());
-            write(g, t.value());
+            head(out, 6, t.tag());
+            write(out, t.value());
         } else if (v instanceof Map<?, ?> m) {
-            g.writeStartObject(m, m.size());
+            head(out, 5, m.size());
             for (Map.Entry<?, ?> e : m.entrySet()) {
                 // An integer key (a Long) is written as an integer (dgtlrift/cddlc#176).
-                if (e.getKey() instanceof Long id) g.writeFieldId(id);
-                else g.writeFieldName((String) e.getKey());
-                write(g, e.getValue());
+                write(out, e.getKey());
+                write(out, e.getValue());
             }
-            g.writeEndObject();
         } else if (v instanceof List<?> l) {
-            g.writeStartArray(l, l.size());
-            for (Object o : l) write(g, o);
-            g.writeEndArray();
+            head(out, 4, l.size());
+            for (Object o : l) write(out, o);
         } else {
             throw new IllegalArgumentException("cannot encode " + v.getClass().getName());
         }
