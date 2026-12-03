@@ -30,6 +30,11 @@ changelog_include = [
     "backend-nodejs",
     "backend-python",
     "backend-dart",
+    "backend-go",
+    "backend-java",
+    "backend-lua",
+    "backend-php",
+    "backend-schema",
     "backend-interop",
     "backend-buildtest",
     "cddlc-cli",
@@ -37,3 +42,27 @@ changelog_include = [
 ]
 git_tag_name = "v{{ version }}"
 git_release_name = "cddlc v{{ version }}"
+
+# Crates added after a release have no tag of that release to compare with: their own
+# tag name (never made, as they aren't released on their own) marks them as new rather
+# than looking them up at `v<version>`, where they don't exist yet.
+
+[[package]]
+name = "backend-go"
+git_tag_name = "backend-go-v{{ version }}"
+
+[[package]]
+name = "backend-java"
+git_tag_name = "backend-java-v{{ version }}"
+
+[[package]]
+name = "backend-lua"
+git_tag_name = "backend-lua-v{{ version }}"
+
+[[package]]
+name = "backend-php"
+git_tag_name = "backend-php-v{{ version }}"
+
+[[package]]
+name = "backend-schema"
+git_tag_name = "backend-schema-v{{ version }}"
