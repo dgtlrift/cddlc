@@ -63,6 +63,37 @@ const CBOR_ENCODER_CLASS: &str = r#"class CborEncoder {
     new DataView(b.buffer).setFloat32(1, n); this._buf.push(b);
   }
 
+  /** A float16 member: a CBOR float16, rounded to nearest even (dgtlrift/cddlc#137). */
+  float16(n: number): void {
+    const dv = new DataView(new ArrayBuffer(4));
+    dv.setFloat32(0, n);
+    const f = dv.getUint32(0);
+    const sign = (f >>> 16) & 0x8000;
+    const exp = (f >>> 23) & 0xff;
+    let mant = f & 0x7fffff;
+    let h: number;
+    const e = exp - 127 + 15;
+    if (exp === 0xff) h = sign | 0x7c00 | (mant !== 0 ? 0x200 : 0);
+    else if (e >= 0x1f) h = sign | 0x7c00;
+    else if (e <= 0) {
+      if (e < -10) h = sign;
+      else {
+        mant |= 0x800000;
+        const shift = 14 - e;
+        let v = mant >>> shift;
+        const rem = mant & ((1 << shift) - 1), half = 1 << (shift - 1);
+        if (rem > half || (rem === half && (v & 1) === 1)) v++;
+        h = sign | v;
+      }
+    } else {
+      let v = (e << 10) | (mant >>> 13);
+      const rem = mant & 0x1fff;
+      if (rem > 0x1000 || (rem === 0x1000 && (v & 1) === 1)) v++;
+      h = sign | v;
+    }
+    this._buf.push(new Uint8Array([0xf9, h >> 8, h & 0xff]));
+  }
+
   float64(n: number): void {
     const b = new Uint8Array(9); b[0] = 0xfb;
     new DataView(b.buffer).setFloat64(1, n); this._buf.push(b);
@@ -291,7 +322,32 @@ function cborTagDecoders(tags: number[]): ((decode: () => unknown) => unknown)[]
   // cborg >= 7 hands a tag decoder a function that decodes the tagged content.
   const decoders: ((decode: () => unknown) => unknown)[] = [];
   for (const tag of tags) decoders[tag] = (decode: () => unknown) => new CborTagged(tag, decode());
-  return decoders;
+  // Any other tag (in an `any`, or a tag number given as a type) is kept too:
+  // cborg throws on a tag it has no decoder for (dgtlrift/cddlc#137).
+  return new Proxy(decoders, {
+    get(target, prop, receiver) {
+      if (typeof prop === "string" && /^[0-9]+$/.test(prop) && target[Number(prop)] === undefined) {
+        const tag = Number(prop);
+        return (decode: () => unknown) => new CborTagged(tag, decode());
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
+/** An `any` member's value as CBOR: a decoded tag written back as that tag, in
+ *  arrays too; anything else as cborg writes it (dgtlrift/cddlc#137). */
+function encodeAnyInto(enc: CborEncoder, v: unknown): void {
+  if (v instanceof CborTagged) {
+    enc.tag(v.tag);
+    encodeAnyInto(enc, v.value);
+  } else if (Array.isArray(v)) {
+    enc.startArray(v.length);
+    for (const x of v) encodeAnyInto(enc, x);
+    enc.endArray();
+  } else {
+    enc.writeBytes(cborgEncode(v));
+  }
 }
 
 /** The value inside CBOR tag `tag`; throws if `v` is not that tag. */
@@ -1193,7 +1249,7 @@ fn emit_struct_decode_json(
             }
             _ => {
                 // A type-or-null member may be null (dgtlrift/cddlc#224).
-                let missing = if is_or_null(&f.ty) {
+                let missing = if may_hold_null(&f.ty) {
                     "=== undefined"
                 } else {
                     "== null"
@@ -1293,7 +1349,7 @@ fn emit_struct_decode_cbor(
                 w.dedent();
             }
             _ => {
-                let missing = if is_or_null(&f.ty) {
+                let missing = if may_hold_null(&f.ty) {
                     "=== undefined"
                 } else {
                     "== null"
@@ -1573,7 +1629,10 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
                 TypeRef::Primitive(Primitive::Bool) => {
                     w.line("enc.bool((val as any).value); break;")
                 }
-                TypeRef::Primitive(Primitive::Float32 | Primitive::Float16) => {
+                TypeRef::Primitive(Primitive::Float16) => {
+                    w.line("enc.float16((val as any).value); break;")
+                }
+                TypeRef::Primitive(Primitive::Float32) => {
                     w.line("enc.float32((val as any).value); break;")
                 }
                 TypeRef::Primitive(Primitive::Float64 | Primitive::Float) => {
@@ -2294,11 +2353,17 @@ thread_local! {
 /// may be null (`? gone: nil`, `? x: int / null`), so a null that's there is
 /// kept (dgtlrift/cddlc#268); a value that isn't null, for any other type.
 fn optional_present(ty: &TypeRef) -> &'static str {
-    if is_or_null(ty) || matches!(ty, TypeRef::Primitive(Primitive::Null)) {
+    if may_hold_null(ty) {
         "!== undefined"
     } else {
         "!= null"
     }
+}
+
+/// A member whose value may be `null`: a type-or-null, `null`, or `any`
+/// (dgtlrift/cddlc#137), so it's missing only when it's `undefined`.
+fn may_hold_null(ty: &TypeRef) -> bool {
+    is_or_null(ty) || matches!(ty, TypeRef::Primitive(Primitive::Null | Primitive::Any))
 }
 
 fn is_or_null(ty: &TypeRef) -> bool {
@@ -2348,13 +2413,13 @@ fn ts_encode_call(p: &Primitive, expr: &str) -> String {
         Primitive::Null | Primitive::Undefined => "enc.null()".into(),
         Primitive::Uint => format!("enc.uint({expr})"),
         Primitive::Int => format!("enc.int({expr})"),
-        Primitive::Float16 => format!("enc.float32(Number({expr}))"),
+        Primitive::Float16 => format!("enc.float16(Number({expr}))"),
         Primitive::Float32 => format!("enc.float32({expr})"),
         Primitive::Float64 | Primitive::Float => format!("enc.float64({expr})"),
         Primitive::Tstr => format!("enc.text({expr})"),
         Primitive::Bstr => format!("enc.bytes({expr})"),
         // The value cborg decoded, written back (dgtlrift/cddlc#178).
-        Primitive::Any => format!("enc.writeBytes(cborgEncode({expr}))"),
+        Primitive::Any => format!("encodeAnyInto(enc, {expr})"),
     }
 }
 

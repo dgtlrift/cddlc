@@ -438,7 +438,14 @@ impl Backend for RustBackend {
         } else {
             emit_roundtrip_tests(module, opts)
         };
-        let cargo_toml = emit_cargo_toml(&crate_name, opts, module_has_boxes(module));
+        let cargo_toml = emit_cargo_toml(&crate_name, opts, module_has_boxes(module)).replace(
+            "minicbor = { version = \"2.3\", features = [\"derive\"",
+            if module_has_float16(module) {
+                "minicbor = { version = \"2.3\", features = [\"derive\", \"half\""
+            } else {
+                "minicbor = { version = \"2.3\", features = [\"derive\""
+            },
+        );
 
         Ok(CodegenOutput {
             files: vec![
@@ -2347,6 +2354,8 @@ fn alias_default(a: &AliasDef, opts: &CodegenOptions) -> Option<String> {
 }
 
 fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
+    let sized = sized_for(&a.constraints, opts);
+    let opts = &sized;
     emit_doc(w, a.doc.as_deref());
     if a.deprecated {
         w.line("#[deprecated]");
@@ -2610,7 +2619,9 @@ fn encode_call_for_primitive(p: &Primitive, expr: &str) -> String {
         Primitive::Null | Primitive::Undefined => "e.null()".into(),
         Primitive::Uint => format!("e.u64({val})"),
         Primitive::Int => format!("e.i64({val})"),
-        Primitive::Float16 | Primitive::Float32 => format!("e.f32({val})"),
+        // A float16 is written as one (CBOR major type 7, 25; dgtlrift/cddlc#137).
+        Primitive::Float16 => format!("e.f16({val})"),
+        Primitive::Float32 => format!("e.f32({val})"),
         Primitive::Float64 | Primitive::Float => format!("e.f64({val})"),
         // For owned String / Vec<u8>, use original expr so (*v).as_str() is correct
         Primitive::Tstr => format!("e.str({expr}.as_str())"),
@@ -2674,7 +2685,7 @@ fn decode_fn_for_primitive(p: &Primitive) -> &'static str {
         Primitive::Null | Primitive::Undefined => "null",
         Primitive::Uint => "u64",
         Primitive::Int => "i64",
-        Primitive::Float16 => "f32",
+        Primitive::Float16 => "f16",
         Primitive::Float32 => "f32",
         Primitive::Float64 | Primitive::Float => "f64",
         Primitive::Bstr => "bytes",
@@ -2737,6 +2748,8 @@ fn member_type(
     opts: &CodegenOptions,
     module: &IrModule,
 ) -> String {
+    let sized = sized_for(&f.constraints, opts);
+    let opts = &sized;
     if is_boxed(struct_name, &f.ty, module) {
         let base = typeref_to_rust(&f.ty, opts);
         match f.occurrence {
@@ -4861,4 +4874,45 @@ fn emit_array_roundtrip_json(w: &mut IndentWriter, a: &ArrayDef) {
     w.line("assert_eq!(original, decoded);");
     w.dedent();
     w.line("}");
+}
+
+/// `opts` with `--max-str` raised to what `constraints` need with `--no-std`:
+/// a pinned literal's length, a `.size`'s bound (dgtlrift/cddlc#137). A
+/// literal longer than `--max-str` didn't fit its `heapless` string.
+fn sized_for(constraints: &[Constraint], opts: &CodegenOptions) -> CodegenOptions {
+    let need = constraints
+        .iter()
+        .filter_map(|c| match c {
+            Constraint::Eq(cddlc_ir::LiteralValue::Text(t)) => Some(t.len()),
+            Constraint::Eq(cddlc_ir::LiteralValue::Bytes(b)) => Some(b.len()),
+            Constraint::SizeExact(n) | Constraint::SizeRange { max: Some(n), .. } => Some(*n),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut out = opts.clone();
+    if opts.no_std && need > out.max_str {
+        out.max_str = need;
+    }
+    out
+}
+
+/// Whether a type has a `float16`, which minicbor reads and writes with its
+/// `half` feature (dgtlrift/cddlc#137).
+fn module_has_float16(module: &IrModule) -> bool {
+    fn has(t: &TypeRef) -> bool {
+        match t {
+            TypeRef::Primitive(Primitive::Float16) => true,
+            TypeRef::Tagged(_, i) => has(i),
+            TypeRef::Choice(cs) => cs.iter().any(has),
+            _ => false,
+        }
+    }
+    module.types.values().any(|d| match d {
+        TypeDef::Struct(s) => s.fields.iter().any(|f| has(&f.ty)),
+        TypeDef::Enum(e) => e.variants.iter().any(|v| has(&v.ty)),
+        TypeDef::Array(a) => has(&a.element),
+        TypeDef::Map(m) => has(&m.key_ty) || has(&m.val_ty),
+        TypeDef::Alias(a) => has(&a.ty),
+    })
 }

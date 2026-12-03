@@ -1,0 +1,32 @@
+;; RFC 9165 and RFC 9682 constructs (dgtlrift/cddlc#137): every backend
+;; builds and round-trips them.
+literals = {
+  date: tstr .abnf full-date,
+  code: tstr .abnf ("code" .det code-abnf),
+  greeting: greeting,
+  version: version,
+  sig: sig,
+  in-range: #6.<ct-tag-number>(bstr),
+  flag: #7.<20..21>,
+  half: #7.<25>,
+  slash: "a\/b",
+  controls: controls,
+}
+; The text escapes RFC 9682 adds: \u{...}, and a surrogate pair as \uXXXX\uXXXX.
+greeting = "D\u{6f}mino's \uD83C\uDC73 + \u{2318}"
+; Characters each language's string literals escape (or keep as they are).
+controls = "tab\tbell\u{7} del\u{7f} c1\u{85} zw\u{200b} dollar$ quote\" back\\ trigraph??="
+sig = b64'AQID'
+version = 1 .plus minor
+minor = 2
+ct-tag-number = 1668546817..1668612095
+full-date = "full-date" .cat rfc3339
+rfc3339 = '
+  full-date = 4DIGIT "-" 2DIGIT "-" 2DIGIT
+  DIGIT = %x30-39
+'
+code-abnf = '
+  code = 1*3ALPHA "-" 1*DIGIT
+  ALPHA = %x41-5A / %x61-7A
+  DIGIT = %x30-39
+'

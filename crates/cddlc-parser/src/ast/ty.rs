@@ -153,6 +153,10 @@ pub enum Type2 {
         inner: Box<Spanned<Type>>,
     },
 
+    /// A simple value whose number is a type (RFC 9682 §3.2): `#7.<type>`,
+    /// `#7.<20..21>` (`false` or `true`).
+    SimpleBy(Box<Spanned<Type>>),
+
     /// Major type, and optionally its additional information: `#0` (an
     /// unsigned integer), `#7.25` (a half-precision float). RFC 8610 §3.6.
     MajorType(u8, Option<u64>),

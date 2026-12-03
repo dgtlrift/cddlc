@@ -72,6 +72,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ),
     ("recursive", include_str!("../schemas/recursive.cddl")),
     ("any", include_str!("../schemas/any.cddl")),
+    ("rfc9165-9682", include_str!("../schemas/rfc9165_9682.cddl")),
 ];
 
 /// Reference schemas only some backends can generate yet: each with the
@@ -785,8 +786,19 @@ where
     F: Fn(&Path, &Vec<GeneratedFile>, &str) -> BuildOutcome,
 {
     let mut outcomes = Vec::new();
+    // `CDDLC_BUILDTEST_SCHEMAS=records,tagged` builds just those.
+    let only: Option<Vec<String>> = std::env::var("CDDLC_BUILDTEST_SCHEMAS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.split(',').map(|s| s.trim().to_owned()).collect());
 
     for (schema_name, schema_src) in SCHEMAS {
+        if only
+            .as_ref()
+            .is_some_and(|o| !o.iter().any(|n| n == schema_name))
+        {
+            continue;
+        }
         if !schema_applies(schema_name, backend, opts) {
             eprintln!("  [{schema_name}] not for this backend or format");
             continue;

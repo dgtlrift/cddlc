@@ -387,6 +387,8 @@ a whole line, starting `;#`, with nothing after it.
   corpus. `CDDL_INCLUDE_PATH=.` leaves it out.
 - A module's own directives are carried out first, so its rules include what it imports.
   `; @import "file.cddl"` still works as before, merging every rule of the file.
+- A file may hold only directives and no rules of its own (RFC 9682 §3.1); it's an error when
+  no rule is left once they're carried out.
 
 ## Pragma Reference
 
@@ -428,14 +430,17 @@ readings = [* sensor-reading]
 
 | Type aliases | `device-id = tstr .size 16` | With optional constraints | ✓ |
 | CBOR tags | `#6.1(uint)` | Tag verification on decode, emission on encode | ✓ |
-| Tag number given as a type (RFC 9682) | `#6.<TAG>(scope)` | One number (`TAG = 1234`) is that tag; a type of several (`#6.<uint>(...)`) is any tag, held as `any`, with a warning | ✓ |
+| Tag number given as a type (RFC 9682) | `#6.<TAG>(scope)`, `#6.<1668546817..1668612095>(bstr)` | One number (`TAG = 1234`) is that tag. A type of several (a range, a choice, `uint`) is held as `any` by generated code; `cddlc validate` checks the tag number and the content, and `cddlc sample` makes one (warns) | ✓ |
+| Simple value given as a type (RFC 9682) | `#7.<20..21>`, `#7.<25>`, `#7.<V>` | One number is `#7.n` (`#7.<25>` a float16); `20..21` is `bool`; others are `any` (warns) | ✓ |
+| String escapes (RFC 9682) | `"\u{1F073}"`, `"\uD83C\uDC73"`, `"a\/b"`, `'Domino\'s'` | JSON's escapes, `\u{hex}`, surrogate pairs, `\'` in a byte string; an invalid escape or raw control character is an error. `b64'...'` takes base64 or base64url | ✓ |
 | Generics | `pair<T> = [T, T]`, `pair<A, B> = [A, B]` | Monomorphised at use sites |
 | Sockets | `$value /= uint`, `$$ext //= ( ? note: tstr )` | A type socket is the choice of its `/=` types; a group socket adds its members |
 | Names | `session.status`, `$value`, `@owner` | `.` and `-` separate words, `$` and `@` are dropped: `SessionStatus`, `Value`, `Owner` |
 | Imports | `; @import "common.cddl"` | Transitive, cycle-detected |
 | Module directives (draft-ietf-cbor-cddl-modules) | `;# import rfc9052`, `;# include label, values from rfc9052`, `;# import rfc9052 as cose` | See [Modules](#modules-import-and-include) |
 | Constraints | `.size`, `.range`, `.ge`, `.le`, `.gt`, `.lt`, `.eq`, `.ne`, `.regexp`, `.cbor`, `.cborseq` | |
-| Type operators | `.within`, `.and`, `.bits`, `.plus`, `.cat`, `.det`, `.feature` | `.within` / `.and` add the other type's constraints; `.plus` / `.cat` / `.det` of literals compute one; `.feature` is the type it marks; `.bits` is checked by `cddlc validate` only. `.abnf`, `.abnfb`, `.printf`, `.join` and other operators cddlc can't check warn |
+| Type operators | `.within`, `.and`, `.bits`, `.plus`, `.cat`, `.det`, `.feature` | `.within` / `.and` add the other type's constraints; `.plus` / `.cat` / `.det` compute a literal from literals and rules that are one (`"full-date" .cat rfc3339`), map keys included (`(BASE .plus 1) => int` in a generic group, RFC 9165 Figure 1); `.feature` is the type it marks; `.bits` is checked by `cddlc validate` only. `.printf`, `.join` and other operators cddlc can't check warn |
+| Embedded ABNF (RFC 9165) | `text .abnf ("date" .cat grammar)`, `bytes .abnfb ("oid" .det oid-abnf)` | `cddlc validate` checks the full grammar (RFC 5234 with RFC 7405's `%s` / `%i`, recursion included) over code points or bytes. Generated code checks it too, as the equivalent regular expression, when the grammar is text, ASCII and not recursive; otherwise it warns. `cddlc sample` makes values it accepts | ✓ |
 | Text encodings (RFC 9741) | `tstr .b64u (bstr .size 32)`, `.b64c`, `.b64u-sloppy`, `.b64c-sloppy`, `.hex`, `.hexlc`, `.hexuc`, `.b32`, `.h32`, `.b45`, `.base10`, `.json` | Text holding bytes, an integer or JSON that must match the operand: checked by `cddlc validate`, not by generated code (each warns) |
 | Embedded CBOR | `.cbor T`, `.cborseq T` | Inner `bstr` decoded as `T` |
 
@@ -756,6 +761,8 @@ and the test fails when one starts working, so the list stays current.
 - **Maps with named members and other entries** need text or integer keys (or a choice of
   them) for the other entries; other key types there (`{ a: uint, * bstr => any }`), and
   more than one member with a computed key, are rejected with an "unsupported" error (#136).
+  A key that is a rule or computation giving one literal (`iodef-version => text` with
+  `iodef-version = 1`, `(X .plus 1) => int`) is that literal, not a computed key.
   Integer keys there are CBOR only, in Rust, C, C++, C#, Python and Go (#181).
 ### Validator gaps (`cddlc validate`)
 

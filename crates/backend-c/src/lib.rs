@@ -1017,8 +1017,8 @@ fn c_decode_dest(
         "out->{fname} = (cb && cb->alloc) ? ({ptr} *)cb->alloc(ctx, sizeof *out->{fname}) : NULL;"
     ));
     w.line(&format!(
-        "if (!out->{fname}) {{ if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_ALLOC, {:?}, 0}}); return -1; }}",
-        f.name.as_str()
+        "if (!out->{fname}) {{ if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_ALLOC, {}, 0}}); return -1; }}",
+        q_lit(&f.name.as_str())
     ));
     w.line(&format!("memset(out->{fname}, 0, sizeof *out->{fname});"));
     format!("(*out->{fname})")
@@ -1034,7 +1034,7 @@ fn text_rest(r: &cddlc_ir::MapRest) -> bool {
 /// (dgtlrift/cddlc#176).
 fn c_key_write(key: &cddlc_ir::FieldKey) -> String {
     match key {
-        cddlc_ir::FieldKey::Text(t) => format!("nanocbor_put_tstr(enc, {:?});", t.as_str()),
+        cddlc_ir::FieldKey::Text(t) => format!("nanocbor_put_tstr(enc, {});", q_lit(&t.as_str())),
         cddlc_ir::FieldKey::Uint(n) => format!("nanocbor_fmt_uint(enc, {n}ULL);"),
         cddlc_ir::FieldKey::Int(n) if *n >= 0 => format!("nanocbor_fmt_uint(enc, {n}ULL);"),
         cddlc_ir::FieldKey::Int(n) => format!("nanocbor_fmt_int(enc, {n}LL);"),
@@ -1244,7 +1244,7 @@ fn emit_encode_fn(
                     // holds its text.
                     TypeRef::Primitive(Primitive::Tstr) if is_text_literal(v) => {
                         let s = cddlc_codegen::enum_variant_text(v);
-                        w.line(&format!("nanocbor_put_tstr(enc, {:?});", s));
+                        w.line(&format!("nanocbor_put_tstr(enc, {});", q_lit(&s)));
                     }
                     TypeRef::Primitive(Primitive::Tstr) => w.line(&format!(
                         "nanocbor_put_tstrn(enc, val->value.{vname}.ptr, val->value.{vname}.len);"
@@ -1561,8 +1561,8 @@ fn emit_decode_fn(
                         w.line("if (nanocbor_at_end(&arr)) {");
                         w.indent();
                         w.line(&format!(
-                            "if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_MISSING, {:?}, 0}});",
-                            f.name.as_str()
+                            "if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_MISSING, {}, 0}});",
+                            q_lit(&f.name.as_str())
                         ));
                         w.line("return -1;");
                         w.dedent();
@@ -1637,9 +1637,9 @@ fn emit_decode_fn(
                 let cond = match &f.key {
                     cddlc_ir::FieldKey::Text(t) => {
                         let text = format!(
-                            "key_len == {} && memcmp(key_ptr, {:?}, {}) == 0",
+                            "key_len == {} && memcmp(key_ptr, {}, {}) == 0",
                             t.len(),
-                            t.as_str(),
+                            q_lit(&t.as_str()),
                             t.len()
                         );
                         if int_keys {
@@ -1756,8 +1756,8 @@ fn emit_decode_fn(
                 w.line(&format!("if (!have_{}) {{", to_snake_case(&f.name)));
                 w.indent();
                 w.line(&format!(
-                    "if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_MISSING, {:?}, 0}});",
-                    f.name.as_str()
+                    "if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_MISSING, {}, 0}});",
+                    q_lit(&f.name.as_str())
                 ));
                 w.line("return -1;");
                 w.dedent();
@@ -1888,8 +1888,8 @@ fn emit_decode_fn(
                         to_screaming_snake(&v.name)
                     );
                     w.line(&format!(
-                        "if (slen == {} && memcmp(s, {:?}, {}) == 0) {{ *dec = _t; out->tag = {vconst}; return NANOCBOR_OK; }}",
-                        cddl_str.len(), cddl_str, cddl_str.len()
+                        "if (slen == {} && memcmp(s, {}, {}) == 0) {{ *dec = _t; out->tag = {vconst}; return NANOCBOR_OK; }}",
+                        cddl_str.len(), q_lit(&cddl_str), cddl_str.len()
                     ));
                 }
             }
@@ -2101,8 +2101,8 @@ fn emit_c_decode_field(
                     w.line(&format!("if (!({check})) {{"));
                     w.indent();
                     w.line(&format!(
-                        "if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_VALIDATION, {:?}, 0}});",
-                        field_name
+                        "if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_VALIDATION, {}, 0}});",
+                        q_lit(&field_name)
                     ));
                     w.line("return -1;");
                     w.dedent();
@@ -2190,12 +2190,14 @@ fn c_constraint_check(c: &Constraint, val_expr: &str, p: &Primitive) -> Option<S
         // A text literal (`cat: "kernel"`): compare length and bytes; `==` would
         // compare a `cbor_str_t` struct against a pointer.
         Constraint::Eq(cddlc_ir::LiteralValue::Text(t)) if *p == Primitive::Tstr => Some(format!(
-            "({val_expr}.len == {n} && memcmp({val_expr}.ptr, {t:?}, {n}) == 0)",
-            n = t.len()
+            "({val_expr}.len == {n} && memcmp({val_expr}.ptr, {t_lit}, {n}) == 0)",
+            n = t.len(),
+            t_lit = q_lit(&t)
         )),
         Constraint::Ne(cddlc_ir::LiteralValue::Text(t)) if *p == Primitive::Tstr => Some(format!(
-            "!({val_expr}.len == {n} && memcmp({val_expr}.ptr, {t:?}, {n}) == 0)",
-            n = t.len()
+            "!({val_expr}.len == {n} && memcmp({val_expr}.ptr, {t_lit}, {n}) == 0)",
+            n = t.len(),
+            t_lit = q_lit(&t)
         )),
         // A byte-string literal (RFC 9277's `'BOR'`): compare length and
         // bytes (dgtlrift/cddlc#142).
@@ -2357,15 +2359,18 @@ fn emit_c_struct_test(
             if let Some(n) = tstr_size_constraint_for(n, module) {
                 let s_lit: String = "a".repeat(n);
                 w.line(&format!(
-                    "static const char _{fname}_data[{n}] = {:?};",
-                    s_lit
+                    "static const char _{fname}_data[{n}] = {};",
+                    q_lit(&s_lit)
                 ));
             }
         }
         match effective_primitive(&f.ty) {
             Some(Primitive::Tstr) => {
                 let text = text_literal_of(f).unwrap_or("hello");
-                w.line(&format!("static const char _{fname}_str[] = {text:?};"));
+                w.line(&format!(
+                    "static const char _{fname}_str[] = {text_lit};",
+                    text_lit = q_lit(&text)
+                ));
             }
             // `.bits`: the mask itself is a value it allows (dgtlrift/cddlc#107).
             Some(Primitive::Bstr) if bits_of(f).is_some() => {
@@ -2429,6 +2434,13 @@ fn emit_c_struct_test(
                 w.line(&format!("original.{fname}.value.ptr = _{base}_data;"));
                 w.line(&format!("original.{fname}.value.len = {n};"));
                 continue;
+            }
+            // A member of an alias pinned to a literal holds it.
+            if let Some(TypeDef::Alias(a)) = module.get(resolve_named(n, module)) {
+                if let Some(set) = c_alias_pinned(a) {
+                    w.line(&format!("original.{fname}.value = {set};"));
+                    continue;
+                }
             }
         }
         match effective_primitive(&f.ty) {
@@ -2548,37 +2560,15 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
         .filter(|_| matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)));
 
     w.line(&format!("{type_name}_t original = {{0}};"));
-    // A value pinned to a literal, or with a lower bound (`40 .plus 2`,
-    // `uint .within (1..5)`; dgtlrift/cddlc#86).
-    for c in &a.constraints {
-        let set = match c {
-            Constraint::Eq(cddlc_ir::LiteralValue::Text(t)) => {
-                format!("(cbor_str_t){{ {t:?}, {} }}", t.len())
-            }
-            // A byte-string literal (dgtlrift/cddlc#142).
-            Constraint::Eq(cddlc_ir::LiteralValue::Bytes(b)) if !b.is_empty() => {
-                let bytes = b
-                    .iter()
-                    .map(|x| format!("{x:#04x}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "(cbor_slice_t){{ (const uint8_t[]){{{bytes}}}, {} }}",
-                    b.len()
-                )
-            }
-            Constraint::Eq(cddlc_ir::LiteralValue::Uint(n)) => format!("{n}U"),
-            Constraint::Eq(cddlc_ir::LiteralValue::Int(n)) => format!("{n}"),
-            Constraint::ValueRangeUint { min: Some(lo), .. } if *lo > 0 => format!("{}U", *lo),
-            Constraint::ValueRangeInt { min: Some(lo), .. } if *lo > 0 => format!("{}", *lo),
-            _ => continue,
-        };
+    if let Some(set) = c_alias_pinned(a) {
         w.line(&format!("original.value = {set};"));
-        break;
     }
     if let Some(n) = tstr_size {
         let s_lit: String = "a".repeat(n);
-        w.line(&format!("static const char _val_data[{n}] = {:?};", s_lit));
+        w.line(&format!(
+            "static const char _val_data[{n}] = {};",
+            q_lit(&s_lit)
+        ));
         w.line(&format!("original.value.ptr = _val_data;"));
         w.line(&format!("original.value.len = {n};"));
     }
@@ -2705,8 +2695,9 @@ fn emit_c_enum_test(
                     let fname = to_snake_case(&f.name);
                     if let Some(t) = text_literal_of(f) {
                         w.line(&format!(
-                            "original.value.{vname}.{fname} = (cbor_str_t){{ {t:?}, {} }};",
-                            t.len()
+                            "original.value.{vname}.{fname} = (cbor_str_t){{ {t_lit}, {} }};",
+                            t.len(),
+                            t_lit = q_lit(&t)
                         ));
                     } else if let Some(x) = scalar_literal_of(f) {
                         w.line(&format!("original.value.{vname}.{fname} = {x};"));
@@ -3398,11 +3389,15 @@ fn emit_json_struct_impl(
             Occurrence::Optional => {
                 let present_field = format!("{fname}_present");
                 w.line(&format!(
-                    "if (obj->{present_field}) cJSON_AddItemToObject(j, {key:?}, {val_expr});"
+                    "if (obj->{present_field}) cJSON_AddItemToObject(j, {key_lit}, {val_expr});",
+                    key_lit = q_lit(&key)
                 ));
             }
             _ => {
-                w.line(&format!("cJSON_AddItemToObject(j, {key:?}, {val_expr});"));
+                w.line(&format!(
+                    "cJSON_AddItemToObject(j, {key_lit}, {val_expr});",
+                    key_lit = q_lit(&key)
+                ));
             }
         }
     }
@@ -3430,8 +3425,8 @@ fn emit_json_struct_impl(
             .iter()
             .map(|f| {
                 format!(
-                    "strcmp(k->string, {:?}) == 0",
-                    cddlc_codegen::field_key_json(&f.key)
+                    "strcmp(k->string, {}) == 0",
+                    q_lit(&cddlc_codegen::field_key_json(&f.key))
                 )
             })
             .collect();
@@ -3449,7 +3444,8 @@ fn emit_json_struct_impl(
         let key_text = cddlc_codegen::field_key_json(&f.key);
         let key = key_text.as_str();
         w.line(&format!(
-            "cJSON* _{fname} = cJSON_GetObjectItemCaseSensitive(j, {key:?});"
+            "cJSON* _{fname} = cJSON_GetObjectItemCaseSensitive(j, {key_lit});",
+            key_lit = q_lit(&key)
         ));
         match &f.occurrence {
             Occurrence::Optional => {
@@ -3481,8 +3477,8 @@ fn emit_json_struct_impl(
             .iter()
             .map(|f| {
                 format!(
-                    "strcmp(item->string, {:?}) == 0",
-                    cddlc_codegen::field_key_json(&f.key)
+                    "strcmp(item->string, {}) == 0",
+                    q_lit(&cddlc_codegen::field_key_json(&f.key))
                 )
             })
             .collect();
@@ -3911,9 +3907,10 @@ fn emit_json_enum_impl(
         match &v.ty {
             // `null` is JSON null, not text (dgtlrift/cddlc#147).
             TypeRef::Primitive(Primitive::Null) => w.line("return cJSON_CreateNull();"),
-            TypeRef::Primitive(Primitive::Tstr) if is_text_literal(v) => {
-                w.line(&format!("return cJSON_CreateString({cddl_str:?});"))
-            }
+            TypeRef::Primitive(Primitive::Tstr) if is_text_literal(v) => w.line(&format!(
+                "return cJSON_CreateString({cddl_str_lit});",
+                cddl_str_lit = q_lit(&cddl_str)
+            )),
             // A `tstr` alternative holds its text (dgtlrift/cddlc#234).
             TypeRef::Primitive(Primitive::Tstr) => {
                 w.line(&format!("return cJSON_CreateString(obj->value.{vsnake});"))
@@ -4016,7 +4013,8 @@ fn emit_json_enum_impl(
             );
             let cddl_str = cddlc_codegen::enum_variant_text(v);
             w.line(&format!(
-                "if (strcmp(s, {cddl_str:?}) == 0) {{ out->tag = {vconst}; return true; }}"
+                "if (strcmp(s, {cddl_str_lit}) == 0) {{ out->tag = {vconst}; return true; }}",
+                cddl_str_lit = q_lit(&cddl_str)
             ));
         }
     }
@@ -4536,4 +4534,38 @@ fn emit_json_type_test(
         }
     }
     let _ = opts;
+}
+
+/// Text as a C string literal: control characters escaped as C
+/// writes them, not as Rust's `\u{7}` (dgtlrift/cddlc#137).
+fn q_lit<S: AsRef<str> + ?Sized>(s: &S) -> String {
+    cddlc_codegen::string_literal(s.as_ref(), cddlc_codegen::StringSyntax::C)
+}
+
+/// A C expression of the value an alias is pinned to, or of its lower bound
+/// (`40 .plus 2`, `uint .within (1..5)`; dgtlrift/cddlc#86): its tests set it,
+/// on the alias and on a member of the alias's type (dgtlrift/cddlc#137).
+fn c_alias_pinned(a: &AliasDef) -> Option<String> {
+    a.constraints.iter().find_map(|c| match c {
+        Constraint::Eq(cddlc_ir::LiteralValue::Text(t)) => {
+            Some(format!("(cbor_str_t){{ {}, {} }}", q_lit(t), t.len()))
+        }
+        // A byte-string literal (dgtlrift/cddlc#142).
+        Constraint::Eq(cddlc_ir::LiteralValue::Bytes(b)) if !b.is_empty() => {
+            let bytes = b
+                .iter()
+                .map(|x| format!("{x:#04x}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "(cbor_slice_t){{ (const uint8_t[]){{{bytes}}}, {} }}",
+                b.len()
+            ))
+        }
+        Constraint::Eq(cddlc_ir::LiteralValue::Uint(n)) => Some(format!("{n}U")),
+        Constraint::Eq(cddlc_ir::LiteralValue::Int(n)) => Some(format!("{n}")),
+        Constraint::ValueRangeUint { min: Some(lo), .. } if *lo > 0 => Some(format!("{}U", *lo)),
+        Constraint::ValueRangeInt { min: Some(lo), .. } if *lo > 0 => Some(format!("{}", *lo)),
+        _ => None,
+    })
 }

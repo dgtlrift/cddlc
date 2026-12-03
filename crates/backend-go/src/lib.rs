@@ -138,23 +138,7 @@ pub fn go_kind_const(enum_name: &str, variant: &str) -> String {
 
 /// A Go interpreted string literal.
 pub fn go_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    cddlc_codegen::string_literal(s, cddlc_codegen::StringSyntax::Go)
 }
 
 /// A Go byte slice literal (`[]byte{0xca, 0xfe}`).
@@ -553,6 +537,43 @@ func encBytes(b []byte) ([]byte, error) {
 
 func encNull() ([]byte, error) { return []byte{0xf6}, nil }
 
+// encHalf writes a float16 member as a CBOR float16, rounded to nearest even
+// (dgtlrift/cddlc#137).
+func encHalf(x float32) ([]byte, error) {
+	f := math.Float32bits(x)
+	sign := uint16(f>>16) & 0x8000
+	exp, mant := int(f>>23)&0xff, f&0x7fffff
+	var h uint16
+	switch e := exp - 127 + 15; {
+	case exp == 0xff:
+		h = sign | 0x7c00
+		if mant != 0 {
+			h |= 0x200
+		}
+	case e >= 0x1f:
+		h = sign | 0x7c00
+	case e <= 0:
+		if e < -10 {
+			h = sign
+			break
+		}
+		mant |= 0x800000
+		shift := uint(14 - e)
+		v, rem, half := mant>>shift, mant&(1<<shift-1), uint32(1)<<(shift-1)
+		if rem > half || (rem == half && v&1 == 1) {
+			v++
+		}
+		h = sign | uint16(v)
+	default:
+		v, rem := uint32(e)<<10|mant>>13, mant&0x1fff
+		if rem > 0x1000 || (rem == 0x1000 && v&1 == 1) {
+			v++
+		}
+		h = sign | uint16(v)
+	}
+	return []byte{0xf9, byte(h >> 8), byte(h)}, nil
+}
+
 func decBytes(r []byte, at string) ([]byte, error) {
 	if kindOf(r) != kindBytes {
 		return nil, mismatch(at, "a byte string", r)
@@ -611,6 +632,9 @@ type mapKey = string
 func keyText(k mapKey, at string) (string, error) { return k, nil }
 
 func marshal(v any) ([]byte, error) { return json.Marshal(v) }
+
+// encHalf: a float16 member is a JSON number like any float.
+func encHalf(x float32) ([]byte, error) { return marshal(x) }
 
 func unmarshal(r []byte, v any) error { return json.Unmarshal(r, v) }
 
@@ -755,6 +779,7 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
             w.line("\t\"bytes\"");
         }
         w.line("\t\"fmt\"");
+        w.line("\t\"math\"");
         if tables {
             w.line("\t\"slices\"");
         }
@@ -1133,6 +1158,7 @@ fn enc_expr(ty: &TypeRef, expr: &str) -> String {
         ),
         TypeRef::Primitive(Primitive::Bstr) => format!("encBytes({expr})"),
         TypeRef::Primitive(Primitive::Null | Primitive::Undefined) => "encNull()".into(),
+        TypeRef::Primitive(Primitive::Float16) => format!("encHalf({expr})"),
         TypeRef::Primitive(_) | TypeRef::Named(_) | TypeRef::Choice(_) => {
             format!("marshal({expr})")
         }
@@ -1441,7 +1467,7 @@ fn describe(c: &Constraint) -> String {
 
 fn literal_text(v: &LiteralValue) -> String {
     match v {
-        LiteralValue::Text(s) => format!("{s:?}"),
+        LiteralValue::Text(s) => format!("{s_lit}", s_lit = q_lit(&s)),
         LiteralValue::Bytes(b) => format!(
             "h'{}'",
             b.iter().map(|x| format!("{x:02x}")).collect::<String>()
@@ -3463,4 +3489,10 @@ fn go_invalid_value(constraints: &[Constraint], ty: &TypeRef) -> Option<String> 
         }
     }
     None
+}
+
+/// Text as a Go string literal: control characters escaped as Go
+/// writes them, not as Rust's `\u{7}` (dgtlrift/cddlc#137).
+fn q_lit<S: AsRef<str> + ?Sized>(s: &S) -> String {
+    cddlc_codegen::string_literal(s.as_ref(), cddlc_codegen::StringSyntax::Go)
 }

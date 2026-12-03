@@ -137,6 +137,9 @@ fn ref_height(ty: &TypeRef, constraints: &[Constraint], h: &HashMap<String, usiz
         Constraint::CborEmbedded(t) | Constraint::CborSeq(t) => Some(plus1(ref_height(t, &[], h))),
         Constraint::TextEncoded {
             ty, constraints, ..
+        }
+        | Constraint::TagNumbers {
+            ty, constraints, ..
         } => Some(plus1(ref_height(ty, constraints, h))),
         _ => None,
     });
@@ -565,6 +568,19 @@ impl Sampler<'_> {
                 if let Some(t) = self.regexp_text(constraints) {
                     return Ok(Value::Text(t));
                 }
+                // `.abnf` / `.abnfb` (RFC 9165): an input the grammar accepts.
+                if let Some(cps) = abnf_example(constraints) {
+                    let t = match constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::Abnf { bytes: true, .. }))
+                    {
+                        true => String::from_utf8(cps.iter().map(|&c| c as u8).collect()).ok(),
+                        false => cps.iter().map(|&c| char::from_u32(c)).collect(),
+                    };
+                    if let Some(t) = t {
+                        return Ok(Value::Text(t));
+                    }
+                }
                 if self.random() {
                     return Ok(Value::Text(self.text(constraints)));
                 }
@@ -573,6 +589,22 @@ impl Sampler<'_> {
                 Value::Text(t)
             }
             Primitive::Bstr => {
+                if let Some(cps) = abnf_example(constraints) {
+                    let bytes: Option<Vec<u8>> = if constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::Abnf { bytes: true, .. }))
+                    {
+                        cps.iter().map(|&c| u8::try_from(c).ok()).collect()
+                    } else {
+                        cps.iter()
+                            .map(|&c| char::from_u32(c))
+                            .collect::<Option<String>>()
+                            .map(String::into_bytes)
+                    };
+                    if let Some(b) = bytes {
+                        return Ok(Value::Bytes(b));
+                    }
+                }
                 for c in constraints {
                     match c {
                         Constraint::CborEmbedded(t) => {
@@ -603,6 +635,35 @@ impl Sampler<'_> {
                     return Ok(Value::Bytes(b));
                 }
                 Value::Bytes(vec![0; size(constraints, 0).unwrap_or(0)])
+            }
+            // A tag whose number is a type (RFC 9682): one of its numbers, around
+            // a value of its content.
+            Primitive::Any
+                if constraints
+                    .iter()
+                    .any(|c| matches!(c, Constraint::TagNumbers { .. })) =>
+            {
+                let Some(Constraint::TagNumbers {
+                    numbers,
+                    ty,
+                    constraints: inner,
+                }) = constraints
+                    .iter()
+                    .find(|c| matches!(c, Constraint::TagNumbers { .. }))
+                else {
+                    unreachable!()
+                };
+                let (lo, hi) = numbers[if self.random() {
+                    self.below(numbers.len())
+                } else {
+                    0
+                }];
+                let n = if self.random() {
+                    self.int_in(lo as i128, hi as i128) as u64
+                } else {
+                    lo
+                };
+                Value::Tag(n, Box::new(self.typed(ty, inner, depth + 1)?))
             }
             // Any item: a number, text, or an array of them.
             Primitive::Any if self.random() => match self.below(3) {
@@ -955,4 +1016,12 @@ fn write_json(v: &Ordered, indent: usize, out: &mut String) {
             out.push('}');
         }
     }
+}
+
+/// An input an `.abnf` / `.abnfb` constraint's grammar accepts (RFC 9165).
+fn abnf_example(constraints: &[Constraint]) -> Option<Vec<u32>> {
+    constraints.iter().find_map(|c| match c {
+        Constraint::Abnf { grammar, .. } => cddlc_ir::abnf::Grammar::parse(grammar).ok()?.example(),
+        _ => None,
+    })
 }

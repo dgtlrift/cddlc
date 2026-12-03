@@ -1263,12 +1263,12 @@ fn enumerations_are_choices_of_values() {
 
 #[test]
 fn unchecked_control_operators_warn() {
-    let r = compile_warns("r = tstr .abnf \"DIGIT\"\n");
+    let r = compile_warns("r = tstr .printf [\"%d\", 1]\n");
     assert!(
         r.warnings
             .iter()
             .any(|w| w.kind == cddlc_ir::IrWarningKind::UncheckedControlOp
-                && w.message.contains(".abnf")),
+                && w.message.contains(".printf")),
         "{:?}",
         r.warnings
     );

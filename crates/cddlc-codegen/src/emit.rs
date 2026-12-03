@@ -262,7 +262,9 @@ pub fn constraint_to_rust_check(c: &Constraint, val_expr: &str) -> Option<String
         | Constraint::Regexp { hook: None, .. }
         | Constraint::CborEmbedded(_)
         | Constraint::CborSeq(_)
-        | Constraint::TextEncoded { .. } => None,
+        | Constraint::TextEncoded { .. }
+        | Constraint::TagNumbers { .. }
+        | Constraint::Abnf { .. } => None,
     }
 }
 

@@ -5,6 +5,11 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum IrError {
     // ── Name resolution ───────────────────────────────────────────────────────
+    /// A data model needs a rule, after its directives are carried out (RFC 9682
+    /// §3.1): a file of only comments, or directives that bring in nothing.
+    #[error("'{path}' has no rules: a CDDL data model needs at least one, after its `;# import` / `;# include` directives are carried out (RFC 9682 §3.1)")]
+    NoRules { path: String },
+
     #[error("undefined type '{name}' referenced in rule '{in_rule}'")]
     UndefinedType { name: String, in_rule: String },
 
@@ -46,6 +51,14 @@ pub enum IrError {
 
     #[error("invalid range constraint on '{rule}': {reason}")]
     BadRangeConstraint { rule: String, reason: String },
+
+    /// An `.abnf` / `.abnfb` controller that isn't ABNF (RFC 9165 §3).
+    #[error("'{op}' in rule '{rule}': {reason}")]
+    InvalidAbnf {
+        op: String,
+        rule: String,
+        reason: String,
+    },
 
     #[error("control operator '{op}' is not valid on type '{ty}' in rule '{rule}'")]
     InvalidControlOp {

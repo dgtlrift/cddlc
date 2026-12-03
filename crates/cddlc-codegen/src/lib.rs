@@ -6,6 +6,7 @@ pub mod backend;
 pub mod describe;
 pub mod emit;
 pub mod regexp;
+pub mod strings;
 
 #[rustfmt::skip]
 pub use backend::{
@@ -43,3 +44,4 @@ pub use emit::{
     to_pascal_case, to_screaming_snake, to_snake_case, with_source_docs, DocStyle, IndentWriter,
 };
 pub use regexp::{constrained_sample, regexp_sample, SampleValue};
+pub use strings::{java_comment_safe, string_literal, StringSyntax};

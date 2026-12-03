@@ -90,6 +90,11 @@ impl Backend for JavaBackend {
             path: format!("{dir}/src/test/java/{pkg_dir}/RoundtripTest.java"),
             content: emit_tests(&cx),
         });
+        // Java reads `\u` anywhere, comments too (JLS §3.3): a CDDL line quoted
+        // in one (`"D\u{6f}mino"`) mustn't read as an escape (dgtlrift/cddlc#137).
+        for f in files.iter_mut().filter(|f| f.path.ends_with(".java")) {
+            f.content = cddlc_codegen::java_comment_safe(&f.content);
+        }
         Ok(CodegenOutput { files })
     }
 }
@@ -340,22 +345,7 @@ fn camel(s: &str) -> String {
 
 /// A Java string literal.
 pub fn java_str(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\u{:04x}", c as u32))
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    cddlc_codegen::string_literal(s, cddlc_codegen::StringSyntax::Java)
 }
 
 fn java_bytes(b: &[u8]) -> String {
@@ -680,7 +670,8 @@ fn to_raw(ty: &TypeRef, expr: &str) -> String {
         TypeRef::Primitive(p) => match p {
             Primitive::Uint => format!("Cddl.uint({expr})"),
             Primitive::Int => format!("Cddl.integer({expr})"),
-            Primitive::Float16 | Primitive::Float32 => format!("Cddl.f32({expr})"),
+            Primitive::Float16 => format!("Cddl.f16({expr})"),
+            Primitive::Float32 => format!("Cddl.f32({expr})"),
             Primitive::Float64 | Primitive::Float => format!("Cddl.f64({expr})"),
             Primitive::Bool => format!("Cddl.bool({expr})"),
             Primitive::Tstr => expr.to_owned(),
@@ -968,7 +959,7 @@ fn describe(c: &Constraint) -> String {
 
 fn literal_text(v: &LiteralValue) -> String {
     match v {
-        LiteralValue::Text(s) => format!("{s:?}"),
+        LiteralValue::Text(s) => format!("{s_lit}", s_lit = q_lit(&s)),
         LiteralValue::Bytes(b) => format!(
             "h'{}'",
             b.iter().map(|x| format!("{x:02x}")).collect::<String>()
@@ -2708,6 +2699,18 @@ fn java_value(
         }) {
             return l;
         }
+        // `.regexp` (and `.abnf`, as one): text the pattern accepts.
+        if matches!(p, Primitive::Tstr)
+            && constraints
+                .iter()
+                .any(|c| matches!(c, Constraint::Regexp { .. }))
+        {
+            if let Some(cddlc_codegen::SampleValue::Text(t)) =
+                cddlc_codegen::constrained_sample(p, constraints)
+            {
+                return java_str(&t);
+            }
+        }
         for c in constraints {
             match (c, p) {
                 // `.bits`: every allowed bit set (dgtlrift/cddlc#107).
@@ -2892,4 +2895,10 @@ fn java_invalid_value<'a>(
         return Some((bad, c));
     }
     None
+}
+
+/// Text as a Java string literal: control characters escaped as Java
+/// writes them, not as Rust's `\u{7}` (dgtlrift/cddlc#137).
+fn q_lit<S: AsRef<str> + ?Sized>(s: &S) -> String {
+    cddlc_codegen::string_literal(s.as_ref(), cddlc_codegen::StringSyntax::Java)
 }

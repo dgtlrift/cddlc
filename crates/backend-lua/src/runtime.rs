@@ -22,6 +22,8 @@ R.fail = fail
 function R.uint(n) return { k = "uint", v = n } end
 function R.int(n) if n < 0 then return { k = "nint", v = n } end return { k = "uint", v = n } end
 function R.f32(x) return { k = "float", v = x + 0.0, w = 32 } end
+-- A float16 (JSON: a number); CBOR's codec writes it at 16 bits.
+function R.f16(x) return { k = "float", v = x + 0.0, w = 32 } end
 function R.f64(x) return { k = "float", v = x + 0.0, w = 64 } end
 function R.bool(b) return { k = "bool", v = b } end
 function R.null() return { k = "null" } end
@@ -274,6 +276,34 @@ local function half(h)
   else v = (m + 1024) * 2.0 ^ (e - 25) end
   if h & 0x8000 ~= 0 then v = -v end
   return v
+end
+
+--- `x`'s IEEE 754 half-precision bits, rounded to nearest even (by way of its
+--- float32 bits: Lua 5.3 has no math.frexp).
+local function half_bits(x)
+  local f = sunpack(">I4", spack(">f", x))
+  local sign = (f >> 16) & 0x8000
+  local exp, mant = (f >> 23) & 0xff, f & 0x7fffff
+  if exp == 0xff then return sign | 0x7c00 | ((mant ~= 0) and 0x200 or 0) end
+  local e = exp - 127 + 15
+  if e >= 0x1f then return sign | 0x7c00 end
+  if e <= 0 then
+    if e < -10 then return sign end
+    mant = mant | 0x800000
+    local shift = 14 - e
+    local h, rem, halfway = mant >> shift, mant & ((1 << shift) - 1), 1 << (shift - 1)
+    if rem > halfway or (rem == halfway and h & 1 == 1) then h = h + 1 end
+    return sign | h
+  end
+  local h, rem = (e << 10) | (mant >> 13), mant & 0x1fff
+  if rem > 0x1000 or (rem == 0x1000 and h & 1 == 1) then h = h + 1 end
+  return sign | h
+end
+
+--- A float16 member: written as a CBOR float16 (dgtlrift/cddlc#137).
+function R.f16(x)
+  local b = half_bits(x + 0.0)
+  return { k = "float", v = half(b), w = 16, bits = b }
 end
 
 local dec
