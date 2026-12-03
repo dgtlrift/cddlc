@@ -139,7 +139,7 @@ let source = w.finish();
            -> Result<CodegenOutput, CodegenError> { … }
    }
    ```
-4. Wire it into `cddlc-cli`: add a `Lang::Java` variant, import the crate, add a match arm.
+4. Wire it into `cddlc`: add a `Lang` variant in `src/args.rs` and a `Language` variant, and a match arm in `cddlc::generate` (`src/lib.rs`).
 5. Optionally add a harness to `backend-interop` and `backend-buildtest`.
 
 ## Known gaps and future enhancements

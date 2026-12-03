@@ -1,8 +1,8 @@
-# release-plz makes cddlc's GitHub releases: one release for the project, the root `cddlc`
-# package, tagged `v<version>`, its CHANGELOG.md taking every crate's commits. The crates
-# share the workspace version and are not released on their own. Nothing goes to
-# crates.io; versions come from git tags. scripts/release.sh attaches the static musl
-# binary to each release.
+# release-plz makes cddlc's GitHub releases: one release for the project, the `cddlc`
+# crate (crates/cddlc), tagged `v<version>`, its CHANGELOG.md taking every crate's commits.
+# The crates share the workspace version and have no GitHub releases of their own; versions
+# come from git tags. scripts/release.sh attaches the static musl binary to each release,
+# and publishes every crate to crates.io (`publish`, dgtlrift/cddlc#111).
 
 [workspace]
 git_only = true
@@ -23,46 +23,77 @@ changelog_include = [
     "cddlc-parser",
     "cddlc-ir",
     "cddlc-codegen",
-    "backend-rust",
-    "backend-c",
-    "backend-cpp",
-    "backend-csharp",
-    "backend-nodejs",
-    "backend-python",
-    "backend-dart",
-    "backend-go",
-    "backend-java",
-    "backend-lua",
-    "backend-php",
-    "backend-schema",
-    "backend-interop",
+    "cddlc-backend-rust",
+    "cddlc-backend-c",
+    "cddlc-backend-cpp",
+    "cddlc-backend-csharp",
+    "cddlc-backend-nodejs",
+    "cddlc-backend-python",
+    "cddlc-backend-dart",
+    "cddlc-backend-go",
+    "cddlc-backend-java",
+    "cddlc-backend-lua",
+    "cddlc-backend-php",
+    "cddlc-backend-schema",
+    "cddlc-backend-interop",
     "backend-buildtest",
-    "cddlc-cli",
     "cddlc-validate",
 ]
 git_tag_name = "v{{ version }}"
 git_release_name = "cddlc v{{ version }}"
 
-# Crates added after a release have no tag of that release to compare with: their own
-# tag name (never made, as they aren't released on their own) marks them as new rather
-# than looking them up at `v<version>`, where they don't exist yet.
+# Crates added or renamed after a release have no tag of that release to compare with:
+# their own tag name (never made, as they aren't released on their own) marks them as new
+# rather than looking them up at `v<version>`, where they don't exist under that name.
 
 [[package]]
-name = "backend-go"
-git_tag_name = "backend-go-v{{ version }}"
+name = "cddlc-backend-rust"
+git_tag_name = "cddlc-backend-rust-v{{ version }}"
 
 [[package]]
-name = "backend-java"
-git_tag_name = "backend-java-v{{ version }}"
+name = "cddlc-backend-c"
+git_tag_name = "cddlc-backend-c-v{{ version }}"
 
 [[package]]
-name = "backend-lua"
-git_tag_name = "backend-lua-v{{ version }}"
+name = "cddlc-backend-cpp"
+git_tag_name = "cddlc-backend-cpp-v{{ version }}"
 
 [[package]]
-name = "backend-php"
-git_tag_name = "backend-php-v{{ version }}"
+name = "cddlc-backend-csharp"
+git_tag_name = "cddlc-backend-csharp-v{{ version }}"
 
 [[package]]
-name = "backend-schema"
-git_tag_name = "backend-schema-v{{ version }}"
+name = "cddlc-backend-nodejs"
+git_tag_name = "cddlc-backend-nodejs-v{{ version }}"
+
+[[package]]
+name = "cddlc-backend-python"
+git_tag_name = "cddlc-backend-python-v{{ version }}"
+
+[[package]]
+name = "cddlc-backend-dart"
+git_tag_name = "cddlc-backend-dart-v{{ version }}"
+
+[[package]]
+name = "cddlc-backend-go"
+git_tag_name = "cddlc-backend-go-v{{ version }}"
+
+[[package]]
+name = "cddlc-backend-java"
+git_tag_name = "cddlc-backend-java-v{{ version }}"
+
+[[package]]
+name = "cddlc-backend-lua"
+git_tag_name = "cddlc-backend-lua-v{{ version }}"
+
+[[package]]
+name = "cddlc-backend-php"
+git_tag_name = "cddlc-backend-php-v{{ version }}"
+
+[[package]]
+name = "cddlc-backend-schema"
+git_tag_name = "cddlc-backend-schema-v{{ version }}"
+
+[[package]]
+name = "cddlc-backend-interop"
+git_tag_name = "cddlc-backend-interop-v{{ version }}"

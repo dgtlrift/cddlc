@@ -1,17 +1,21 @@
 [package]
-name        = "backend-rust"
+name        = "cddlc-backend-rust"
 version     = { workspace = true }
-edition     = "2021"
+edition     = { workspace = true }
 description = "Rust code-generation backend for cddlc (minicbor runtime)"
-license     = "MIT OR Apache-2.0"
+license     = { workspace = true }
+repository  = { workspace = true }
+readme      = "README.md"
+keywords    = ["cddl", "cbor", "codegen", "rfc8610"]
+categories  = ["encoding", "development-tools::build-utils"]
 
 [lib]
 name = "backend_rust"
 path = "src/lib.rs"
 
 [dependencies]
-cddlc-ir      = { path = "../cddlc-ir" }
-cddlc-codegen = { path = "../cddlc-codegen" }
+cddlc-ir      = { workspace = true }
+cddlc-codegen = { workspace = true }
 smol_str      = "0.2"
 
 [dev-dependencies]

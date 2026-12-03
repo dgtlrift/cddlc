@@ -1,16 +1,20 @@
 [package]
 name        = "cddlc-codegen"
 version     = { workspace = true }
-edition     = "2021"
+edition     = { workspace = true }
 description = "Backend trait and shared code-generation utilities for cddlc"
-license     = "MIT OR Apache-2.0"
+license     = { workspace = true }
+repository  = { workspace = true }
+readme      = "README.md"
+keywords    = ["cddl", "cbor", "codegen", "rfc8610"]
+categories  = ["encoding", "development-tools::build-utils"]
 
 [lib]
 name = "cddlc_codegen"
 path = "src/lib.rs"
 
 [dependencies]
-cddlc-ir  = { path = "../cddlc-ir" }
+cddlc-ir  = { workspace = true }
 smol_str  = "0.2"
 regex-syntax = "0.8"
 regex     = { workspace = true }
@@ -18,5 +22,5 @@ regex     = { workspace = true }
 [dev-dependencies]
 cddlc-parser = { path = "../cddlc-parser" }
 cddlc-ir     = { path = "../cddlc-ir" }
-backend-rust = { path = "../backend-rust" }
+backend-rust = { path = "../backend-rust", package = "cddlc-backend-rust" }
 serde_json   = { workspace = true }

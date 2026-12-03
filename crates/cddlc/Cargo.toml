@@ -1,0 +1,40 @@
+[package]
+name        = "cddlc"
+version     = { workspace = true }
+edition     = { workspace = true }
+description = "CDDL (RFC 8610) compiler: typed CBOR and JSON codecs for Rust, C, C++, C#, TypeScript, Python, Dart, Go, Java, Lua and PHP, plus JSON Schema and Zod, as a CLI and a library for build.rs"
+license     = { workspace = true }
+repository  = { workspace = true }
+readme      = "README.md"
+keywords    = ["cddl", "cbor", "codegen", "rfc8610"]
+categories  = ["encoding", "development-tools::build-utils"]
+
+[[bin]]
+name = "cddlc"
+path = "src/main.rs"
+
+[dependencies]
+cddlc-parser  = { workspace = true }
+cddlc-ir      = { workspace = true }
+cddlc-codegen = { workspace = true }
+backend-rust  = { workspace = true }
+backend-c     = { workspace = true }
+backend-cpp   = { workspace = true }
+backend-csharp = { workspace = true }
+backend-nodejs = { workspace = true }
+backend-python = { workspace = true }
+backend-dart   = { workspace = true }
+backend-go     = { workspace = true }
+backend-java   = { workspace = true }
+backend-lua    = { workspace = true }
+backend-php    = { workspace = true }
+backend-schema = { workspace = true }
+backend-interop = { workspace = true }
+cddlc-validate  = { workspace = true }
+clap          = { version = "4", features = ["derive"] }
+serde_json    = { workspace = true }
+ciborium      = { workspace = true }
+sha2          = { workspace = true }
+
+[dev-dependencies]
+tempfile      = { workspace = true }

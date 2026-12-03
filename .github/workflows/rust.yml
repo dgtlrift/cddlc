@@ -29,6 +29,20 @@ jobs:
     - name: Run tests
       run: cargo test --verbose
 
+  # Every crate can be published (dgtlrift/cddlc#111): each is built from its own
+  # .crate against the others', and a crate whose build.rs uses cddlc::Build builds
+  # and runs.
+  package:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Package every crate
+      run: cargo package --workspace --exclude backend-buildtest
+    - name: A build.rs that uses cddlc
+      run: cargo test -p cddlc --test library build_rs_end_to_end -- --ignored
+
   # The generated code for each language, built and tested with that
   # language's own toolchain: every reference schema, in each format the
   # backend writes (crates/backend-buildtest).

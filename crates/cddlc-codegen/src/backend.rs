@@ -205,6 +205,7 @@ pub enum Language {
     C,
     Cpp,
     CSharp,
+    NodeJs,
     Python,
     Dart,
     Go,

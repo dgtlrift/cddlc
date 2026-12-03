@@ -1,4 +1,4 @@
-/// Import resolution for cddlc-cli.
+/// Import resolution for cddlc.
 ///
 /// Follows `@import "path"` pragmas recursively, detecting cycles, and
 /// merges all rules into a single `CddlModule` for IR lowering. Also carries
@@ -57,6 +57,8 @@ pub struct LoadedModule {
     pub module: CddlModule,
     /// All warnings collected during parsing.
     pub warnings: Vec<ParseWarning>,
+    /// Every file read, the entry point first (built-in modules aren't files).
+    pub sources: Vec<PathBuf>,
 }
 
 /// Load `entry_path` and all transitive `@import` dependencies.
@@ -77,6 +79,7 @@ pub fn load(
         warnings: Vec::new(),
         verbose,
         debug_parse,
+        read: Vec::new(),
     };
 
     let canonical = entry_path.canonicalize().map_err(|e| LoadError::Io {
@@ -84,7 +87,9 @@ pub fn load(
         source: e,
     })?;
 
-    loader.load_file(&canonical)
+    let mut loaded = loader.load_file(&canonical)?;
+    loaded.sources = loader.read;
+    Ok(loaded)
 }
 
 // ── Internal loader ───────────────────────────────────────────────────────────
@@ -99,6 +104,8 @@ struct Loader<'a> {
     warnings: Vec<ParseWarning>,
     verbose: bool,
     debug_parse: bool,
+    /// The files read, in order.
+    read: Vec<PathBuf>,
 }
 
 impl<'a> Loader<'a> {
@@ -116,6 +123,7 @@ impl<'a> Loader<'a> {
             return Ok(LoadedModule {
                 module: empty_module(canonical),
                 warnings: vec![],
+                sources: vec![],
             });
         }
 
@@ -128,6 +136,9 @@ impl<'a> Loader<'a> {
             path: canonical.to_owned(),
             source: e,
         })?;
+        if !self.read.iter().any(|p| p == canonical) {
+            self.read.push(canonical.to_owned());
+        }
         self.load_source(canonical, &src)
     }
 
@@ -207,6 +218,7 @@ impl<'a> Loader<'a> {
                 rules: all_rules,
             },
             warnings: std::mem::take(&mut self.warnings),
+            sources: vec![],
         })
     }
 

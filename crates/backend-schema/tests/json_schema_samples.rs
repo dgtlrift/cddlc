@@ -17,8 +17,8 @@ fn schemas() -> Vec<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut out: Vec<PathBuf> = [
         "../backend-buildtest/schemas",
-        "../cddlc-cli/tests/corpus/rfc",
-        "../cddlc-cli/tests/corpus/webdriver-bidi",
+        "../cddlc/tests/corpus/rfc",
+        "../cddlc/tests/corpus/webdriver-bidi",
     ]
     .iter()
     .flat_map(|d| std::fs::read_dir(root.join(d)).unwrap())

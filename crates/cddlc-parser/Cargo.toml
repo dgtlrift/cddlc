@@ -1,16 +1,19 @@
 [package]
 name        = "cddlc-parser"
 version     = { workspace = true }
-edition     = "2021"
+edition     = { workspace = true }
 description = "CDDL (RFC 8610) parser — AST + pragma extraction for cddlc"
-license     = "MIT OR Apache-2.0"
+license     = { workspace = true }
+repository  = { workspace = true }
+readme      = "README.md"
+keywords    = ["cddl", "cbor", "codegen", "rfc8610"]
+categories  = ["encoding", "development-tools::build-utils"]
 
 [dependencies]
 # Parsing
 winnow      = "0.6"
 
 # Utilities
-indexmap    = "2"
 thiserror   = "1"
 smol_str    = "0.2"          # small, clone-cheap interned strings
 

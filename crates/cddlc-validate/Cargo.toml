@@ -1,16 +1,19 @@
 [package]
 name        = "cddlc-validate"
 version     = { workspace = true }
-edition     = "2021"
+edition     = { workspace = true }
 description = "Runtime JSON/CBOR data validation against a resolved CDDL IR"
-license     = "MIT OR Apache-2.0"
+license     = { workspace = true }
+repository  = { workspace = true }
+keywords    = ["cddl", "cbor", "codegen", "rfc8610"]
+categories  = ["encoding", "development-tools::build-utils"]
 
 [lib]
 name = "cddlc_validate"
 path = "src/lib.rs"
 
 [dependencies]
-cddlc-ir   = { path = "../cddlc-ir" }
+cddlc-ir   = { workspace = true }
 serde_json = { workspace = true }
 ciborium   = { workspace = true }
 regex      = { workspace = true }
