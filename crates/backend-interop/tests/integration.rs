@@ -131,8 +131,9 @@ fn test_emits_all_files_with_all_langs() {
         &InteropLangs::all(),
         &CodegenOptions::default(),
     );
-    // 10 harnesses, the vectors twice, and the apps: C++, C# (2), Python, PHP.
-    assert_eq!(files.len(), 17);
+    // 10 harnesses, the vectors twice, and the apps: C++, C# (2), Python, PHP,
+    // Go, Java.
+    assert_eq!(files.len(), 19);
 }
 
 #[test]
@@ -449,7 +450,7 @@ status = "ok" / "warn"
         &InteropLangs::all(),
         &CodegenOptions::default(),
     );
-    assert_eq!(files.len(), 17);
+    assert_eq!(files.len(), 19);
     let json = files
         .iter()
         .find(|f| f.path.ends_with("vectors.json"))

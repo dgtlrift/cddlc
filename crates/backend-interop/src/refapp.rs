@@ -987,3 +987,386 @@ function main(array $argv): int
 
 exit(main($argv));
 "#;
+
+// ── Go ────────────────────────────────────────────────────────────────────────
+
+/// The Go application: `<dir>/go/refapp/main.go`, a `main` package to put in
+/// the generated module (`cmd/refapp/`), which it imports.
+pub fn go_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/go/refapp/main.go"),
+        content: go_app(module, opts),
+    }
+}
+
+fn go_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "\n// Reference application (Go): decodes, re-encodes and reports (docs/interop.md).\n",
+    );
+    s.push_str("// Put it in the generated module as cmd/refapp/main.go: go build ./cmd/refapp\n");
+    s.push_str("package main\n\n");
+    s.push_str(&format!(
+        "import (\n\t\"bytes\"\n\t\"encoding/hex\"\n\t\"encoding/json\"\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n\n\tlib \"{}-cbor\"\n)\n\n",
+        module.name
+    ));
+    s.push_str("// The types, by CDDL name: decode bytes to a value, and encode it again.\n");
+    s.push_str("var types = map[string]codec{\n");
+    for t in types(module) {
+        let ty = backend_go::go_type_name(&t);
+        s.push_str(&format!(
+            "\t{t:?}: {{\n\t\tdecode: func(b []byte) (any, error) {{ v, err := lib.Decode{ty}(b); return v, err }},\n\t\tencode: func(v any) ([]byte, error) {{ return v.(lib.{ty}).Encode() }},\n\t}},\n"
+        ));
+    }
+    s.push_str("}\n\nvar order = []string{\n");
+    for t in types(module) {
+        s.push_str(&format!("\t{t:?},\n"));
+    }
+    s.push_str("}\n");
+    s.push_str(GO_MAIN);
+    s
+}
+
+const GO_MAIN: &str = r#"
+type codec struct {
+	decode func([]byte) (any, error)
+	encode func(any) ([]byte, error)
+}
+
+const usage = "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE] | batch --type T --in ITEMS.hex [--report FILE]"
+
+func jsonText(r map[string]any) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(r)
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// call runs f, turning a panic into an error.
+func call[T any](f func() (T, error)) (v T, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return f()
+}
+
+// one decodes one item and encodes it again: the report, the exit code, and the bytes.
+func one(kind, cmd string, data []byte) (map[string]any, int, []byte) {
+	c := types[kind]
+	report := map[string]any{"language": "go", "type": kind, "command": cmd, "input": hex.EncodeToString(data)}
+	value, err := call(func() (any, error) { return c.decode(data) })
+	if err != nil {
+		report["outcome"] = "decode-error"
+		report["error"] = map[string]any{"message": err.Error()}
+		return report, 1, nil
+	}
+	encoded, err := call(func() ([]byte, error) { return c.encode(value) })
+	if err != nil {
+		report["outcome"] = "crash"
+		report["error"] = map[string]any{"message": "encode: " + err.Error()}
+		return report, 3, nil
+	}
+	report["output"] = hex.EncodeToString(encoded)
+	code := 0
+	if bytes.Equal(encoded, data) {
+		report["outcome"] = "ok"
+	} else {
+		report["outcome"] = "mismatch"
+		if cmd == "roundtrip" {
+			code = 1
+		}
+	}
+	return report, code, encoded
+}
+
+func write(text string, reportPath string) {
+	if reportPath != "" {
+		_ = os.WriteFile(reportPath, []byte(text), 0o644)
+	} else {
+		fmt.Println(text)
+	}
+}
+
+func run(cmd string, args map[string]string) int {
+	kind, path, reportPath := args["--type"], args["--in"], args["--report"]
+	if _, ok := types[kind]; !ok || path == "" {
+		fmt.Fprintln(os.Stderr, "refapp: --type <one of `refapp types`> and --in <file> are required")
+		return 2
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "refapp:", err)
+		return 2
+	}
+	if cmd == "batch" {
+		// One item per line, in hex; one report per line, with its index
+		// (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+		var lines []string
+		code := 0
+		for i, line := range strings.Fields(string(data)) {
+			item, err := hex.DecodeString(line)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "refapp: line", i, "isn't hex")
+				return 2
+			}
+			report, c, _ := one(kind, "decode", item)
+			report["index"] = i
+			lines = append(lines, jsonText(report))
+			if c > code {
+				code = c
+			}
+		}
+		write(strings.Join(lines, "\n"), reportPath)
+		return code
+	}
+	report, code, encoded := one(kind, cmd, data)
+	if out := args["--out"]; out != "" && encoded != nil {
+		_ = os.WriteFile(out, encoded, 0o644)
+	}
+	write(jsonText(report), reportPath)
+	return code
+}
+
+func main() {
+	argv := os.Args
+	if len(argv) < 2 || !strings.Contains(" types decode roundtrip batch ", " "+argv[1]+" ") {
+		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	}
+	if argv[1] == "types" {
+		fmt.Println(strings.Join(order, "\n"))
+		return
+	}
+	rest := argv[2:]
+	if len(rest)%2 != 0 {
+		fmt.Fprintln(os.Stderr, "refapp: options take a value")
+		os.Exit(2)
+	}
+	args := map[string]string{}
+	for i := 0; i < len(rest); i += 2 {
+		args[rest[i]] = rest[i+1]
+	}
+	os.Exit(run(argv[1], args))
+}
+"#;
+
+// ── Java ──────────────────────────────────────────────────────────────────────
+
+/// The Java application: `<dir>/java/RefApp.java`, in the generated
+/// package, to put beside its classes (`src/main/java/<package>/`).
+pub fn java_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/java/RefApp.java"),
+        content: java_app(module, opts),
+    }
+}
+
+fn java_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    let pkg = backend_java::java_package_name(&module.name, opts.namespace.as_deref());
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(&format!("package {pkg};\n"));
+    s.push_str(JAVA_IMPORTS);
+    s.push_str("\n/** Reference application (Java): decodes, re-encodes and reports (docs/interop.md). */\n");
+    s.push_str("public final class RefApp {\n");
+    s.push_str(
+        "    /** The types, by CDDL name: decode bytes to a value, and encode it again. */\n",
+    );
+    s.push_str("    static final java.util.Map<String, RefAppCodec> TYPES = new java.util.LinkedHashMap<>();\n\n");
+    s.push_str("    static {\n");
+    for t in types(module) {
+        let c = backend_java::java_type_name(&t);
+        s.push_str(&format!(
+            "        TYPES.put({}, new RefAppCodec({pkg}.{c}::decode, v -> (({pkg}.{c}) v).encode()));\n",
+            backend_java::java_str(&t)
+        ));
+    }
+    s.push_str("    }\n");
+    s.push_str(JAVA_MAIN);
+    s
+}
+
+/// None: the app names JDK classes in full, so a generated class with the same
+/// simple name (`Path`, `Files`, `Function`) doesn't clash with an import.
+const JAVA_IMPORTS: &str = "";
+
+const JAVA_MAIN: &str = r#"
+    record RefAppCodec(java.util.function.Function<byte[], Object> decode, java.util.function.Function<Object, byte[]> encode) {}
+
+    static final String USAGE = "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
+        + " | batch --type T --in ITEMS.hex [--report FILE]";
+
+    static String hex(byte[] b) {
+        java.lang.StringBuilder s = new java.lang.StringBuilder();
+        for (byte x : b) {
+            s.append(String.format("%02x", x & 0xff));
+        }
+        return s.toString();
+    }
+
+    static byte[] unhex(String h) {
+        if (h.length() % 2 != 0) {
+            throw new IllegalArgumentException("odd hex length");
+        }
+        byte[] out = new byte[h.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(h.substring(2 * i, 2 * i + 2), 16);
+        }
+        return out;
+    }
+
+    static String jsonString(String s) {
+        java.lang.StringBuilder out = new java.lang.StringBuilder("\"");
+        for (char c : s.toCharArray()) {
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        return out.append('"').toString();
+    }
+
+    /** A report as one line of JSON: strings, numbers, or a nested map. */
+    @SuppressWarnings("unchecked")
+    static String json(java.util.Map<String, Object> r) {
+        java.lang.StringBuilder out = new java.lang.StringBuilder("{");
+        boolean first = true;
+        for (java.util.Map.Entry<String, Object> e : r.entrySet()) {
+            if (!first) {
+                out.append(',');
+            }
+            first = false;
+            out.append(jsonString(e.getKey())).append(':');
+            Object v = e.getValue();
+            if (v instanceof java.util.Map<?, ?> m) {
+                out.append(json((java.util.Map<String, Object>) m));
+            } else if (v instanceof Number) {
+                out.append(v);
+            } else {
+                out.append(jsonString(String.valueOf(v)));
+            }
+        }
+        return out.append('}').toString();
+    }
+
+    static String message(java.lang.Throwable t) {
+        String m = t.getMessage();
+        return t.getClass().getSimpleName() + (m == null ? "" : ": " + m);
+    }
+
+    /** Decodes one item and encodes it again: the report, the exit code, and the bytes. */
+    static Object[] one(String kind, String cmd, byte[] data) {
+        RefAppCodec c = TYPES.get(kind);
+        java.util.Map<String, Object> report = new java.util.LinkedHashMap<>();
+        report.put("language", "java");
+        report.put("type", kind);
+        report.put("command", cmd);
+        report.put("input", hex(data));
+        Object value;
+        try {
+            value = c.decode().apply(data);
+        } catch (java.lang.Throwable t) {
+            report.put("outcome", "decode-error");
+            report.put("error", new java.util.LinkedHashMap<>(java.util.Map.of("message", message(t))));
+            return new Object[] {report, 1, null};
+        }
+        byte[] encoded;
+        try {
+            encoded = c.encode().apply(value);
+        } catch (java.lang.Throwable t) {
+            report.put("outcome", "crash");
+            report.put("error", new java.util.LinkedHashMap<>(java.util.Map.of("message", "encode: " + message(t))));
+            return new Object[] {report, 3, null};
+        }
+        report.put("output", hex(encoded));
+        boolean same = java.util.Arrays.equals(encoded, data);
+        report.put("outcome", same ? "ok" : "mismatch");
+        return new Object[] {report, !same && cmd.equals("roundtrip") ? 1 : 0, encoded};
+    }
+
+    static void write(String text, String reportPath) throws java.io.IOException {
+        if (reportPath != null) {
+            java.nio.file.Files.writeString(java.nio.file.Path.of(reportPath), text);
+        } else {
+            System.out.println(text);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static int run(String cmd, java.util.Map<String, String> args) throws java.io.IOException {
+        String kind = args.get("--type");
+        String path = args.get("--in");
+        String reportPath = args.get("--report");
+        if (kind == null || !TYPES.containsKey(kind) || path == null) {
+            System.err.println("refapp: --type <one of `refapp types`> and --in <file> are required");
+            return 2;
+        }
+        if (cmd.equals("batch")) {
+            // One item per line, in hex; one report per line, with its index
+            // (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+            java.util.List<String> lines = new java.util.ArrayList<>();
+            int code = 0;
+            String[] items = java.nio.file.Files.readString(java.nio.file.Path.of(path), java.nio.charset.StandardCharsets.US_ASCII).trim().split("\\s+");
+            for (int i = 0; i < items.length; i++) {
+                if (items[i].isEmpty()) {
+                    continue;
+                }
+                Object[] r = one(kind, "decode", unhex(items[i]));
+                java.util.Map<String, Object> report = (java.util.Map<String, Object>) r[0];
+                report.put("index", i);
+                lines.add(json(report));
+                code = Math.max(code, (Integer) r[1]);
+            }
+            write(String.join("\n", lines), reportPath);
+            return code;
+        }
+        Object[] r = one(kind, cmd, java.nio.file.Files.readAllBytes(java.nio.file.Path.of(path)));
+        String out = args.get("--out");
+        if (out != null && r[2] != null) {
+            java.nio.file.Files.write(java.nio.file.Path.of(out), (byte[]) r[2]);
+        }
+        write(json((java.util.Map<String, Object>) r[0]), reportPath);
+        return (Integer) r[1];
+    }
+
+    public static void main(String[] argv) throws java.io.IOException {
+        if (argv.length < 1 || !java.util.List.of("types", "decode", "roundtrip", "batch").contains(argv[0])) {
+            System.err.println(USAGE);
+            System.exit(2);
+        }
+        if (argv[0].equals("types")) {
+            System.out.println(String.join("\n", TYPES.keySet()));
+            return;
+        }
+        if ((argv.length - 1) % 2 != 0) {
+            System.err.println("refapp: options take a value");
+            System.exit(2);
+        }
+        java.util.Map<String, String> args = new java.util.HashMap<>();
+        for (int i = 1; i < argv.length; i += 2) {
+            args.put(argv[i], argv[i + 1]);
+        }
+        System.exit(run(argv[0], args));
+    }
+}
+"#;

@@ -4,7 +4,7 @@ A reference application is a small CLI, generated beside a language's library
 for one schema, with the same interface in every language. Any one can check
 the bytes another writes (dgtlrift/cddlc#163, #164).
 
-Today C++, C#, Python and PHP have one. They're generated with the interop output:
+Today C++, C#, Python, PHP, Go and Java have one. They're generated with the interop output:
 
 ```bash
 cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
@@ -13,6 +13,8 @@ cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
 # out/<schema>-interop/python/refapp.py
 # out/<schema>-interop/php/refapp.php   (run from the package: it loads vendor/autoload.php,
 #                                        which `composer dump-autoload` writes)
+# out/<schema>-interop/go/refapp/main.go (the module's cmd/refapp: go build ./cmd/refapp)
+# out/<schema>-interop/java/RefApp.java (beside the package's classes; run with its classpath)
 ```
 
 ## Interface
@@ -22,7 +24,7 @@ refapp types                                            the CDDL type names it k
 refapp decode    --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp roundtrip --type T --in x.cbor [--out y.cbor] [--report r.json]
 refapp batch     --type T --in items.hex [--report r.jsonl]
-refapp fill      [--values values.py] [--type T] [--report r.jsonl]
+refapp fill      [--values values.py] [--type T] [--report r.jsonl]   (not yet in Go and Java)
 ```
 
 - `--type` is the type's CDDL name (`sensor-reading`), whatever the language calls it.
@@ -69,7 +71,7 @@ One JSON object, the same in every language
 
 | Field | |
 |---|---|
-| `language` | `cpp`, `csharp`, `python` or `php` |
+| `language` | `cpp`, `csharp`, `python`, `php`, `go` or `java` |
 | `type`, `command` | as given |
 | `input` | the bytes read, in hex |
 | `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error`, `constraint-violation` (the item was the right type, but broke a control such as `.le`) or `crash` |
@@ -114,8 +116,9 @@ The apps report what each language's generated library gives (dgtlrift/cddlc#164
 | PHP | `T::decode($data)` | throws `Runtime\CddlException` (a `RuntimeException`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 
 Each language's README has the details. In C++, `CDDLC_NO_DECODE_ERRORS` leaves the
-path out, for targets without `thread_local` storage. The other languages give
-the message their decoder gives.
+path out, for targets without `thread_local` storage. The Go and Java apps give
+`error.message`, the message their decoder gives; their decoders don't give a
+path yet.
 
 ## The matrix
 
@@ -124,8 +127,8 @@ and checks them against each other:
 
 ```bash
 scripts/refapp-matrix.py crates/backend-buildtest/schemas/iot_sensor.cddl \
-    --langs cpp,csharp,python,php
-# refapp matrix: iot_sensor.cddl, cpp, csharp, python, php: 80 ok
+    --langs cpp,csharp,python,php,go,java
+# refapp matrix: iot_sensor.cddl, cpp, csharp, python, php, go, java: 180 ok
 ```
 
 For each type that every application knows and `cddlc sample` can give a value
@@ -157,7 +160,7 @@ schema, with random values (dgtlrift/cddlc#281):
 
 ```bash
 scripts/schema-fuzz.py --cddl /path/outside/repo/product.cddl \
-    [--include-dir DIR] [--langs cpp,csharp,python,php] [--types T1,T2] \
+    [--include-dir DIR] [--langs cpp,csharp,python,php,go,java] [--types T1,T2] \
     [--seed N] [--count 50] [--work DIR] [--redact]
 
 # In the test runner: a schema-fuzz group, part of a full run when this is set.
@@ -191,7 +194,7 @@ text at their edges. Then:
 1. each language decodes each value and encodes it again (`refapp batch`);
 2. bytes that aren't the original data are checked with `cddlc validate`;
 3. every other language decodes each language's bytes;
-4. the serializer first: in each language (C++, C#, Python and PHP),
+4. the serializer first: in C++, C#, Python and PHP,
    values from `cddlc sample --as LANG` are built with the generated types, then
    encoded, decoded and compared with what they were built as. Their bytes are
    checked with `cddlc validate` and decoded by every other language.

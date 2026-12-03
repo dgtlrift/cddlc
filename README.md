@@ -471,11 +471,12 @@ failure with its likely cause: the schema, the generated code or a runtime
 library. `CDDLC_EXTERNAL_SCHEMAS` adds this to `scripts/test-all.sh` (see
 [`docs/interop.md`](docs/interop.md#fuzzing-any-schema-including-one-kept-outside-the-repository)).
 
-For C++, C#, Python and PHP, the interop output also has a reference application: a
-small CLI that decodes a value of any type, encodes it again and reports the
-outcome as JSON. When decoding fails, the report gives the path, the byte offset,
-the item found and what was expected. `scripts/refapp-matrix.py` builds the four
-apps and checks each one's bytes with the others. See
+For C++, C#, Python, PHP, Go and Java, the interop output also has a reference
+application: a small CLI that decodes a value of any type, encodes it again and
+reports the outcome as JSON. When decoding fails, the report gives the path, the
+byte offset, the item found and what was expected (Go and Java give the decoder's
+message for now). `scripts/refapp-matrix.py` builds the apps and checks each one's
+bytes with the others. See
 [`docs/interop.md`](docs/interop.md).
 
 ---
