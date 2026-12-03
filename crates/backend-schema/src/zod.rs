@@ -172,7 +172,7 @@ fn package_json(dir: &str, opts: &CodegenOptions) -> String {
   "main": "./dist/src/index.js",
   "scripts": {{
     "build": "tsc",
-    "test": "node --test dist/tests/"
+    "test": "node --test dist/tests/samples.test.js"
   }},
   "dependencies": {{
     "zod": "^3.23.8"
