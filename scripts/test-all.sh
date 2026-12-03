@@ -150,7 +150,7 @@ steps_of() {
         python)  echo "build python"; echo "build python_json"; (( i )) && echo "interop python" ;;
         go)      echo "build go"; echo "build go_json"; (( i )) && echo "interop go" ;;
         java)    echo "build java"; echo "build java_json"; echo "build java_ee"; echo "build java_ee_json"; (( i )) && echo "interop java" ;;
-        nodejs)  echo "build nodejs"; (( i )) && echo "interop nodejs" ;;
+        nodejs)  echo "build nodejs"; echo "build zod"; (( i )) && echo "interop nodejs" ;;
         lua)     echo "build lua"; echo "build lua_json"; (( i )) && echo "interop lua" ;;
         php)     echo "build php"; echo "build php_json" ;;
         dart)    echo "build dart"; echo "build dart_json" ;;

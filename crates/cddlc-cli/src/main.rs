@@ -232,6 +232,14 @@ fn run_generate(args: &GenerateArgs) -> Result<bool, Box<dyn std::error::Error>>
             let backend = backend_php::PhpBackend;
             backend.generate(ir, &opts).map_err(|e| e.to_string())?
         }
+        args::Lang::Zod => {
+            let backend = backend_schema::ZodBackend;
+            backend.generate(ir, &opts).map_err(|e| e.to_string())?
+        }
+        args::Lang::JsonSchema => {
+            let backend = backend_schema::JsonSchemaBackend;
+            backend.generate(ir, &opts).map_err(|e| e.to_string())?
+        }
     };
 
     std::fs::create_dir_all(&args.output)?;

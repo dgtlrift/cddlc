@@ -68,6 +68,7 @@ Every crate is in this repository under `crates/`. Until 1.1.0 each was a submod
 | [`backend-java`](crates/backend-java) | Java 17 records + Jackson; Jakarta EE adds Bean Validation, and JSON-P / JSON-B for JSON |
 | [`backend-lua`](crates/backend-lua) | Lua 5.3+ with an embedded pure-Lua CBOR / JSON codec (no dependencies) |
 | [`backend-php`](crates/backend-php) | PHP 8.1+ Composer package with its own CBOR / JSON codec (no dependencies) and PHPUnit tests |
+| [`backend-schema`](crates/backend-schema) | The JSON side of a schema as a JSON Schema (draft 2020-12) file, or as Zod schemas for TypeScript |
 | [`backend-interop`](crates/backend-interop) | Canonical CBOR test vectors + per-language decode/roundtrip harnesses |
 | [`backend-buildtest`](crates/backend-buildtest) | Reference schemas; build validation tests (invoke real toolchains) |
 
@@ -104,11 +105,34 @@ cddlc generate my_schema.cddl --lang java     --output generated/
 cddlc generate my_schema.cddl --lang java --java-flavor ee --output generated/   # Jakarta EE
 cddlc generate my_schema.cddl --lang lua      --output generated/
 cddlc generate my_schema.cddl --lang php      --output generated/
+cddlc generate my_schema.cddl --lang zod          --output generated/   # Zod schemas (TypeScript)
+cddlc generate my_schema.cddl --lang json-schema  --output generated/   # JSON Schema, draft 2020-12
 ```
 
 Python's module is the schema's name in snake_case (`my_schema.py`). When that's the name of a
 standard module or a package the code imports (`re.cddl`, `json.cddl`, `cbor2.cddl`), it's
 `re_cddl.py` instead, so it doesn't hide that module.
+
+### JSON Schema and Zod
+
+`--lang json-schema` and `--lang zod` describe a schema's JSON form, for the tools that work with
+JSON rather than with a codec:
+
+- **JSON Schema** (draft 2020-12): one file, `<module>.schema.json`, with a `$defs` entry per
+  type, under its CDDL name, and the root type as the schema itself. Any JSON Schema validator,
+  form builder or documentation generator can use it.
+- **Zod**: a TypeScript package, `<module>-zod/`, with a Zod schema and an inferred type for each
+  type (`SensorReading.parse(JSON.parse(text))`), and tests that parse sample values of each type.
+
+Both use the JSON mapping the other backends use: a byte string is base64url text without
+padding, an integer map key is its decimal text, a record is an array, and JSON has no tags. A map
+with other entries allows those (`additionalProperties`, `.catchall`); one without doesn't. What
+JSON Schema or Zod can't express is described as closely as it can be and noted: a record with an
+optional member before a required one, or a repeated group in an array, is checked by length only;
+`.bits`, `.cbor` and the text encodings aren't checked. Text `.size` counts characters there
+rather than UTF-8 bytes, the same for ASCII. Every sample value of every reference and published
+schema that `cddlc validate` accepts is valid against its JSON Schema
+(`crates/backend-schema/tests/json_schema_samples.rs`).
 
 ### JSON instead of CBOR
 
@@ -195,7 +219,7 @@ Arguments:
 
 Options:
   -l, --lang <LANG>               Target language [default: rust]
-                                  [values: rust, c, cpp, csharp, nodejs, python, dart, go, java, lua, php]
+                                  [values: rust, c, cpp, csharp, nodejs, python, dart, go, java, lua, php, zod, json-schema]
   -o, --output <DIR>              Output directory [default: ./generated]
       --format <FMT>              Serialization format [default: cbor]
                                   [values: cbor, json]
@@ -747,6 +771,7 @@ cddlc/
 │   ├── backend-java/
 │   ├── backend-lua/
 │   ├── backend-php/
+│   ├── backend-schema/        JSON Schema and Zod
 │   ├── backend-interop/       Cross-language interop vectors
 │   └── backend-buildtest/     Build validation harness
 ├── docs/

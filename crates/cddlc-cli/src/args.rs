@@ -228,6 +228,8 @@ pub enum Lang {
     Java,
     Lua,
     Php,
+    Zod,
+    JsonSchema,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +268,8 @@ impl From<Lang> for cddlc_codegen::Language {
             Lang::Java => cddlc_codegen::Language::Java,
             Lang::Lua => cddlc_codegen::Language::Lua,
             Lang::Php => cddlc_codegen::Language::Php,
+            Lang::Zod => cddlc_codegen::Language::Zod,
+            Lang::JsonSchema => cddlc_codegen::Language::JsonSchema,
         }
     }
 }

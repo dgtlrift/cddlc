@@ -1,0 +1,20 @@
+[package]
+name        = "backend-schema"
+version     = { workspace = true }
+edition     = "2021"
+description = "Zod and JSON Schema output for cddlc (the JSON side of a schema)"
+license     = "MIT OR Apache-2.0"
+
+[lib]
+name = "backend_schema"
+path = "src/lib.rs"
+
+[dependencies]
+cddlc-ir      = { path = "../cddlc-ir" }
+cddlc-codegen = { path = "../cddlc-codegen" }
+cddlc-validate = { path = "../cddlc-validate" }
+
+[dev-dependencies]
+cddlc-parser  = { path = "../cddlc-parser" }
+jsonschema    = { version = "0.26", default-features = false }
+serde_json    = { workspace = true }

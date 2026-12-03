@@ -208,8 +208,23 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// The outputs of a schema's JSON form only (dgtlrift/cddlc#117).
+const JSON_ONLY: &[&str] = &["zod", "json-schema"];
+
 const LANGS: &[&str] = &[
-    "rust", "c", "cpp", "csharp", "nodejs", "python", "dart", "go", "java", "lua", "php",
+    "rust",
+    "c",
+    "cpp",
+    "csharp",
+    "nodejs",
+    "python",
+    "dart",
+    "go",
+    "java",
+    "lua",
+    "php",
+    "zod",
+    "json-schema",
 ];
 
 fn corpus() -> PathBuf {
@@ -271,7 +286,9 @@ fn published_schemas() {
                     for format in ["cbor", "json"] {
                         let out = tmp.path().join(format!("{}-{lang}-{format}", case.files.len()));
                         let held = format == "cbor" && INT_KEYED_OTHERS.contains(lang);
-                        let reason = if format == "json" { "dgtlrift/cddlc#136" } else { "dgtlrift/cddlc#181" };
+                        // Zod and JSON Schema describe the JSON form, whatever the format.
+                        let json = format == "json" || JSON_ONLY.contains(lang);
+                        let reason = if json { "dgtlrift/cddlc#136" } else { "dgtlrift/cddlc#181" };
                         match generate(&files, lang, format, &out) {
                             Ok(()) if held => {}
                             Ok(()) => problems.push(format!("{name} ({lang}, {format}) now generates: add it to INT_KEYED_OTHERS")),
