@@ -15,7 +15,10 @@ path = "src/lib.rs"
 cddlc-parser  = { workspace = true }
 cddlc-ir      = { workspace = true }
 cddlc-codegen = { workspace = true }
-backend-rust   = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+# The build tests generate with every backend.
 backend-c      = { workspace = true }
 backend-cpp    = { workspace = true }
 backend-csharp = { workspace = true }
@@ -25,8 +28,6 @@ backend-go     = { workspace = true }
 backend-java   = { workspace = true }
 backend-lua    = { workspace = true }
 backend-php    = { workspace = true }
-backend-schema = { workspace = true }
 backend-dart   = { workspace = true }
-
-[dev-dependencies]
-tempfile = "3"
+backend-rust   = { workspace = true }
+backend-schema = { workspace = true }
