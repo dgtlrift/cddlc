@@ -1,8 +1,10 @@
 /// Import resolution for cddlc-cli.
 ///
 /// Follows `@import "path"` pragmas recursively, detecting cycles, and
-/// merges all rules into a single `CddlModule` for IR lowering.
-use std::collections::HashSet;
+/// merges all rules into a single `CddlModule` for IR lowering. Also carries
+/// out the module structure directives of draft-ietf-cbor-cddl-modules,
+/// `;# import` and `;# include` (dgtlrift/cddlc#112).
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cddlc_parser::{
@@ -21,6 +23,11 @@ pub enum LoadError {
     Cycle {
         cycle: Vec<String>,
     },
+    /// A `;# import` / `;# include` directive that can't be carried out.
+    Directive {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for LoadError {
@@ -31,6 +38,9 @@ impl std::fmt::Display for LoadError {
             }
             LoadError::Parse(e) => write!(f, "{e}"),
             LoadError::Cycle { cycle } => write!(f, "import cycle: {}", cycle.join(" → ")),
+            LoadError::Directive { path, message } => {
+                write!(f, "{}: {message}", path.display())
+            }
         }
     }
 }
@@ -61,6 +71,7 @@ pub fn load(
 ) -> Result<LoadedModule, LoadError> {
     let mut loader = Loader {
         include_dirs,
+        modules: HashMap::new(),
         seen: HashSet::new(),
         stack: Vec::new(),
         warnings: Vec::new(),
@@ -80,6 +91,9 @@ pub fn load(
 
 struct Loader<'a> {
     include_dirs: &'a [PathBuf],
+    /// Each module a directive has loaded: its rules, with those its own
+    /// directives brought in.
+    modules: HashMap<PathBuf, Vec<Spanned<Rule>>>,
     seen: HashSet<PathBuf>,
     stack: Vec<PathBuf>,
     warnings: Vec<ParseWarning>,
@@ -114,6 +128,14 @@ impl<'a> Loader<'a> {
             path: canonical.to_owned(),
             source: e,
         })?;
+        self.load_source(canonical, &src)
+    }
+
+    /// Parses a module's source and carries out its `@import`s and `;#`
+    /// directives. `canonical` names it: its path, or `<cddlc>/rfcNNNN.cddl`
+    /// for a built-in module.
+    fn load_source(&mut self, canonical: &Path, src: &str) -> Result<LoadedModule, LoadError> {
+        let src = src.to_owned();
 
         let result = if self.debug_parse {
             parse_cddl_debug(&src, canonical.to_owned())
@@ -150,7 +172,30 @@ impl<'a> Loader<'a> {
         }
 
         // Then this file's own rules
-        all_rules.extend(module.rules);
+        let own = module.rules;
+        all_rules.extend(own.iter().cloned());
+
+        // The module structure directives (dgtlrift/cddlc#112): their rules
+        // after the module's own, so its first rule is still the root.
+        let directives =
+            cddlc_parser::modules::directives(&src).map_err(|message| LoadError::Directive {
+                path: canonical.to_owned(),
+                message,
+            })?;
+        for d in &directives {
+            let (key, found) = self.find_module(&d.module, canonical)?;
+            let rules = self.module_rules(&key, found)?;
+            let selected = select(d, &rules, &own).map_err(|message| LoadError::Directive {
+                path: canonical.to_owned(),
+                message: format!("line {}: {message}", d.line),
+            })?;
+            for r in selected {
+                // The same rule, brought in by two directives, once.
+                if !all_rules.iter().any(|x| x.node == r.node) {
+                    all_rules.push(r);
+                }
+            }
+        }
 
         self.stack.pop();
         self.seen.insert(canonical.to_path_buf());
@@ -163,6 +208,94 @@ impl<'a> Loader<'a> {
             },
             warnings: std::mem::take(&mut self.warnings),
         })
+    }
+
+    /// Finds a directive's module (`rfc9052`): beside the importing file,
+    /// then in each `--include-dir`, then in each directory of
+    /// `CDDL_INCLUDE_PATH` (colon-separated; an empty entry is the built-in
+    /// collection of RFC modules; the default is `.:`), as `<name>` or
+    /// `<name>.cddl`. Its key, and its source when it's built in.
+    fn find_module(
+        &self,
+        name: &str,
+        from_file: &Path,
+    ) -> Result<(PathBuf, Option<&'static str>), LoadError> {
+        let env = std::env::var("CDDL_INCLUDE_PATH").unwrap_or_else(|_| ".:".to_owned());
+        let mut dirs: Vec<Option<PathBuf>> = Vec::new();
+        if let Some(parent) = from_file.parent() {
+            if !parent.as_os_str().is_empty() && !parent.starts_with("<cddlc>") {
+                dirs.push(Some(parent.to_owned()));
+            }
+        }
+        dirs.extend(self.include_dirs.iter().cloned().map(Some));
+        dirs.extend(
+            env.split(':')
+                .map(|d| (!d.is_empty()).then(|| PathBuf::from(d))),
+        );
+        for dir in dirs {
+            match dir {
+                Some(dir) => {
+                    for file in [name.to_owned(), format!("{name}.cddl")] {
+                        let candidate = dir.join(&file);
+                        if candidate.is_file() {
+                            let key = candidate.canonicalize().map_err(|e| LoadError::Io {
+                                path: candidate,
+                                source: e,
+                            })?;
+                            return Ok((key, None));
+                        }
+                    }
+                }
+                None => {
+                    if let Some(src) = crate::rfc_modules::get(name) {
+                        let key = PathBuf::from(format!(
+                            "<cddlc>/{}.cddl",
+                            name.trim_end_matches(".cddl")
+                        ));
+                        return Ok((key, Some(src)));
+                    }
+                }
+            }
+        }
+        Err(LoadError::Directive {
+            path: from_file.to_owned(),
+            message: format!(
+                "cannot find module '{name}' (beside it, in --include-dir, or in CDDL_INCLUDE_PATH, \
+                 whose default `.:` also searches the built-in RFC modules: {})",
+                crate::rfc_modules::names().collect::<Vec<_>>().join(", ")
+            ),
+        })
+    }
+
+    /// A module's rules, loaded once.
+    fn module_rules(
+        &mut self,
+        key: &Path,
+        builtin: Option<&'static str>,
+    ) -> Result<Vec<Spanned<Rule>>, LoadError> {
+        if let Some(rules) = self.modules.get(key) {
+            return Ok(rules.clone());
+        }
+        if self.stack.contains(&key.to_path_buf()) {
+            let mut cycle: Vec<String> =
+                self.stack.iter().map(|p| p.display().to_string()).collect();
+            cycle.push(key.display().to_string());
+            return Err(LoadError::Cycle { cycle });
+        }
+        let saved = std::mem::take(&mut self.warnings);
+        let loaded = match builtin {
+            Some(src) => self.load_source(key, src)?,
+            None => {
+                // Loaded afresh, though an `@import` may have read it already.
+                self.seen.remove(key);
+                self.load_file(key)?
+            }
+        };
+        self.warnings = saved;
+        self.warnings.extend(loaded.warnings);
+        self.modules
+            .insert(key.to_owned(), loaded.module.rules.clone());
+        Ok(loaded.module.rules)
     }
 
     fn resolve_import(&self, import_path: &str, from_file: &Path) -> Result<PathBuf, LoadError> {
@@ -204,4 +337,136 @@ fn empty_module(path: &Path) -> CddlModule {
         file_pragmas: vec![],
         rules: vec![],
     }
+}
+
+// ── Module structure directives ───────────────────────────────────────────────
+
+fn rule_name(r: &Spanned<Rule>) -> &str {
+    r.node.name.node.0.as_str()
+}
+
+/// The rules a directive brings in from its module's `rules`, renamed into
+/// its namespace (dgtlrift/cddlc#112). `own` are the importing module's own
+/// rules, whose references an `import` without a `from` clause follows.
+fn select(
+    d: &cddlc_parser::modules::Directive,
+    rules: &[Spanned<Rule>],
+    own: &[Spanned<Rule>],
+) -> Result<Vec<Spanned<Rule>>, String> {
+    use cddlc_parser::modules::{references, rename_references, DirectiveKind};
+
+    let defined: HashSet<&str> = rules.iter().map(rule_name).collect();
+    let prefix = d.namespace.as_ref().map(|ns| format!("{ns}."));
+    // A name as written, without the namespace's prefix.
+    let bare = |n: &str| -> String {
+        match &prefix {
+            Some(p) => n.strip_prefix(p.as_str()).unwrap_or(n).to_owned(),
+            None => n.to_owned(),
+        }
+    };
+    let all = || defined.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let wanted: Vec<String> = match &d.names {
+        Some(names) if names.iter().any(|n| n == "*") => all(),
+        Some(names) => {
+            let mut out = Vec::new();
+            for n in names {
+                let b = bare(n);
+                if !defined.contains(b.as_str()) {
+                    return Err(format!("module '{}' has no rule '{b}'", d.module));
+                }
+                out.push(b);
+            }
+            out
+        }
+        None if d.kind == DirectiveKind::Include => all(),
+        // An import brings in what the importing module refers to and
+        // doesn't define: with a namespace, the names with its prefix.
+        None => {
+            let own_names: HashSet<&str> = own.iter().map(rule_name).collect();
+            let mut out = Vec::new();
+            for r in own {
+                for n in references(&r.node) {
+                    let b = match &prefix {
+                        Some(p) => match n.strip_prefix(p.as_str()) {
+                            Some(b) => b.to_owned(),
+                            None => continue,
+                        },
+                        None if own_names.contains(n.as_str()) => continue,
+                        None => n.to_string(),
+                    };
+                    if defined.contains(b.as_str()) && !out.contains(&b) {
+                        out.push(b);
+                    }
+                }
+            }
+            out
+        }
+    };
+    // An import, and an include of the whole module, take the rules those
+    // refer to as well, transitively; an include of named rules takes just
+    // those.
+    let mut take: HashSet<String> = wanted.iter().cloned().collect();
+    if d.kind == DirectiveKind::Import {
+        let mut work = wanted.clone();
+        while let Some(n) = work.pop() {
+            for r in rules.iter().filter(|r| rule_name(r) == n) {
+                for m in references(&r.node) {
+                    if defined.contains(m.as_str()) && take.insert(m.to_string()) {
+                        work.push(m.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<Spanned<Rule>> = rules
+        .iter()
+        .filter(|r| take.contains(rule_name(r)))
+        .cloned()
+        .collect();
+    if let Some(p) = &prefix {
+        for r in &mut out {
+            let name = format!("{p}{}", rule_name(r));
+            r.node.name.node.0 = name.into();
+            rename_references(&mut r.node, &mut |n| {
+                defined
+                    .contains(n.as_str())
+                    .then(|| format!("{p}{n}").into())
+            });
+        }
+        // `import <rule> from <module> as <ns>`, the rule named without the
+        // prefix: it's also there by its own name, as the namespaced one.
+        if d.kind == DirectiveKind::Import {
+            for n in d.names.iter().flatten() {
+                if n != "*" && !n.starts_with(p.as_str()) {
+                    out.push(alias(n, &format!("{p}{n}")));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `name = target`.
+fn alias(name: &str, target: &str) -> Spanned<Rule> {
+    use cddlc_parser::{Ident, RuleKind, Span, Type, Type1, Type2};
+    fn sp<T>(x: T) -> Spanned<T> {
+        Spanned::new(x, Span::new(0, 0))
+    }
+    sp(Rule {
+        pragmas: vec![],
+        doc: None,
+        source: None,
+        name: sp(Ident::new(name)),
+        generic_params: vec![],
+        kind: RuleKind::Type {
+            ty: sp(Type::single(sp(Type1 {
+                base: sp(Type2::Typename {
+                    name: sp(Ident::new(target)),
+                    args: vec![],
+                }),
+                ops: vec![],
+            }))),
+            extend: false,
+        },
+    })
 }

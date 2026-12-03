@@ -298,10 +298,40 @@ reading = {
 | `; Copyright (c) 2026 Acme` | ` * Copyright (c) 2026 Acme` inside `/* … */` | `// Copyright (c) 2026 Acme` | `# Copyright (c) 2026 Acme` | `-- Copyright (c) 2026 Acme` | `  Copyright (c) 2026 Acme` inside `<!-- … -->` |
 
 - **The block ends at the first blank line.** A comment block a rule follows directly is that rule's documentation, not boilerplate.
-- **Annotation lines** (`; @import`, `; @doc`) are left out, and so are lines of only `;` (banners).
+- **Annotation lines** (`; @import`, `; @doc`) and module directives (`;# import`) are left out,
+  and so are lines of only `;` (banners).
 - **Text that would end the comment early** is broken up: `*/` becomes `* /` in C, and `--` becomes `- -` in XML.
 - **With several inputs,** each input's block is included once.
 - **JSON has no comments.** `package.json` and the interop `vectors.json` carry the header as an array in a `"//"` member, which npm and the harnesses ignore. `tsconfig.json` is read as JSON with comments, so it gets `//` lines.
+
+## Modules: `import` and `include`
+
+cddlc reads the module structure directives of
+[draft-ietf-cbor-cddl-modules](https://datatracker.ietf.org/doc/draft-ietf-cbor-cddl-modules/),
+which basic CDDL reads as comments:
+
+```cddl
+start = COSE_Key
+;# import rfc9052
+```
+
+Other forms: `;# import rfc9052 as cose`, `;# include label, values from rfc9052`,
+`;# import empty_or_serialized_map from rfc9052 as cose`, `;# include rfc9237`. A directive is
+a whole line, starting `;#`, with nothing after it.
+
+- **`import`** brings in the rules the importing file refers to and doesn't define, and the
+  rules those refer to, transitively. With a `from` clause, it starts from the rules named.
+- **`include`** brings in every rule of the module, or exactly the rules named before `from`
+  (`*` names them all).
+- **`as ns`** names each rule brought in `ns.<rule>`, and its references too. A rule named
+  without the prefix in an `import ... from` is also there by its own name.
+- **Where modules are found:** a module is a file name, as `<name>` or `<name>.cddl`: beside the
+  importing file, then in each `--include-dir`, then in each directory of `CDDL_INCLUDE_PATH`
+  (colon-separated; default `.:`). An empty entry there is cddlc's built-in collection: the CDDL
+  of published RFCs, by name (`rfc9052`, `rfc9171`, `rfc9237`, ...), from the published-schema
+  corpus. `CDDL_INCLUDE_PATH=.` leaves it out.
+- A module's own directives are carried out first, so its rules include what it imports.
+  `; @import "file.cddl"` still works as before, merging every rule of the file.
 
 ## Pragma Reference
 
@@ -343,10 +373,12 @@ readings = [* sensor-reading]
 
 | Type aliases | `device-id = tstr .size 16` | With optional constraints | ✓ |
 | CBOR tags | `#6.1(uint)` | Tag verification on decode, emission on encode | ✓ |
+| Tag number given as a type (RFC 9682) | `#6.<TAG>(scope)` | One number (`TAG = 1234`) is that tag; a type of several (`#6.<uint>(...)`) is any tag, held as `any`, with a warning | ✓ |
 | Generics | `pair<T> = [T, T]`, `pair<A, B> = [A, B]` | Monomorphised at use sites |
 | Sockets | `$value /= uint`, `$$ext //= ( ? note: tstr )` | A type socket is the choice of its `/=` types; a group socket adds its members |
 | Names | `session.status`, `$value`, `@owner` | `.` and `-` separate words, `$` and `@` are dropped: `SessionStatus`, `Value`, `Owner` |
 | Imports | `; @import "common.cddl"` | Transitive, cycle-detected |
+| Module directives (draft-ietf-cbor-cddl-modules) | `;# import rfc9052`, `;# include label, values from rfc9052`, `;# import rfc9052 as cose` | See [Modules](#modules-import-and-include) |
 | Constraints | `.size`, `.range`, `.ge`, `.le`, `.gt`, `.lt`, `.eq`, `.ne`, `.regexp`, `.cbor`, `.cborseq` | |
 | Type operators | `.within`, `.and`, `.bits`, `.plus`, `.cat`, `.det`, `.feature` | `.within` / `.and` add the other type's constraints; `.plus` / `.cat` / `.det` of literals compute one; `.feature` is the type it marks; `.bits` is checked by `cddlc validate` only. `.abnf`, `.abnfb`, `.printf`, `.join` and other operators cddlc can't check warn |
 | Text encodings (RFC 9741) | `tstr .b64u (bstr .size 32)`, `.b64c`, `.b64u-sloppy`, `.b64c-sloppy`, `.hex`, `.hexlc`, `.hexuc`, `.b32`, `.h32`, `.b45`, `.base10`, `.json` | Text holding bytes, an integer or JSON that must match the operand: checked by `cddlc validate`, not by generated code (each warns) |

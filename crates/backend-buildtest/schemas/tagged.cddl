@@ -8,3 +8,9 @@ tagged-sensor = #6.100({
     id:    uint,
     value: float32,
 })
+
+; A tag number given as a type (RFC 9682 §3.2): one number, by name
+sensor-tag = 100
+named-tag = #6.<sensor-tag>({
+    id: uint,
+})
