@@ -8,6 +8,27 @@ From 1.1.0 on, release-plz writes this file from the conventional commit message
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/dgtlrift/cddlc/compare/v1.3.0...v1.4.0) - 2026-12-03
+
+### Added
+
+- cddlc flatten, and --import / --include / --start (modules draft §2.7)
+- the rest of RFC 9682 and RFC 9165, and the bugs they found
+- crates.io packages, and cddlc as a library for build.rs
+- Node.js reference application; Go and Node.js decode errors say where and why
+- *(ci)* formatters leave generated code as it is, and CI checks it
+
+### Fixed
+
+- every reference app reports a decode error at the same place
+- Java and Node.js keep a choice's edge values (fuzz findings)
+- *(zod)* the sample tests run on Node 22
+- *(scripts)* schema-fuzz and refapp-matrix use --python for cbor2
+
+### Other
+
+- no unused dependencies under Rust 1.100
+
 ## [1.3.0](https://github.com/dgtlrift/cddlc/compare/v1.2.0...v1.3.0) - 2026-12-03
 
 ### Added
