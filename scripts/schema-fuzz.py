@@ -502,7 +502,7 @@ def main():
         p.print_help()
         return 2
     a = p.parse_args()
-    rm.ensure_cbor2(sys.argv)
+    rm.ensure_cbor2(sys.argv, a.python)
     global cbor2
     cbor2 = rm.cbor2
 
