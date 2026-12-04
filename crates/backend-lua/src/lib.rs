@@ -38,7 +38,7 @@ impl Backend for LuaBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
-        cddlc_codegen::check_rest_keys(module, opts, "Lua", false)?;
+        cddlc_codegen::check_rest_keys(module, opts, "Lua", true)?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let modname = lua_module_name(name, opts.namespace.as_deref());
@@ -693,6 +693,29 @@ fn struct_fields<'a>(s: &'a StructDef, cx: &Cx) -> Vec<&'a FieldDef> {
     fs
 }
 
+/// Whether a map's other entries have text keys, rather than integers or a
+/// choice (dgtlrift/cddlc#181).
+fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
+    cddlc_codegen::rest_keys_are_text(r, cx.module)
+}
+
+/// The named members' keys by type, as Lua tables: texts, and integers.
+fn typed_named_keys(s: &StructDef) -> (String, String) {
+    let mut texts = Vec::new();
+    let mut ints = Vec::new();
+    for f in &s.fields {
+        match &f.key {
+            cddlc_ir::FieldKey::Text(t) => texts.push(lua_str(t)),
+            cddlc_ir::FieldKey::Int(i) => ints.push(lua_int(*i as i128)),
+            cddlc_ir::FieldKey::Uint(u) => ints.push(lua_int(*u as i128)),
+        }
+    }
+    (
+        format!("{{ {} }}", texts.join(", ")),
+        format!("{{ {} }}", ints.join(", ")),
+    )
+}
+
 fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     let t = lua_type_name(&s.name);
     doc(w, s.doc.as_deref(), &format!("The {} map.", s.name));
@@ -715,8 +738,15 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         w.line(&m);
     }
     if let Some(r) = &s.rest {
+        let what = if rest_text(cx, r) {
+            "a table from text key to value"
+        } else {
+            // Keys of their own type (an integer, a choice), which a table
+            // can't key reliably (dgtlrift/cddlc#181).
+            "a list of { key, value } pairs"
+        };
         w.line(&format!(
-            "-- @field {} the map's other entries: a table from text key to value (optional)",
+            "-- @field {} the map's other entries: {what} (optional)",
             lua_member_name(&r.name)
         ));
     }
@@ -779,17 +809,36 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         w.line(&format!("if {m} ~= nil then"));
         w.indent();
         w.line(&format!("R.want_table({m}, {})", lua_str(&at)));
-        w.line(&format!("local named = {{ {} }}", named.join(", ")));
-        w.line(&format!("for k, x in pairs({m}) do"));
-        w.indent();
-        w.line(&format!(
-            "R.want_text(k, {})",
-            lua_str(&format!("{at} key"))
-        ));
-        w.line(&format!("if named[k] then R.fail({}, \"other entry \" .. k .. \" is a named member's key\") end", lua_str(&at)));
-        w.line(&want(&r.val_ty, "x", &format!("{at} value")));
-        w.dedent();
-        w.line("end");
+        if rest_text(cx, r) {
+            w.line(&format!("local named = {{ {} }}", named.join(", ")));
+            w.line(&format!("for k, x in pairs({m}) do"));
+            w.indent();
+            w.line(&format!(
+                "R.want_text(k, {})",
+                lua_str(&format!("{at} key"))
+            ));
+            w.line(&format!("if named[k] then R.fail({}, \"other entry \" .. k .. \" is a named member's key\") end", lua_str(&at)));
+            w.line(&want(&r.val_ty, "x", &format!("{at} value")));
+            w.dedent();
+            w.line("end");
+        } else {
+            let (texts, ints) = typed_named_keys(s);
+            w.line(&format!("for _, p in ipairs({m}) do"));
+            w.indent();
+            w.line(&format!(
+                "R.want_table(p, {})",
+                lua_str(&format!("{at} entry"))
+            ));
+            w.line(&want(&r.key_ty, "p[1]", &format!("{at} key")));
+            w.line(&format!(
+                "if R.is_named_key({}, {texts}, {ints}) then R.fail({}, \"other entry is a named member's key\") end",
+                to_raw(&r.key_ty, "p[1]"),
+                lua_str(&at)
+            ));
+            w.line(&want(&r.val_ty, "p[2]", &format!("{at} value")));
+            w.dedent();
+            w.line("end");
+        }
         w.dedent();
         w.line("end");
     }
@@ -844,13 +893,21 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         let m = format!("v.{}", lua_member_name(&r.name));
         w.line(&format!("if {m} ~= nil then"));
         w.indent();
-        w.line("local keys = {}");
-        w.line(&format!("for k in pairs({m}) do keys[#keys + 1] = k end"));
-        w.line("table.sort(keys)");
-        w.line(&format!(
-            "for _, k in ipairs(keys) do m[#m + 1] = {{ k, {} }} end",
-            to_raw(&r.val_ty, &format!("{m}[k]"))
-        ));
+        if rest_text(cx, r) {
+            w.line("local keys = {}");
+            w.line(&format!("for k in pairs({m}) do keys[#keys + 1] = k end"));
+            w.line("table.sort(keys)");
+            w.line(&format!(
+                "for _, k in ipairs(keys) do m[#m + 1] = {{ k, {} }} end",
+                to_raw(&r.val_ty, &format!("{m}[k]"))
+            ));
+        } else {
+            w.line(&format!(
+                "for _, p in ipairs({m}) do m[#m + 1] = {{ {}, {} }} end",
+                to_raw(&r.key_ty, "p[1]"),
+                to_raw(&r.val_ty, "p[2]")
+            ));
+        }
         w.dedent();
         w.line("end");
     }
@@ -875,7 +932,19 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         Some(tag) => format!("R.untag(raw, {}, {})", lua_int(tag.0 as i128), lua_str(&t)),
         None => "raw".into(),
     };
-    w.line(&format!("local m = R.as_map({raw}, {})", lua_str(&t)));
+    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
+    if typed {
+        // `1` and `"1"` may both be keys: the named members are those whose
+        // keys match by type (dgtlrift/cddlc#181).
+        let (texts, ints) = typed_named_keys(s);
+        w.line(&format!("local whole = {raw}"));
+        w.line(&format!(
+            "local m = R.named_members(whole, {}, {texts}, {ints})",
+            lua_str(&t)
+        ));
+    } else {
+        w.line(&format!("local m = R.as_map({raw}, {})", lua_str(&t)));
+    }
     w.line(&format!("local v = setmetatable({{}}, M.{t})"));
     // A map has only the members its schema gives it (RFC 8610 §3.5;
     // dgtlrift/cddlc#102), unless it has other entries.
@@ -950,6 +1019,32 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             })
             .collect();
         let field = format!("v.{}", lua_member_name(&r.name));
+        if typed {
+            let (texts, ints) = typed_named_keys(s);
+            w.line("for _, p in ipairs(whole.v) do");
+            w.indent();
+            w.line(&format!(
+                "if not R.is_named_key(p[1], {texts}, {ints}) then"
+            ));
+            w.indent();
+            w.line(&format!("{field} = {field} or {{}}"));
+            w.line(&format!(
+                "{field}[#{field} + 1] = {{ R.other_key(function() return {} end, p[2], {}), {} }}",
+                from_raw(&r.key_ty, "p[1]", &format!("{t} key")),
+                lua_str(&format!("no other members ({t})")),
+                from_raw(&r.val_ty, "p[2]", &format!("{t} value"))
+            ));
+            w.dedent();
+            w.line("end");
+            w.dedent();
+            w.line("end");
+            w.line(&format!("M.{t}.validate(v)"));
+            w.line("return v");
+            w.dedent();
+            w.line("end");
+            emit_encode_decode(w, cx, &t);
+            return;
+        }
         w.line(&format!("local named = {{ {} }}", named.join(", ")));
         w.line("for k, x in pairs(m) do");
         w.indent();
@@ -1962,10 +2057,26 @@ fn lua_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                 explicit,
                 depth + 1,
             );
-            members.push(format!(
-                "{} = {{ [\"other-key\"] = {v} }}",
-                lua_member_name(&r.name)
-            ));
+            if rest_text(cx, r) {
+                members.push(format!(
+                    "{} = {{ [\"other-key\"] = {v} }}",
+                    lua_member_name(&r.name)
+                ));
+            } else {
+                // A { key, value } pair, the key of its own type (dgtlrift/cddlc#181).
+                let k = lua_value(
+                    cx,
+                    &r.key_ty,
+                    &Occurrence::Required,
+                    &[],
+                    explicit,
+                    depth + 1,
+                );
+                members.push(format!(
+                    "{} = {{ {{ {k}, {v} }} }}",
+                    lua_member_name(&r.name)
+                ));
+            }
         }
     }
     if members.is_empty() {

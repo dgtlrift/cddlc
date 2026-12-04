@@ -221,10 +221,6 @@ public final class Cddl {
 pub const CBOR_JACKSON: &str = r#"
     // ── CBOR (Jackson) ─────────────────────────────────────────────────────────
 
-    private static final CBORFactory FACTORY = CBORFactory.builder()
-        .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-        .build();
-
     public static Object bytes(byte[] v) { return v; }
 
     public static byte[] asBytes(Object v, String at) {
@@ -233,6 +229,31 @@ pub const CBOR_JACKSON: &str = r#"
     }
 
     public static Object tag(long tag, Object v) { return new Tagged(tag, v); }
+
+    /** Whether a raw map key is one of a map's named members' keys, by type:
+     *  text, or an integer (dgtlrift/cddlc#181). */
+    public static boolean isNamedKey(Object k, List<String> texts, List<Long> ints) {
+        if (k instanceof String s) return texts.contains(s);
+        if (k instanceof Long l) return ints.contains(l);
+        if (k instanceof BigInteger b) return b.bitLength() < 64 && ints.contains(b.longValue());
+        return false;
+    }
+
+    /** A decoded map as it was read: its keys with their types. */
+    public static Map<?, ?> asRawMap(Object v, String at) {
+        if (v instanceof Map<?, ?> in) return in;
+        throw mismatch(at, "a map", v);
+    }
+
+    /** A map's named members, keyed by their keys' text: only the entries whose
+     *  keys are named members' keys by type, so `"1"` isn't the member `1`. */
+    public static Map<String, Object> namedMembers(Object v, String at, List<String> texts, List<Long> ints) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> e : asRawMap(v, at).entrySet()) {
+            if (isNamedKey(e.getKey(), texts, ints)) out.put(String.valueOf(e.getKey()), e.getValue());
+        }
+        return out;
+    }
 
     public static Object untag(Object v, long tag, String at) {
         if (v instanceof Tagged t && t.tag() == tag) return t.value();
@@ -344,71 +365,176 @@ pub const CBOR_JACKSON: &str = r#"
         }
     }
 
+    /**
+     * Decodes one CBOR item, all of {@code data}. Read here rather than by
+     * Jackson's parser, which reads every map key as text, so an integer key
+     * {@code 1} and a text key {@code "1"} were one (dgtlrift/cddlc#181): a map
+     * keeps its keys' types (a Long or BigInteger, or a String).
+     */
     public static Object decode(byte[] data) {
-        try (CBORParser p = FACTORY.createParser(data)) {
-            if (p.nextToken() == null) throw new IllegalArgumentException("empty input");
-            Object v = read(p);
-            if (p.nextToken() != null) throw new IllegalArgumentException("trailing data after the value");
-            return v;
-        } catch (IOException e) {
-            throw new IllegalArgumentException("invalid CBOR: " + e.getMessage(), e);
+        if (data.length == 0) throw new IllegalArgumentException("invalid CBOR: empty input");
+        Reader r = new Reader(data);
+        Object v = r.item(0);
+        if (r.pos != data.length) throw new IllegalArgumentException("invalid CBOR: trailing data after the value");
+        return v;
+    }
+
+    /** Reads well-formed CBOR (RFC 8949) from one buffer. */
+    static final class Reader {
+        private static final Object BREAK = new Object();
+        final byte[] d;
+        int pos;
+        private boolean indefinite;
+
+        Reader(byte[] d) { this.d = d; }
+
+        static IllegalArgumentException bad(String why) {
+            return new IllegalArgumentException("invalid CBOR: " + why);
         }
-    }
 
-    private static Object read(CBORParser p) throws IOException {
-        int tag = p.getCurrentTag();
-        Object v = readValue(p);
-        return tag >= 0 ? new Tagged(tag, v) : v;
-    }
+        int u8() {
+            if (pos >= d.length) throw bad("unexpected end of input");
+            return d[pos++] & 0xff;
+        }
 
-    private static Object readValue(CBORParser p) throws IOException {
-        JsonToken t = p.currentToken();
-        switch (t) {
-            case START_OBJECT: {
-                Map<String, Object> m = new LinkedHashMap<>();
-                while (p.nextToken() == JsonToken.FIELD_NAME) {
-                    String k = p.currentName();
-                    p.nextToken();
-                    m.put(k, read(p));
+        /** A head's argument, as a long's 64 bits; sets {@code indefinite} for 31. */
+        long arg(int ai) {
+            indefinite = false;
+            if (ai < 24) return ai;
+            int n;
+            switch (ai) {
+                case 24: n = 1; break;
+                case 25: n = 2; break;
+                case 26: n = 4; break;
+                case 27: n = 8; break;
+                case 31: indefinite = true; return 0;
+                default: throw bad("reserved additional information " + ai);
+            }
+            long v = 0;
+            for (int i = 0; i < n; i++) v = (v << 8) | u8();
+            return v;
+        }
+
+        /** A length that fits what's left of the input (each item is a byte at least). */
+        int length(long n) {
+            if (n < 0 || n > d.length - pos) throw bad("length " + Long.toUnsignedString(n) + " past the end of the input");
+            return (int) n;
+        }
+
+        byte[] chunk(int major) {
+            int n = length(arg(u8() & 0x1f));
+            byte[] out = Arrays.copyOfRange(d, pos, pos + n);
+            pos += n;
+            return out;
+        }
+
+        byte[] string(int major, int ai) {
+            long n = arg(ai);
+            if (!indefinite) {
+                int len = length(n);
+                byte[] out = Arrays.copyOfRange(d, pos, pos + len);
+                pos += len;
+                return out;
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            while (true) {
+                if (pos >= d.length) throw bad("unexpected end of input");
+                int b = d[pos] & 0xff;
+                if (b == 0xff) { pos++; return out.toByteArray(); }
+                if (b >> 5 != major || (b & 0x1f) == 31) throw bad("a chunk of another type in an indefinite-length string");
+                out.writeBytes(chunk(major));
+            }
+        }
+
+        Object item(int depth) {
+            if (depth > 1000) throw bad("nested too deeply");
+            int b = u8();
+            int major = b >> 5, ai = b & 0x1f;
+            switch (major) {
+                case 0: {
+                    long v = arg(ai);
+                    if (indefinite) throw bad("an indefinite-length integer");
+                    return v >= 0 ? (Object) v : new BigInteger(Long.toUnsignedString(v));
                 }
-                return m;
+                case 1: {
+                    long n = arg(ai);
+                    if (indefinite) throw bad("an indefinite-length integer");
+                    return n >= 0 ? (Object) (-1 - n) : BigInteger.ONE.negate().subtract(new BigInteger(Long.toUnsignedString(n)));
+                }
+                case 2:
+                    return string(2, ai);
+                case 3: {
+                    byte[] raw = string(3, ai);
+                    try {
+                        return java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                            .decode(java.nio.ByteBuffer.wrap(raw)).toString();
+                    } catch (java.nio.charset.CharacterCodingException e) {
+                        throw bad("text that isn't UTF-8");
+                    }
+                }
+                case 4: {
+                    long n = arg(ai);
+                    List<Object> l = new ArrayList<>();
+                    if (indefinite) {
+                        for (Object x; (x = item(depth + 1)) != BREAK; ) l.add(x);
+                    } else {
+                        int len = length(n);
+                        for (int i = 0; i < len; i++) l.add(value(depth + 1));
+                    }
+                    return l;
+                }
+                case 5: {
+                    long n = arg(ai);
+                    Map<Object, Object> m = new LinkedHashMap<>();
+                    boolean open = indefinite;
+                    int len = open ? Integer.MAX_VALUE : length(n);
+                    for (int i = 0; i < len; i++) {
+                        Object k = open ? item(depth + 1) : value(depth + 1);
+                        if (k == BREAK) break;
+                        if (m.containsKey(k)) throw bad("duplicate map key " + k);
+                        m.put(k, value(depth + 1));
+                    }
+                    return m;
+                }
+                case 6: {
+                    long tag = arg(ai);
+                    if (indefinite) throw bad("an indefinite-length tag");
+                    return new Tagged(tag, value(depth + 1));
+                }
+                default:
+                    switch (ai) {
+                        case 20: return Boolean.FALSE;
+                        case 21: return Boolean.TRUE;
+                        case 22: case 23: return null;
+                        case 25: {
+                            int h = (u8() << 8) | u8();
+                            int exp = (h >> 10) & 0x1f, mant = h & 0x3ff;
+                            double v = exp == 0 ? mant * Math.pow(2, -24)
+                                : exp == 31 ? (mant == 0 ? Double.POSITIVE_INFINITY : Double.NaN)
+                                : (1 + mant / 1024.0) * Math.pow(2, exp - 15);
+                            return (h & 0x8000) != 0 ? -v : v;
+                        }
+                        case 26: return (double) Float.intBitsToFloat((int) arg(26));
+                        case 27: return Double.longBitsToDouble(arg(27));
+                        case 31: return BREAK;
+                        default: throw bad("unsupported simple value " + ai);
+                    }
             }
-            case START_ARRAY: {
-                List<Object> l = new ArrayList<>();
-                while (p.nextToken() != JsonToken.END_ARRAY) l.add(read(p));
-                return l;
-            }
-            case VALUE_STRING:
-                return p.getText();
-            case VALUE_NUMBER_INT:
-                return p.getNumberType() == JsonParser.NumberType.BIG_INTEGER ? p.getBigIntegerValue() : (Object) p.getLongValue();
-            case VALUE_NUMBER_FLOAT:
-                return p.getDoubleValue();
-            case VALUE_TRUE:
-                return Boolean.TRUE;
-            case VALUE_FALSE:
-                return Boolean.FALSE;
-            case VALUE_NULL:
-                return null;
-            case VALUE_EMBEDDED_OBJECT: {
-                Object o = p.getEmbeddedObject();
-                if (o instanceof byte[]) return o;
-                throw new IllegalArgumentException("unsupported CBOR value " + o);
-            }
-            default:
-                throw new IllegalArgumentException("unexpected CBOR token " + t);
+        }
+
+        /** An item where a break can't be. */
+        Object value(int depth) {
+            Object v = item(depth);
+            if (v == BREAK) throw bad("a break outside an indefinite-length item");
+            return v;
         }
     }
 }
 "#;
 
 pub const CBOR_JACKSON_IMPORTS: &[&str] = &[
-    "com.fasterxml.jackson.core.JsonParser",
-    "com.fasterxml.jackson.core.JsonToken",
-    "com.fasterxml.jackson.core.StreamReadFeature",
-    "com.fasterxml.jackson.dataformat.cbor.CBORFactory",
-    "com.fasterxml.jackson.dataformat.cbor.CBORGenerator",
-    "com.fasterxml.jackson.dataformat.cbor.CBORParser",
     "java.io.ByteArrayOutputStream",
     "java.io.IOException",
     "java.io.UncheckedIOException",
