@@ -8,6 +8,12 @@ From 1.1.0 on, release-plz writes this file from the conventional commit message
 
 ## [Unreleased]
 
+## [1.4.1](https://github.com/dgtlrift/cddlc/compare/v1.4.0...v1.4.1) - 2026-12-04
+
+### Fixed
+
+- a map with no members compiles in Node.js and Dart
+
 ## [1.4.0](https://github.com/dgtlrift/cddlc/compare/v1.3.0...v1.4.0) - 2026-12-03
 
 ### Added
