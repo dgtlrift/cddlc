@@ -1257,19 +1257,21 @@ fn php_named(module: &IrModule, names: &PhpNames, name: &str, v: &Value) -> Resu
                 args.push(format!("{}: {e}", backend_php::php_prop(&f.name)));
             }
             if let Some(r) = &s.rest {
+                // Keys of their own type are [key, value] pairs (dgtlrift/cddlc#181).
+                let pairs = !cddlc_codegen::rest_keys_are_text(r, module);
                 let rest: Vec<String> = entries
                     .iter()
                     .zip(&used)
                     .filter(|(_, u)| !**u)
                     .map(|((k, x), _)| {
+                        let v = php(module, names, &r.val_ty, x)?;
+                        if pairs {
+                            return Ok(format!("[{}, {v}]", php(module, names, &r.key_ty, k)?));
+                        }
                         let Value::Text(k) = k else {
                             return Err("an other entry's key that isn't text".to_string());
                         };
-                        Ok(format!(
-                            "{} => {}",
-                            backend_php::php_str(k),
-                            php(module, names, &r.val_ty, x)?
-                        ))
+                        Ok(format!("{} => {v}", backend_php::php_str(k)))
                     })
                     .collect::<Result<_>>()?;
                 args.push(format!(

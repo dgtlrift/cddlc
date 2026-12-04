@@ -42,7 +42,7 @@ impl Backend for PhpBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
-        cddlc_codegen::check_rest_keys(module, opts, "PHP", false)?;
+        cddlc_codegen::check_rest_keys(module, opts, "PHP", true)?;
         assign_class_names(module);
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
@@ -1127,7 +1127,17 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         ));
     }
     if let Some(r) = &s.rest {
-        let docty = format!("array<string, {}>", cx.php_type(&r.val_ty));
+        let docty = if rest_text(cx, r) {
+            format!("array<string, {}>", cx.php_type(&r.val_ty))
+        } else {
+            // Keys of their own type, as [key, value] pairs: a PHP array's
+            // keys can't hold `1` and `"1"` apart (dgtlrift/cddlc#181).
+            format!(
+                "list<array{{0: {}, 1: {}}}>",
+                cx.php_type(&r.key_ty),
+                cx.php_type(&r.val_ty)
+            )
+        };
         params.push((
             format!("public array ${}", php_prop(&r.name)),
             Some("[]"),
@@ -1226,14 +1236,28 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         let m = format!("$v->{}", php_prop(&r.name));
         let at = format!("{t}.{}", r.name);
         let named = named_keys(s);
-        w.line(&format!("foreach ({m} as $k => $x) {{"));
-        w.indent();
-        w.line(&format!(
-            "if (in_array((string) $k, [{named}], true)) {{ R::fail({}, 'other entry ' . $k . ' is a named member\\'s key'); }}",
-            php_str(&at)
-        ));
-        w.dedent();
-        w.line("}");
+        if rest_text(cx, r) {
+            w.line(&format!("foreach ({m} as $k => $x) {{"));
+            w.indent();
+            w.line(&format!(
+                "if (in_array((string) $k, [{named}], true)) {{ R::fail({}, 'other entry ' . $k . ' is a named member\\'s key'); }}",
+                php_str(&at)
+            ));
+            w.dedent();
+            w.line("}");
+        } else {
+            let (texts, ints) = typed_named_keys(s);
+            w.line(&format!("R::wantList({m}, {});", php_str(&at)));
+            w.line(&format!("foreach ({m} as [$k, $x]) {{"));
+            w.indent();
+            w.line(&format!(
+                "if (R::isNamedKey({}, [{texts}], [{ints}])) {{ R::fail({}, 'other entry is a named member\\'s key'); }}",
+                to_raw(&r.key_ty, "$k", &format!("{at} key")),
+                php_str(&at)
+            ));
+            w.dedent();
+            w.line("}");
+        }
         if matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
             w.line(&format!(
                 "if (count({m}) === 0) {{ R::fail({}, 'needs at least one other entry'); }}",
@@ -1257,6 +1281,27 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
 }
 
 /// The member keys of a map, as a PHP list of their texts.
+/// Whether a map's other entries have text keys, rather than integers or a
+/// choice (dgtlrift/cddlc#181).
+fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
+    cddlc_codegen::rest_keys_are_text(r, cx.module)
+}
+
+/// The named members' keys by type, as PHP list items: texts, and integers
+/// as their decimal text.
+fn typed_named_keys(s: &StructDef) -> (String, String) {
+    let mut texts = Vec::new();
+    let mut ints = Vec::new();
+    for f in &s.fields {
+        match &f.key {
+            cddlc_ir::FieldKey::Text(t) => texts.push(php_str(t)),
+            cddlc_ir::FieldKey::Int(i) => ints.push(php_str(&i.to_string())),
+            cddlc_ir::FieldKey::Uint(u) => ints.push(php_str(&u.to_string())),
+        }
+    }
+    (texts.join(", "), ints.join(", "))
+}
+
 fn named_keys(s: &StructDef) -> String {
     s.fields
         .iter()
@@ -1303,12 +1348,21 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
         let m = format!("$v->{}", php_prop(&r.name));
         let at = format!("{t}.{}", r.name);
         w.line("$rest = [];");
-        w.line(&format!("foreach ({m} as $k => $x) {{"));
-        w.line(&format!(
-            "    $rest[] = [R::text(R::wantText((string) $k, {})), {}];",
-            php_str(&format!("{at} key")),
-            to_raw(&r.val_ty, "$x", &at)
-        ));
+        if rest_text(cx, r) {
+            w.line(&format!("foreach ({m} as $k => $x) {{"));
+            w.line(&format!(
+                "    $rest[] = [R::text(R::wantText((string) $k, {})), {}];",
+                php_str(&format!("{at} key")),
+                to_raw(&r.val_ty, "$x", &at)
+            ));
+        } else {
+            w.line(&format!("foreach ({m} as [$k, $x]) {{"));
+            w.line(&format!(
+                "    $rest[] = [{}, {}];",
+                to_raw(&r.key_ty, "$k", &format!("{at} key")),
+                to_raw(&r.val_ty, "$x", &at)
+            ));
+        }
         w.line("}");
         if cx.opts.dcbor {
             w.line("$rest = R::sortPairs($rest);");
@@ -1327,7 +1381,18 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
     w.line("{");
     w.indent();
     w.line(&format!("$map = {};", untagged(s.tagged, t)));
-    w.line(&format!("$m = R::asMap($map, {});", php_str(t)));
+    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
+    if typed {
+        // `1` and `"1"` may both be keys: the named members are those whose
+        // keys match by type (dgtlrift/cddlc#181).
+        let (texts, ints) = typed_named_keys(s);
+        w.line(&format!(
+            "$m = R::namedMembers($map, {}, [{texts}], [{ints}]);",
+            php_str(t)
+        ));
+    } else {
+        w.line(&format!("$m = R::asMap($map, {});", php_str(t)));
+    }
     // A map has only the members its schema gives it (RFC 8610 §3.5;
     // dgtlrift/cddlc#102), unless it has other entries.
     if s.rest.is_none() {
@@ -1380,7 +1445,27 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
         };
         args.push(format!("{prop}: {expr}"));
     }
-    if let Some(r) = &s.rest {
+    if let Some(r) = s.rest.as_ref().filter(|_| typed) {
+        let prop = php_prop(&r.name);
+        let (texts, ints) = typed_named_keys(s);
+        w.line("$rest = [];");
+        w.line(&format!(
+            "foreach (R::asPairs($map, {}) as [$k, $x]) {{",
+            php_str(t)
+        ));
+        w.line(&format!(
+            "    if (!R::isNamedKey($k, [{texts}], [{ints}])) {{"
+        ));
+        w.line(&format!(
+            "        $rest[] = R::step(R::keyStep($k), static fn () => [R::otherKey(static fn () => {}, $x, {}), {}]);",
+            from_raw(&r.key_ty, "$k", &format!("{t} key")),
+            php_str(&format!("no other members ({t})")),
+            from_raw(&r.val_ty, "$x", &format!("{t} value"))
+        ));
+        w.line("    }");
+        w.line("}");
+        args.push(format!("{prop}: $rest"));
+    } else if let Some(r) = &s.rest {
         let prop = php_prop(&r.name);
         w.line(&format!("$named = [{}];", named_keys(s)));
         w.line("$rest = [];");
@@ -2694,7 +2779,20 @@ fn php_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                 explicit,
                 depth + 1,
             );
-            args.push(format!("{}: ['other-key' => {v}]", php_prop(&r.name)));
+            if rest_text(cx, r) {
+                args.push(format!("{}: ['other-key' => {v}]", php_prop(&r.name)));
+            } else {
+                // A [key, value] pair, the key of its own type (dgtlrift/cddlc#181).
+                let k = php_value(
+                    cx,
+                    &r.key_ty,
+                    &Occurrence::Required,
+                    &[],
+                    explicit,
+                    depth + 1,
+                );
+                args.push(format!("{}: [[{k}, {v}]]", php_prop(&r.name)));
+            }
         }
     }
     format!("new {}({})", fq(cx, &s.name), args.join(", "))
