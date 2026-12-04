@@ -43,7 +43,8 @@ fn main() {
 ```
 
 ```rust,ignore
-// src/lib.rs
+// src/lib.rs (generated: not every type is used, so allow that)
+#[allow(dead_code, unused_imports)]
 mod sensor {
     include!(concat!(env!("OUT_DIR"), "/sensor.rs"));
 }
@@ -68,6 +69,10 @@ cddlc::Build::new()
     .options(|o| o.dcbor = true)            // anything else CodegenOptions holds
     .generate()?;
 ```
+
+The [build.rs guide](https://github.com/dgtlrift/cddlc/blob/main/docs/build-rs.md) covers what
+regenerates when, code for other languages from the same schema, and the `.gitignore` entries
+for generated files.
 
 `.lang(...)` generates another language instead, written as `cddlc generate` writes it,
 for a Rust project that ships a TypeScript or Python package too.
