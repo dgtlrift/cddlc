@@ -274,24 +274,28 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
     }
     w.blank();
 
-    // Constructor
-    w.line(&format!("const {class_name}({{"));
-    w.indent();
-    for f in &s.fields {
-        let fname = dart_field(&f.name);
-        if present_null(&f.ty, &f.occurrence) {
-            w.line(&format!("this.{fname} = false,"));
-        } else if matches!(f.occurrence, Occurrence::Optional) {
-            w.line(&format!("this.{fname},"));
-        } else {
-            w.line(&format!("required this.{fname},"));
+    // Constructor. No members, no braces: `({})` isn't Dart (dgtlrift/cddlc#328).
+    if s.fields.is_empty() && s.rest.is_none() {
+        w.line(&format!("const {class_name}();"));
+    } else {
+        w.line(&format!("const {class_name}({{"));
+        w.indent();
+        for f in &s.fields {
+            let fname = dart_field(&f.name);
+            if present_null(&f.ty, &f.occurrence) {
+                w.line(&format!("this.{fname} = false,"));
+            } else if matches!(f.occurrence, Occurrence::Optional) {
+                w.line(&format!("this.{fname},"));
+            } else {
+                w.line(&format!("required this.{fname},"));
+            }
         }
+        if let Some(r) = &s.rest {
+            w.line(&format!("this.{} = const {{}},", dart_field(&r.name)));
+        }
+        w.dedent();
+        w.line("});");
     }
-    if let Some(r) = &s.rest {
-        w.line(&format!("this.{} = const {{}},", dart_field(&r.name)));
-    }
-    w.dedent();
-    w.line("});");
     w.blank();
 
     if s.encoding == cddlc_ir::StructEncoding::Array {

@@ -352,6 +352,17 @@ fn is_float(p: &Primitive) -> bool {
     )
 }
 
+/// The named members' keys as an array literal for `.includes(key)`: `["a", "b"]`,
+/// or `([] as string[])` for none, which TypeScript would type `never[]` and
+/// reject `.includes(key)` on (dgtlrift/cddlc#328).
+fn key_list(named: &[String]) -> String {
+    if named.is_empty() {
+        "([] as string[])".to_owned()
+    } else {
+        format!("[{}]", named.join(", "))
+    }
+}
+
 // ── CBOR tags ─────────────────────────────────────────────────────────────────
 
 /// cborg throws on any tag it has no decoder for, so each tag the module uses gets
@@ -1310,7 +1321,7 @@ fn emit_struct_encode_cbor(
             to_snake_case(&r.name)
         ));
         w.indent();
-        w.line(&format!("if ([{}].includes(key)) throw new Error(`{iname}: other entry ${{key}} is a named member's key`);", named.join(", ")));
+        w.line(&format!("if ({}.includes(key)) throw new Error(`{iname}: other entry ${{key}} is a named member's key`);", key_list(&named)));
         w.line("enc.text(key);");
         emit_ts_encode_primitive_or_named(w, &r.val_ty, "value", opts);
         w.dedent();
@@ -1356,8 +1367,8 @@ fn emit_struct_decode_json(
             .map(|f| format!("{:?}", cddlc_codegen::field_key_json(&f.key)))
             .collect();
         w.line(&format!(
-            "for (const key of Object.keys(m)) if (![{}].includes(key)) throw new Error(`{iname}: unknown member ${{key}}`);",
-            named.join(", ")
+            "for (const key of Object.keys(m)) if (!{}.includes(key)) throw new Error(`{iname}: unknown member ${{key}}`);",
+            key_list(&named)
         ));
     }
     w.blank();
@@ -1412,8 +1423,8 @@ fn emit_struct_decode_json(
             .collect();
         let val = ts_json_decode_expr(&r.val_ty, "value", &format!("{iname} value"), opts);
         w.line(&format!(
-            "const rest = new Map(Object.entries(m).filter(([key]) => ![{}].includes(key)).map(([key, value]) => [key, {val}] as const));",
-            named.join(", ")
+            "const rest = new Map(Object.entries(m).filter(([key]) => !{}.includes(key)).map(([key, value]) => [key, {val}] as const));",
+            key_list(&named)
         ));
     }
     w.line("return {");
@@ -1454,8 +1465,8 @@ fn emit_struct_decode_cbor(
             .map(|f| format!("{:?}", cddlc_codegen::field_key_json(&f.key)))
             .collect();
         w.line(&format!(
-            "for (const key of Object.keys(m)) if (![{}].includes(key)) throw new DecodeError(at + $seg(key), {}, $diag(m[key]));",
-            named.join(", "),
+            "for (const key of Object.keys(m)) if (!{}.includes(key)) throw new DecodeError(at + $seg(key), {}, $diag(m[key]));",
+            key_list(&named),
             lit(&format!("no other members ({iname})"))
         ));
     }
@@ -1521,8 +1532,8 @@ fn emit_struct_decode_cbor(
             .collect();
         let val = ts_convert_expr(&r.val_ty, "value", "at + $seg(key)", opts);
         w.line(&format!(
-            "const rest = new Map(Object.entries(m).filter(([key]) => ![{}].includes(key)).map(([key, value]) => [key, {val}] as const));",
-            named.join(", ")
+            "const rest = new Map(Object.entries(m).filter(([key]) => !{}.includes(key)).map(([key, value]) => [key, {val}] as const));",
+            key_list(&named)
         ));
     }
     w.line("return {");

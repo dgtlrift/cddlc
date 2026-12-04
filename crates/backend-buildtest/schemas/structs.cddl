@@ -19,3 +19,12 @@ device = {
     id:     uint,
     sensor: sensor,
 }
+
+; A map with no members (dgtlrift/cddlc#328)
+empty = {}
+
+; A map that holds one
+listen = {
+    id:      uint,
+    options: empty,
+}
