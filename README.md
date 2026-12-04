@@ -98,14 +98,17 @@ fn main() {
     cddlc::Build::new().file("schema/sensor.cddl").generate().expect("cddlc");
 }
 
-// src/lib.rs
+// src/lib.rs (generated: not every type is used, so allow that)
+#[allow(dead_code, unused_imports)]
 mod sensor {
     include!(concat!(env!("OUT_DIR"), "/sensor.rs"));
 }
 ```
 
 `cddlc::load` and `cddlc::generate` do the same in memory, for any language; see
-[`crates/cddlc`](crates/cddlc/README.md).
+[`crates/cddlc`](crates/cddlc/README.md). [docs/build-rs.md](docs/build-rs.md) is a guide for
+integrators: what regenerates when, generating code for other languages from the same schema,
+and the `.gitignore` entries that keep the generated files out of version control.
 
 ### Build from source
 
