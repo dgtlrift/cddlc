@@ -86,12 +86,8 @@ fn test_pom_dependencies_by_format_and_flavor() {
         pom.contains("<maven.compiler.release>17</maven.compiler.release>"),
         "{pom}"
     );
-    assert!(
-        pom.contains(
-            "<artifactId>jackson-dataformat-cbor</artifactId>\n      <version>2.22.4</version>"
-        ),
-        "{pom}"
-    );
+    // CBOR: the runtime reads and writes it, with no library (dgtlrift/cddlc#181).
+    assert!(!pom.contains("jackson"), "{pom}");
     assert!(
         pom.contains("<artifactId>junit-jupiter</artifactId>"),
         "{pom}"

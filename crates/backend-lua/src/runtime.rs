@@ -86,6 +86,39 @@ function R.as_array(item, at)
   return item.v
 end
 
+--- Whether a key item is one of a map's named members' keys, by type: text
+--- in `texts`, or an integer in `ints` (dgtlrift/cddlc#181).
+function R.is_named_key(key, texts, ints)
+  local list = key.k == "text" and texts or (key.k == "uint" or key.k == "nint") and ints or nil
+  if list == nil then return false end
+  for _, x in ipairs(list) do
+    if x == key.v then return true end
+  end
+  return false
+end
+
+--- A map's named members, keyed as as_map keys them: only the entries whose
+--- keys are named members' keys by type, so a text "1" isn't the member 1.
+function R.named_members(item, at, texts, ints)
+  if item.k ~= "map" then mismatch(at, "a map", item) end
+  local m = {}
+  for _, p in ipairs(item.v) do
+    local key = p[1]
+    if R.is_named_key(key, texts, ints) then
+      m[key.k == "text" and key.v or string.format("%d", key.v)] = p[2]
+    end
+  end
+  return m
+end
+
+--- An other entry's key, read by `f`: one of another type is a member the
+--- map doesn't have, as in a struct (dgtlrift/cddlc#318).
+function R.other_key(f, value, expected)
+  local ok, key = pcall(f)
+  if not ok then fail(expected, "found " .. R.kind_name(value)) end
+  return key
+end
+
 --- A map item as a table from text key to item.
 function R.as_map(item, at)
   if item.k ~= "map" then mismatch(at, "a map", item) end

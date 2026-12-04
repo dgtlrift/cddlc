@@ -11,8 +11,8 @@ use cddlc_codegen::{
     GeneratedFile, IndentWriter,
 };
 use cddlc_ir::{
-    AliasDef, ArrayDef, Constraint, EnumDef, EnumVariant, FieldDef, IrModule, LiteralValue, MapDef,
-    Occurrence, Primitive, StructDef, TypeDef, TypeRef,
+    AliasDef, ArrayDef, Constraint, EnumDef, EnumVariant, FieldDef, FieldKey, IrModule,
+    LiteralValue, MapDef, Occurrence, Primitive, StructDef, TypeDef, TypeRef,
 };
 
 /// Self-contained streaming CBOR encoder emitted into every generated file.
@@ -129,7 +129,22 @@ impl Backend for NodeJsBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
-        cddlc_codegen::check_rest_keys(module, opts, "Node", false)?;
+        cddlc_codegen::check_rest_keys(module, opts, "Node", true)?;
+        REST_NON_TEXT.with(|set| {
+            *set.borrow_mut() = module
+                .types
+                .values()
+                .filter_map(|d| match d {
+                    TypeDef::Struct(s) => s.rest.as_ref(),
+                    _ => None,
+                })
+                .filter(|r| !cddlc_codegen::rest_keys_are_text(r, module))
+                .filter_map(|r| match &r.key_ty {
+                    TypeRef::Named(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect();
+        });
         NULLABLE_ENUMS.with(|n| {
             *n.borrow_mut() = module
                 .types
@@ -349,6 +364,48 @@ fn is_float(p: &Primitive) -> bool {
     matches!(
         p,
         Primitive::Float | Primitive::Float16 | Primitive::Float32 | Primitive::Float64
+    )
+}
+
+/// Whether a map's other entries have text keys (a JSON-like object), rather
+/// than integers or a choice (dgtlrift/cddlc#181).
+fn rest_text(r: &cddlc_ir::MapRest) -> bool {
+    match &r.key_ty {
+        TypeRef::Primitive(Primitive::Tstr) => true,
+        TypeRef::Primitive(_) => false,
+        TypeRef::Named(n) => !REST_NON_TEXT.with(|set| set.borrow().contains(n.as_str())),
+        _ => false,
+    }
+}
+
+thread_local! {
+    /// Named key types (`label`) of other entries that aren't text, for the
+    /// module being generated (`cddlc_codegen::rest_keys_are_text`).
+    static REST_NON_TEXT: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+}
+
+/// A TypeScript test that `key` is one of the named members' keys, by type:
+/// text `"a"`, or the integer `1` (a number, a bigint, or an enum holding one).
+fn named_key_test(fields: &[cddlc_ir::FieldDef], key: &str) -> String {
+    let texts: Vec<String> = fields
+        .iter()
+        .filter_map(|f| match &f.key {
+            FieldKey::Text(t) => Some(lit(t)),
+            _ => None,
+        })
+        .collect();
+    let ints: Vec<String> = fields
+        .iter()
+        .filter_map(|f| match &f.key {
+            FieldKey::Int(i) => Some(format!("{i}n")),
+            FieldKey::Uint(u) => Some(format!("{u}n")),
+            FieldKey::Text(_) => None,
+        })
+        .collect();
+    format!(
+        "$isKey({key}, [{}], [{}])",
+        texts.join(", "),
+        ints.join(", ")
     )
 }
 
@@ -631,19 +688,32 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
             || module
                 .types
                 .values()
-                .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::has_int_keys(s)));
+                .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::has_int_keys(s)))
+            // Other entries keyed by integers (dgtlrift/cddlc#181).
+            || cddlc_codegen::map_with_non_text_rest(module).is_some();
         if int_keys {
             w.line("]), useMaps: true };");
         } else {
             w.line("]) };");
         }
         w.blank();
+        // Always: $entries reads it (dgtlrift/cddlc#181).
+        w.line(
+            "/** A map's entries with their keys as decoded (`1` and `\"1\"` apart), on the object",
+        );
+        w.line(
+            " *  cddlcObjects makes of it: a map's other entries keyed by integers read them. */",
+        );
+        w.line("const CDDLC_ENTRIES = Symbol(\"cddlc entries\");");
+        w.blank();
         if int_keys {
             w.line("/** A decoded value with each Map an object keyed by its keys' text (`1` is `\"1\"`). */");
             w.line("function cddlcObjects(v: unknown): unknown {");
             w.line("  if (v instanceof Map) {");
             w.line("    const o: Record<string, unknown> = {};");
-            w.line("    for (const [k, x] of v) o[String(k)] = cddlcObjects(x);");
+            w.line("    const entries: [unknown, unknown][] = [];");
+            w.line("    for (const [k, x] of v) { const c = cddlcObjects(x); o[String(k)] = c; entries.push([k, c]); }");
+            w.line("    Object.defineProperty(o, CDDLC_ENTRIES, { value: entries });");
             w.line("    return o;");
             w.line("  }");
             w.line("  if (Array.isArray(v)) return v.map(cddlcObjects);");
@@ -785,8 +855,13 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     // The map's other entries (dgtlrift/cddlc#82).
     if let Some(r) = &s.rest {
         w.line("/** The map's other entries. */");
+        let key = if rest_text(r) {
+            "string".to_owned()
+        } else {
+            ts_typeref(&r.key_ty, opts)
+        };
         w.line(&format!(
-            "readonly {}: ReadonlyMap<string, {}>;",
+            "readonly {}: ReadonlyMap<{key}, {}>;",
             to_snake_case(&r.name),
             ts_typeref(&r.val_ty, opts)
         ));
@@ -1321,8 +1396,18 @@ fn emit_struct_encode_cbor(
             to_snake_case(&r.name)
         ));
         w.indent();
-        w.line(&format!("if ({}.includes(key)) throw new Error(`{iname}: other entry ${{key}} is a named member's key`);", key_list(&named)));
-        w.line("enc.text(key);");
+        if rest_text(r) {
+            w.line(&format!("if ({}.includes(key)) throw new Error(`{iname}: other entry ${{key}} is a named member's key`);", key_list(&named)));
+            w.line("enc.text(key);");
+        } else {
+            // Keys of their own type: integers, or a choice of integers and
+            // text (dgtlrift/cddlc#181).
+            w.line(&format!(
+                "if ({}) throw new Error(`{iname}: other entry ${{String(key)}} is a named member's key`);",
+                named_key_test(&s.fields, "key")
+            ));
+            emit_ts_encode_primitive_or_named(w, &r.key_ty, "key", opts);
+        }
         emit_ts_encode_primitive_or_named(w, &r.val_ty, "value", opts);
         w.dedent();
         w.line("}");
@@ -1472,24 +1557,33 @@ fn emit_struct_decode_cbor(
     }
     w.blank();
 
+    // With other entries keyed by integers, `1` and `"1"` may both be keys: a
+    // named member is read by its key's type (dgtlrift/cddlc#181).
+    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(r));
     for f in &s.fields {
         let prop = to_snake_case(&f.name);
         let local = field_local(&prop);
         let key_text = cddlc_codegen::field_key_json(&f.key);
         let key = key_text.as_str();
         let ty = ts_struct_field_type(f, opts);
+        let get = if typed {
+            match &f.key {
+                FieldKey::Text(t) => format!("$member(m, {})", lit(t)),
+                FieldKey::Int(n) => format!("$member(m, {n}n)"),
+                FieldKey::Uint(n) => format!("$member(m, {n}n)"),
+            }
+        } else {
+            format!("m[{key:?}]")
+        };
         match &f.occurrence {
             Occurrence::Optional => {
                 w.line(&format!(
-                    "const {local}: {ty} | undefined = m[{key:?}] {}",
+                    "const {local}: {ty} | undefined = {get} {}",
                     optional_present(&f.ty)
                 ));
                 w.indent();
                 let f_at = at_key("at", &f.key);
-                let conv = pin_bool_literal(
-                    f,
-                    ts_convert_expr(&f.ty, &format!("m[{:?}]", key), &f_at, opts),
-                );
+                let conv = pin_bool_literal(f, ts_convert_expr(&f.ty, &get, &f_at, opts));
                 w.line(&format!("? {conv}"));
                 w.line(": undefined;");
                 w.dedent();
@@ -1508,15 +1602,11 @@ fn emit_struct_decode_cbor(
                     "== null"
                 };
                 w.line(&format!(
-                    "if (m[{:?}] {missing}) throw new DecodeError(at, {}, $diag(m));",
-                    key,
+                    "if ({get} {missing}) throw new DecodeError(at, {}, $diag(m));",
                     lit(&format!("member '{key}' ({iname})"))
                 ));
                 let f_at = at_key("at", &f.key);
-                let conv = pin_bool_literal(
-                    f,
-                    ts_convert_expr(&f.ty, &format!("m[{:?}]", key), &f_at, opts),
-                );
+                let conv = pin_bool_literal(f, ts_convert_expr(&f.ty, &get, &f_at, opts));
                 w.line(&format!("const {local}: {ty} = {conv};"));
                 emit_ts_validation(w, &f.constraints, &local, key, false, Some(&f_at));
             }
@@ -1531,10 +1621,22 @@ fn emit_struct_decode_cbor(
             .map(|f| format!("{:?}", cddlc_codegen::field_key_json(&f.key)))
             .collect();
         let val = ts_convert_expr(&r.val_ty, "value", "at + $seg(key)", opts);
-        w.line(&format!(
-            "const rest = new Map(Object.entries(m).filter(([key]) => !{}.includes(key)).map(([key, value]) => [key, {val}] as const));",
-            key_list(&named)
-        ));
+        if rest_text(r) {
+            w.line(&format!(
+                "const rest = new Map(Object.entries(m).filter(([key]) => !{}.includes(key)).map(([key, value]) => [key, {val}] as const));",
+                key_list(&named)
+            ));
+        } else {
+            // The keys as decoded, each read as its type; one of another type
+            // is a member the type doesn't have, as in a struct
+            // (dgtlrift/cddlc#181, #318).
+            let key = ts_convert_expr(&r.key_ty, "key", "at + $seg(key)", opts);
+            w.line(&format!(
+                "const rest = new Map($entries(m).filter(([key]) => !({})).map(([key, value]) => [$otherKey(() => {key}, value, at + $seg(key), {}), {val}] as const));",
+                named_key_test(&s.fields, "key"),
+                lit(&format!("no other members ({iname})"))
+            ));
+        }
     }
     w.line("return {");
     w.indent();
@@ -1679,6 +1781,40 @@ function $choice(v: unknown, at: string, choice: string, alts: [string, () => un
     }
   }
   throw new DecodeError(at, `one of ${choice}`, $diag(v), false, attempts);
+}
+
+/** Whether `key` is one of a map's named members' keys: text, or an integer
+ *  (a number or bigint), or an enum value (`{ kind, value }`) holding one. */
+function $isKey(key: unknown, texts: string[], ints: bigint[]): boolean {
+  const k = typeof key === "object" && key !== null && "value" in key ? (key as { value: unknown }).value : key;
+  if (typeof k === "string") return texts.includes(k);
+  if (typeof k === "number" || typeof k === "bigint") return Number.isInteger(Number(k)) && ints.includes(BigInt(k));
+  return false;
+}
+
+/** A named member's value, found by its key's type: text, or an integer. */
+function $member(m: Record<string, unknown>, key: string | bigint): unknown {
+  for (const [k, v] of $entries(m)) {
+    if (typeof key === "string" ? k === key : (typeof k === "bigint" || (typeof k === "number" && Number.isInteger(k))) && BigInt(k) === key) return v;
+  }
+  return undefined;
+}
+
+/** A decoded map's entries with their keys as decoded (cddlcObjects keeps them). */
+function $entries(m: Record<string, unknown>): [unknown, unknown][] {
+  const kept = (m as { [k: symbol]: unknown })[CDDLC_ENTRIES];
+  return Array.isArray(kept) ? (kept as [unknown, unknown][]) : Object.entries(m);
+}
+
+/** An other entry's key: one of another type is a member the type doesn't
+ *  have, reported as a struct's unknown member is (dgtlrift/cddlc#318). */
+function $otherKey<T>(read: () => T, value: unknown, at: string, expected: string): T {
+  try {
+    return read();
+  } catch (e) {
+    if (e instanceof DecodeError) throw new DecodeError(at, expected, $diag(value));
+    throw e;
+  }
 }
 
 /** A repeated group's members, read as one record: an error at `at[base][m]`
@@ -3409,7 +3545,20 @@ fn ts_rest_value(
                 explicit,
                 depth + 1,
             );
-            format!("{prop}: new Map([['other-key', {v}]])")
+            let key = if rest_text(r) {
+                "'other-key'".to_owned()
+            } else {
+                // A key of its own type (dgtlrift/cddlc#181).
+                ts_test_value(
+                    &r.key_ty,
+                    &Occurrence::Required,
+                    module,
+                    opts,
+                    explicit,
+                    depth + 1,
+                )
+            };
+            format!("{prop}: new Map([[{key}, {v}]])")
         } else {
             format!("{prop}: new Map()")
         },

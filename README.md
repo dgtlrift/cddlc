@@ -65,7 +65,7 @@ Every crate is in this repository under `crates/`. Until 1.1.0 each was a submod
 | [`backend-python`](crates/backend-python) | Python 3 dataclasses + cbor2 / json |
 | [`backend-dart`](crates/backend-dart) | Dart 3 / Flutter + cbor ^6 (CBOR) or `dart:convert` (JSON) |
 | [`backend-go`](crates/backend-go) | Go 1.21+ + fxamacker/cbor (CBOR) or `encoding/json` (JSON) |
-| [`backend-java`](crates/backend-java) | Java 17 records + Jackson; Jakarta EE adds Bean Validation, and JSON-P / JSON-B for JSON |
+| [`backend-java`](crates/backend-java) | Java 17 records; CBOR with no library, JSON with Jackson; Jakarta EE adds Bean Validation, and JSON-P / JSON-B for JSON |
 | [`backend-lua`](crates/backend-lua) | Lua 5.3+ with an embedded pure-Lua CBOR / JSON codec (no dependencies) |
 | [`backend-php`](crates/backend-php) | PHP 8.1+ Composer package with its own CBOR / JSON codec (no dependencies) and PHPUnit tests |
 | [`backend-schema`](crates/backend-schema) | The JSON side of a schema as a JSON Schema (draft 2020-12) file, or as Zod schemas for TypeScript |
@@ -555,8 +555,11 @@ The other entries' keys can also be integers, or a choice of integers and text, 
 header maps (`header_map = { Generic_Headers, * label => values }`, `label = int / tstr`,
 RFC 9052). An inline choice (`* (int / tstr) => any`, RFC 9203) becomes an enum of its own,
 `<rule>-key`. These keys are CBOR only: JSON objects have text keys, so JSON output refuses
-such a map with an error. In CBOR, Rust, C, C++, C#, Python and Go hold them, keyed by the key
-type; TypeScript, Java, Lua, Dart and PHP refuse them for now (#181).
+such a map with an error. In CBOR every language holds them (#181), and a named member's key
+is told apart from an other entry's by type, so `1` and `"1"` can both be keys:
+- **Rust, C, C++, C#, Python, Go, Java and Dart:** a map keyed by the key type (`Map<Label, Values>` in Java and Dart).
+- **TypeScript:** a `ReadonlyMap` keyed by the key type. An enum key (`{ kind, value }`) is an object, which a `Map` compares by identity.
+- **PHP and Lua:** a list of `[key, value]` pairs, as PHP arrays and Lua tables can't key by such a value.
 
 ---
 
@@ -802,7 +805,7 @@ and the test fails when one starts working, so the list stays current.
   more than one member with a computed key, are rejected with an "unsupported" error (#136).
   A key that is a rule or computation giving one literal (`iodef-version => text` with
   `iodef-version = 1`, `(X .plus 1) => int`) is that literal, not a computed key.
-  Integer keys there are CBOR only, in Rust, C, C++, C#, Python and Go (#181).
+  Integer keys there are CBOR only (#136, #181).
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
