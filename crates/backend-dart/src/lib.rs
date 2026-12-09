@@ -2231,8 +2231,10 @@ fn cbor_to_expr_tagged(
             Primitive::Null => format!("CborNull({t_only})"),
             Primitive::Uint | Primitive::Int => format!("CborSmallInt({field}{t})"),
             // package:cbor writes the shortest lossless width unless told; the
-            // other backends write float16/float32 at 4 bytes and float64 at 8.
-            Primitive::Float16 | Primitive::Float32 => {
+            // other backends write float16 at 2 bytes (dgtlrift/cddlc#347),
+            // float32 at 4 and float64 at 8.
+            Primitive::Float16 => format!("(CborFloat({field}{t})..halfPrecision())"),
+            Primitive::Float32 => {
                 format!("(CborFloat((Float32List(1)..[0] = {field})[0]{t})..floatPrecision())")
             }
             Primitive::Float64 | Primitive::Float => {
