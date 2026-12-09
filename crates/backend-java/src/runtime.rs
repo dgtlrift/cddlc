@@ -73,14 +73,177 @@ public final class Cddl {
     /** A choice of primitive types: the first alternative that reads {@code raw}. */
     @SafeVarargs
     public static Object choice(Object raw, String at, java.util.function.Function<Object, Object>... alts) {
+        List<String> attempts = new ArrayList<>();
         for (java.util.function.Function<Object, Object> alt : alts) {
             try {
                 return alt.apply(raw);
             } catch (IllegalArgumentException e) {
-                // try the next alternative
+                attempts.add(e.getMessage()); // and try the next alternative
             }
         }
-        throw invalid(at, "no alternative of the choice matches");
+        DecodeError e = new DecodeError("one of " + at + "'s alternatives", diag(raw));
+        e.attempts = attempts;
+        throw e;
+    }
+
+    // ── Decode errors that say where and why (dgtlrift/cddlc#164) ──────────────
+
+    /**
+     * A decode error: the path from the root to the item that failed
+     * ({@code $.readings[1].value}), its byte offset when known, the item found
+     * (diagnostic notation) and what was expected. A constraint error is a value
+     * of the right type that the schema doesn't allow.
+     */
+    public static final class DecodeError extends IllegalArgumentException {
+        /** From the root: {@code .name}, {@code [1]}, {@code ["a b"]} steps. */
+        public String path = "$";
+        /** The byte offset of the item at {@link #path}, if known. */
+        public Integer offset;
+        public String found;
+        public final String expected;
+        public boolean constraint;
+        public List<String> attempts = new ArrayList<>();
+
+        public DecodeError(String expected, String found) {
+            super(expected);
+            this.expected = expected;
+            this.found = found;
+        }
+
+        @Override
+        public String getMessage() {
+            return path + ": expected " + expected + (found == null ? "" : ", found " + found);
+        }
+    }
+
+    /** Runs {@code f} a step below where the decoder is: an error in it is at {@code step}. */
+    public static <T> T step(String step, java.util.function.Supplier<T> f) {
+        try {
+            return f.get();
+        } catch (DecodeError e) {
+            e.path = "$" + step + e.path.substring(1);
+            throw e;
+        }
+    }
+
+    /** A repeated group's members, read as one record: an error at its member
+     *  {@code [m]} is at {@code [base + m]}, the member's index in the array. */
+    public static <T> T inGroup(int base, java.util.function.Supplier<T> f) {
+        try {
+            return f.get();
+        } catch (DecodeError e) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("^\\$\\[([0-9]+)\\]").matcher(e.path);
+            e.path = m.find()
+                ? "$[" + (base + Integer.parseInt(m.group(1))) + "]" + e.path.substring(m.end())
+                : "$[" + base + "]" + e.path.substring(1);
+            throw e;
+        }
+    }
+
+    /** A constraint the value breaks, at the member {@code step}. */
+    public static DecodeError violated(String step, String message, Object value) {
+        DecodeError e = new DecodeError(message, diag(value));
+        e.path = "$" + step;
+        e.constraint = true;
+        return e;
+    }
+
+    /** An other entry's key, read by {@code read}: one of another type is a member
+     *  the map doesn't have, as in a struct (dgtlrift/cddlc#318). */
+    public static <T> T otherKey(java.util.function.Supplier<T> read, Object value, String expected) {
+        try {
+            return read.get();
+        } catch (IllegalArgumentException e) {
+            throw new DecodeError(expected, diag(value));
+        }
+    }
+
+    /** A map member's key as a step: {@code .name}, {@code ["a b"]}, or {@code [1]}. */
+    public static String seg(Object key) {
+        if (key instanceof String s) {
+            if (s.matches("[A-Za-z_][A-Za-z0-9_-]*")) return "." + s;
+            StringBuilder b = new StringBuilder("[\"");
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                switch (c) {
+                    case '"': b.append("\\\""); break;
+                    case '\\': b.append("\\\\"); break;
+                    case '\n': b.append("\\n"); break;
+                    case '\r': b.append("\\r"); break;
+                    case '\t': b.append("\\t"); break;
+                    case '\b': b.append("\\b"); break;
+                    case '\f': b.append("\\f"); break;
+                    default:
+                        if (c < 0x20) b.append(String.format("\\u%04x", (int) c));
+                        else b.append(c);
+                }
+            }
+            return b.append("\"]").toString();
+        }
+        return "[" + key + "]";
+    }
+
+    /** Whether a raw map key is one of a map's named members' keys, by type:
+     *  text, or an integer (dgtlrift/cddlc#181). */
+    public static boolean isNamedKey(Object k, List<String> texts, List<Long> ints) {
+        if (k instanceof String s) return texts.contains(s);
+        if (k instanceof Long l) return ints.contains(l);
+        if (k instanceof BigInteger b) return b.bitLength() < 64 && ints.contains(b.longValue());
+        return false;
+    }
+
+    /** A map has only its named members: the first other key is an error there. */
+    public static void onlyNamed(Object raw, String type, List<String> texts, List<Long> ints) {
+        if (!(raw instanceof Map<?, ?> in)) return;
+        for (Map.Entry<?, ?> e : in.entrySet()) {
+            if (!isNamedKey(e.getKey(), texts, ints)) {
+                DecodeError d = new DecodeError("no other members (" + type + ")", diag(e.getValue()));
+                d.path = "$" + seg(e.getKey());
+                throw d;
+            }
+        }
+    }
+
+    /** An item in short diagnostic notation, as every language's report writes it:
+     *  {@code 1}, {@code "x"}, {@code h'0102'}, {@code array(2)}, {@code 1("x")}. */
+    public static String diag(Object v) {
+        if (v == null) return "null";
+        if (v instanceof Boolean b) return b.toString();
+        if (v instanceof Long || v instanceof BigInteger || v instanceof Integer) return v.toString();
+        if (v instanceof Double d) return floatText(d);
+        if (v instanceof Float f) return floatText(f);
+        if (v instanceof String s) {
+            int n = s.codePointCount(0, s.length());
+            String q = n > 32 ? s.substring(0, s.offsetByCodePoints(0, 32)) : s;
+            return "\"" + q.replace("\\", "\\\\").replace("\"", "\\\"") + (n > 32 ? "..." : "") + "\"";
+        }
+        if (v instanceof byte[] b) {
+            StringBuilder h = new StringBuilder("h'");
+            for (int i = 0; i < Math.min(b.length, 16); i++) h.append(String.format("%02x", b[i] & 0xff));
+            return h.append(b.length > 16 ? "...'" : "'").toString();
+        }
+        if (v instanceof List<?> l) return "array(" + l.size() + ")";
+        if (v instanceof Map<?, ?> m) return "map(" + m.size() + ")";
+        if (v instanceof Tagged t) return Long.toUnsignedString(t.tag()) + "(" + diag(t.value()) + ")";
+        return String.valueOf(v);
+    }
+
+    /** A float as Python writes it ({@code 1.5}, {@code 0.0}, {@code 1e+16}), so every
+     *  language's report agrees. */
+    public static String floatText(double f) {
+        if (Double.isNaN(f)) return "nan";
+        if (Double.isInfinite(f)) return f > 0 ? "inf" : "-inf";
+        if (f == 0) return 1 / f < 0 ? "-0.0" : "0.0";
+        java.math.BigDecimal b = new java.math.BigDecimal(Double.toString(Math.abs(f))).stripTrailingZeros();
+        String digits = b.unscaledValue().toString();
+        int exp = digits.length() - 1 - b.scale();
+        String sign = f < 0 ? "-" : "";
+        if (exp >= -4 && exp < 16) {
+            String plain = b.toPlainString();
+            return sign + (plain.contains(".") ? plain : plain + ".0");
+        }
+        String mant = digits.length() == 1 ? digits : digits.charAt(0) + "." + digits.substring(1);
+        return sign + mant + "e" + (exp < 0 ? "-" : "+") + String.format("%02d", Math.abs(exp));
     }
 
     /** A choice's value in the value model, keeping a float's width and a byte string's encoding. */
@@ -95,7 +258,7 @@ public final class Cddl {
     }
 
     public static IllegalArgumentException mismatch(String at, String want, Object v) {
-        return invalid(at, "expected " + want + ", got " + kindName(v));
+        return new DecodeError(want, diag(v));
     }
 
     static String kindName(Object v) {
@@ -179,7 +342,14 @@ public final class Cddl {
 
     /** A required member's raw value. */
     public static Object required(Map<String, Object> m, String key, String at) {
-        if (!m.containsKey(key)) throw invalid(at, "missing member \"" + key + "\"");
+        if (!m.containsKey(key)) throw new DecodeError("member '" + key + "' (" + at + ")", diag(m));
+        return m.get(key);
+    }
+
+    /** A required member's raw value, from a map's named members ({@link #namedMembers}):
+     *  missing, the error's item is the whole map. */
+    public static Object required(Map<String, Object> m, String key, String at, Object whole) {
+        if (!m.containsKey(key)) throw new DecodeError("member '" + key + "' (" + at + ")", diag(whole));
         return m.get(key);
     }
 
@@ -187,7 +357,7 @@ public final class Cddl {
     public static boolean present(Map<String, Object> m, String key) { return m.get(key) != null; }
 
     public static IllegalArgumentException noVariant(String at, Object v) {
-        return invalid(at, "no variant matches " + kindName(v));
+        return new DecodeError("one of " + at + "'s alternatives", diag(v));
     }
 
     /** CDDL {@code .size} on text counts UTF-8 bytes. */
@@ -230,15 +400,6 @@ pub const CBOR_JACKSON: &str = r#"
 
     public static Object tag(long tag, Object v) { return new Tagged(tag, v); }
 
-    /** Whether a raw map key is one of a map's named members' keys, by type:
-     *  text, or an integer (dgtlrift/cddlc#181). */
-    public static boolean isNamedKey(Object k, List<String> texts, List<Long> ints) {
-        if (k instanceof String s) return texts.contains(s);
-        if (k instanceof Long l) return ints.contains(l);
-        if (k instanceof BigInteger b) return b.bitLength() < 64 && ints.contains(b.longValue());
-        return false;
-    }
-
     /** A decoded map as it was read: its keys with their types. */
     public static Map<?, ?> asRawMap(Object v, String at) {
         if (v instanceof Map<?, ?> in) return in;
@@ -267,7 +428,7 @@ pub const CBOR_JACKSON: &str = r#"
                 return java.util.Arrays.copyOfRange(raw, m.signum() == 0 ? raw.length : skip, raw.length);
             }
         }
-        throw invalid(at, "expected CBOR tag " + tag);
+        throw new DecodeError("tag " + tag, diag(v));
     }
 
     /**
@@ -379,6 +540,107 @@ pub const CBOR_JACKSON: &str = r#"
         return v;
     }
 
+    /**
+     * Decodes {@code data} as a type with {@code read} (its {@code fromRaw}): a
+     * failure is a {@link DecodeError} with the byte offset of the item at its
+     * path (dgtlrift/cddlc#164).
+     */
+    public static <T> T decodeAs(byte[] data, java.util.function.Function<Object, T> read) {
+        Object raw;
+        try {
+            raw = decode(data);
+        } catch (DecodeError e) {
+            throw e;
+        } catch (IllegalArgumentException e) {
+            throw new DecodeError("well-formed CBOR", e.getMessage());
+        }
+        try {
+            return read.apply(raw);
+        } catch (DecodeError e) {
+            e.offset = offsetAt(data, e.path);
+            throw e;
+        }
+    }
+
+    /** The byte offset of the item a path names ({@code $.a[1]["b c"]}), its tags
+     *  included: in a map, {@code .name} and {@code ["x"]} are text keys and
+     *  {@code [1]} an integer key; in an array, {@code [1]} is an index. */
+    static Integer offsetAt(byte[] data, String path) {
+        Reader r = new Reader(data);
+        int i = 1;
+        try {
+            while (i < path.length()) {
+                int at = r.pos;
+                while ((data[r.pos] & 0xff) >> 5 == 6) r.arg(r.u8() & 0x1f);
+                int b = data[r.pos] & 0xff;
+                Object want;
+                if (path.charAt(i) == '.') {
+                    int j = i + 1;
+                    while (j < path.length() && path.charAt(j) != '.' && path.charAt(j) != '[') j++;
+                    want = path.substring(i + 1, j);
+                    i = j;
+                } else if (path.startsWith("[\"", i)) {
+                    int j = i + 2;
+                    StringBuilder t = new StringBuilder();
+                    while (path.charAt(j) != '"') {
+                        char c = path.charAt(j);
+                        if (c == '\\') {
+                            char e = path.charAt(++j);
+                            switch (e) {
+                                case 'n': t.append('\n'); break;
+                                case 'r': t.append('\r'); break;
+                                case 't': t.append('\t'); break;
+                                case 'b': t.append('\b'); break;
+                                case 'f': t.append('\f'); break;
+                                case 'u': t.append((char) Integer.parseInt(path.substring(j + 1, j + 5), 16)); j += 4; break;
+                                default: t.append(e);
+                            }
+                        } else {
+                            t.append(c);
+                        }
+                        j++;
+                    }
+                    want = t.toString();
+                    i = j + 2;
+                } else if (path.charAt(i) == '[') {
+                    int j = path.indexOf(']', i);
+                    want = Long.parseLong(path.substring(i + 1, j));
+                    i = j + 1;
+                } else {
+                    return null;
+                }
+                int major = b >> 5;
+                r.u8();
+                long n = r.arg(b & 0x1f);
+                boolean open = r.indefinite();
+                if (major == 4 && want instanceof Long k) {
+                    if (!open && k >= n) return null;
+                    for (long e = 0; e < k; e++) {
+                        if (open && (data[r.pos] & 0xff) == 0xff) return null;
+                        r.value(0);
+                    }
+                    if (open && (data[r.pos] & 0xff) == 0xff) return null;
+                } else if (major == 5) {
+                    boolean hit = false;
+                    for (long e = 0; open ? (data[r.pos] & 0xff) != 0xff : e < n; e++) {
+                        Object key = r.value(0);
+                        boolean same = want instanceof String w ? w.equals(key)
+                            : (key instanceof Long || key instanceof BigInteger) && new BigInteger(key.toString()).equals(BigInteger.valueOf((Long) want));
+                        if (same) { hit = true; break; }
+                        r.value(0);
+                    }
+                    if (!hit) return null;
+                } else {
+                    return null;
+                }
+                if (i >= path.length()) return r.pos;
+            }
+            return 0;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
     /** Reads well-formed CBOR (RFC 8949) from one buffer. */
     static final class Reader {
         private static final Object BREAK = new Object();
@@ -387,6 +649,8 @@ pub const CBOR_JACKSON: &str = r#"
         private boolean indefinite;
 
         Reader(byte[] d) { this.d = d; }
+
+        boolean indefinite() { return indefinite; }
 
         static IllegalArgumentException bad(String why) {
             return new IllegalArgumentException("invalid CBOR: " + why);
@@ -611,6 +875,21 @@ const JSON_JACKSON_CODEC: &str = r#"
         }
     }
 
+
+    /** Decodes {@code data} as a type with {@code read} (its {@code fromRaw}): a
+     *  failure is a {@link DecodeError} at its path (dgtlrift/cddlc#164). */
+    public static <T> T decodeAs(byte[] data, java.util.function.Function<Object, T> read) {
+        Object raw;
+        try {
+            raw = decode(data);
+        } catch (DecodeError e) {
+            throw e;
+        } catch (IllegalArgumentException e) {
+            throw new DecodeError("well-formed JSON", e.getMessage());
+        }
+        return read.apply(raw);
+    }
+
     public static Object decode(byte[] data) {
         try (JsonParser p = FACTORY.createParser(data)) {
             if (p.nextToken() == null) throw new IllegalArgumentException("empty input");
@@ -683,6 +962,21 @@ const JSON_JSONP_CODEC: &str = r#"
             w.write(toJson(raw));
         }
         return out.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+
+    /** Decodes {@code data} as a type with {@code read} (its {@code fromRaw}): a
+     *  failure is a {@link DecodeError} at its path (dgtlrift/cddlc#164). */
+    public static <T> T decodeAs(byte[] data, java.util.function.Function<Object, T> read) {
+        Object raw;
+        try {
+            raw = decode(data);
+        } catch (DecodeError e) {
+            throw e;
+        } catch (IllegalArgumentException e) {
+            throw new DecodeError("well-formed JSON", e.getMessage());
+        }
+        return read.apply(raw);
     }
 
     public static Object decode(byte[] data) {

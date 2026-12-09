@@ -97,7 +97,7 @@ integer key in a map or an index in an array:
 }
 ```
 
-The C++, C#, Python, PHP, Go and Node.js apps give every field (dgtlrift/cddlc#164),
+The C++, C#, Python, PHP, Go, Node.js and Java apps give every field (dgtlrift/cddlc#164),
 and for the same input they agree on the path, offset and item found:
 `scripts/decode-errors.py` checks it (below). A quoted key in a path is a JSON string:
 `"`, `\` and control characters escaped, every other character as itself
@@ -150,12 +150,14 @@ The apps report what each language's generated library gives (dgtlrift/cddlc#164
 | PHP | `T::decode($data)` | throws `Runtime\CddlException` (a `RuntimeException`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 | Go | `DecodeT(data)` | returns a `*DecodeError`: `Path`, `Offset` (`HasOffset`), `Found`, `Expected`, `Constraint`, `Attempts` |
 | Node.js | `decodeT(data)` | throws `DecodeError` (an `Error`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
+| Java | `T.decode(data)` | throws `Cddl.DecodeError` (an `IllegalArgumentException`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 
 Each language's README has the details. In C++, `CDDLC_NO_DECODE_ERRORS` leaves the
 path out, for targets without `thread_local` storage. In Go, the error is relative
 to each item as it's decoded, and the item it's in adds its step on the way out
-(`within`); `DecodeT` finds the offset. The Java app gives `error.message`, the
-message its decoder gives; Java's decoder doesn't give a path yet. Node.js's JSON
+(`within`); `DecodeT` finds the offset. Java works the same way: each member, item
+and entry is read inside `Cddl.step`, which adds its step, and `T.decode` finds the
+offset (`Cddl.decodeAs`). Node.js's JSON
 decoder doesn't either: its errors name the member, as before.
 
 ## The matrix

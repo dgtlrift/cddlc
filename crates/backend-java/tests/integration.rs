@@ -120,11 +120,11 @@ fn test_struct_is_a_record_with_checked_members() {
         r.contains("if (this.raw == null) throw Cddl.invalid(\"Reading.raw\", \"missing\");"),
         "{r}"
     );
-    assert!(r.contains("if (this.unit != null) {\n            if (!(Cddl.utf8Length(this.unit) == 4)) throw Cddl.invalid(\"Reading.unit\", \"length must be 4\");"), "{r}");
+    assert!(r.contains("if (this.unit != null) {\n            if (!(Cddl.utf8Length(this.unit) == 4)) throw Cddl.violated(\".unit\", \"length must be 4\", this.unit);"), "{r}");
     // Members in schema order; an absent optional member is left out.
     assert!(r.contains("m.put(\"sensor-id\", Cddl.uint(this.sensorId));\n        m.put(\"value\", Cddl.f32(this.value));\n        if (this.unit != null) m.put(\"unit\", this.unit);\n        m.put(\"raw\", Cddl.bytes(this.raw));"), "{r}");
-    assert!(r.contains("long f_sensorId = Cddl.asUint(Cddl.required(m, \"sensor-id\", \"Reading\"), \"Reading.sensor-id\");"), "{r}");
-    assert!(r.contains("String f_unit = Cddl.present(m, \"unit\") ? Cddl.asText(m.get(\"unit\"), \"Reading.unit\") : null;"), "{r}");
+    assert!(r.contains("Object r_f_sensorId = Cddl.required(m, \"sensor-id\", \"Reading\");\n        long f_sensorId = Cddl.step(\".sensor-id\", () -> Cddl.asUint(r_f_sensorId, \"Reading.sensor-id\"));"), "{r}");
+    assert!(r.contains("String f_unit = Cddl.present(m, \"unit\") ? Cddl.step(\".unit\", () -> Cddl.asText(m.get(\"unit\"), \"Reading.unit\")) : null;"), "{r}");
     // byte[] members compare by content.
     assert!(
         r.contains("return o instanceof Reading that && Cddl.eq(this.sensorId, that.sensorId)"),
