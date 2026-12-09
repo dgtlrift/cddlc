@@ -68,7 +68,7 @@ def breakages(node, path=()):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="python,go,cpp,csharp,php,nodejs,java,rust")
+    p.add_argument("--langs", default="python,go,cpp,csharp,php,nodejs,java,rust,c")
     p.add_argument("--seeds", type=int, default=3)
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(HERE.parent / "target" / "debug" / "cddlc"))
