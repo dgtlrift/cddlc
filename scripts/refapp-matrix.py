@@ -173,6 +173,14 @@ def build(lang, schema, work, cddlc, python, include_dirs=()):
                 raise SystemExit(f"java: {' '.join(step)} failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
         cp = (pkg / "cp.txt").read_text().strip()
         return ["java", "-cp", f"{pkg / 'target' / 'classes'}{os.pathsep}{cp}", f"{package}.RefApp"], None
+    if lang == "rust":
+        # A binary in the generated crate (dgtlrift/cddlc#164).
+        (pkg / "src" / "bin").mkdir(parents=True, exist_ok=True)
+        shutil.copy(app / "refapp.rs", pkg / "src" / "bin" / "refapp.rs")
+        r = run(["cargo", "build", "-q", "--bin", "refapp"], cwd=pkg)
+        if r.returncode:
+            raise SystemExit(f"rust: cargo build failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
+        return [str(pkg / "target" / "debug" / "refapp")], None
     raise SystemExit(f"no reference application for {lang}")
 
 
@@ -228,7 +236,7 @@ def classify(report, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs,rust")
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))
