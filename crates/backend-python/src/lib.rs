@@ -590,6 +590,14 @@ fn untag_raw(
 
 /// Raises `DecodeError` unless `expr` meets each constraint; `at` is the
 /// path's expression.
+/// Whether [`emit_constraint_checks`] writes anything for `constraints`: a
+/// guard with nothing under it isn't Python (dgtlrift/cddlc#343).
+fn has_checks(constraints: &[Constraint]) -> bool {
+    constraints
+        .iter()
+        .any(|c| py_constraint_check(c, "v").is_some())
+}
+
 fn emit_constraint_checks(w: &mut IndentWriter, constraints: &[Constraint], expr: &str, at: &str) {
     for c in constraints {
         if let Some(check) = py_constraint_check(c, expr) {
@@ -789,7 +797,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
                 w.line(&format!(
                     "{local} = {conv} if raw.get({key}) is not None else None"
                 ));
-                if !f.constraints.is_empty() {
+                if has_checks(&f.constraints) {
                     w.line(&format!("if {local} is not None:"));
                     w.indent();
                     emit_constraint_checks(w, &f.constraints, &local, &at);
@@ -951,7 +959,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
             w.line(&format!("{local} = {present} and {conv} is None"));
         } else {
             w.line(&format!("{local} = {conv} if {present} else None"));
-            if !f.constraints.is_empty() {
+            if has_checks(&f.constraints) {
                 w.line(&format!("if {local} is not None:"));
                 w.indent();
                 emit_constraint_checks(w, &f.constraints, &local, &at);
@@ -1090,7 +1098,7 @@ fn emit_record_raw_repeated(
             w.line(&format!(
                 "{local} = [{conv} for _j, item in enumerate(raw[{i}:{i} + reps])]"
             ));
-            if !f.constraints.is_empty() {
+            if has_checks(&f.constraints) {
                 w.line(&format!("for _j, item in enumerate({local}):"));
                 w.indent();
                 emit_constraint_checks(w, &f.constraints, "item", &at);
@@ -1660,6 +1668,20 @@ fn py_constraint_check(c: &Constraint, expr: &str) -> Option<String> {
             max.map(|v| v as i128),
             *inclusive,
         ),
+        // A float's range (dgtlrift/cddlc#343).
+        Constraint::ValueRangeF64 {
+            min,
+            max,
+            inclusive,
+        } => {
+            let le = if *inclusive { "<=" } else { "<" };
+            match (min.map(py_float), max.map(py_float)) {
+                (Some(lo), Some(hi)) => Some(format!("{lo} <= {expr} {le} {hi}")),
+                (Some(lo), None) => Some(format!("{expr} >= {lo}")),
+                (None, Some(hi)) => Some(format!("{expr} {le} {hi}")),
+                (None, None) => None,
+            }
+        }
         Constraint::Eq(v) => Some(format!("{expr} == {}", py_literal(v))),
         Constraint::Ne(v) => Some(format!("{expr} != {}", py_literal(v))),
         Constraint::Regexp { hook: Some(h), .. } => Some(format!("{h}({expr})")),
@@ -1672,6 +1694,22 @@ fn py_constraint_check(c: &Constraint, expr: &str) -> Option<String> {
                 .collect::<String>()
         )),
         _ => None,
+    }
+}
+
+/// A float as a Python expression.
+fn py_float(f: f64) -> String {
+    if f.is_nan() {
+        "float('nan')".into()
+    } else if f.is_infinite() {
+        if f > 0.0 {
+            "float('inf')"
+        } else {
+            "float('-inf')"
+        }
+        .into()
+    } else {
+        format!("{f:?}")
     }
 }
 
@@ -1719,6 +1757,11 @@ fn py_constraint_description(c: &Constraint) -> String {
             inclusive,
         } => bounds_description("value", *min, *max, *inclusive),
         Constraint::ValueRangeUint {
+            min,
+            max,
+            inclusive,
+        } => bounds_description("value", *min, *max, *inclusive),
+        Constraint::ValueRangeF64 {
             min,
             max,
             inclusive,
@@ -2767,6 +2810,16 @@ fn py_value(
             ) => return format!("b\"\\x00\" * {n}"),
             (Constraint::ValueRangeInt { min: Some(lo), .. }, _) => return lo.to_string(),
             (Constraint::ValueRangeUint { min: Some(lo), .. }, _) => return lo.to_string(),
+            // A float in its range (dgtlrift/cddlc#343).
+            (Constraint::ValueRangeF64 { min: Some(lo), .. }, _) => return py_float(*lo),
+            (
+                Constraint::ValueRangeF64 {
+                    min: None,
+                    max: Some(hi),
+                    inclusive,
+                },
+                _,
+            ) => return py_float(if *inclusive { *hi } else { hi - 1.0 }),
             // `.bits`: every allowed bit set (dgtlrift/cddlc#107).
             (Constraint::Bits(b), TypeRef::Primitive(Primitive::Uint)) => {
                 return format!("{:#x}", cddlc_codegen::bits_mask_u64(b))
