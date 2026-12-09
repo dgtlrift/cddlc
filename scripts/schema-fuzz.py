@@ -2,7 +2,7 @@
 """Random round-trip testing against any CDDL schema (dgtlrift/cddlc#281).
 
     scripts/schema-fuzz.py --cddl /path/outside/repo/product.cddl
-        [--include-dir DIR] [--langs cpp,csharp,python,php,go,java,nodejs] [--types T1,T2]
+        [--include-dir DIR] [--langs cpp,csharp,python,php,go,java,java-ee,nodejs,...] [--types T1,T2]
         [--seed N] [--count N] [--work DIR] [--redact]
 
 The schema can be anywhere, including a proprietary one kept outside this
@@ -486,7 +486,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--cddl", type=Path, required=True)
     p.add_argument("--include-dir", type=Path, action="append", default=[])
-    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs,rust,c,lua,dart")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,java-ee,nodejs,rust,c,lua,dart")
     p.add_argument("--types", default="")
     p.add_argument("--seed", type=int, default=None, help="first seed (default: a random one, printed)")
     p.add_argument("--count", type=int, default=50, help="values per type")
@@ -541,7 +541,8 @@ def main():
             msg = str(e)
             cls = "generate" if "generate failed" in msg else "build"
             finding(cls, language=lang, message=msg[-4000:],
-                    replay=f"{a.cddlc} generate {schema} -l {lang} --interop --interop-langs {lang} -o OUT")
+                    replay=f"{a.cddlc} generate {schema} -l {rm.base_lang(lang)} --interop "
+                           f"--interop-langs {rm.base_lang(lang)} {' '.join(rm.VARIANTS.get(lang, ('', []))[1])} -o OUT")
     if not apps:
         return write_reports(work, a, schema, seed, findings, stats)
 
