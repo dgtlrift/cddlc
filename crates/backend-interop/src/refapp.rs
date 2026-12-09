@@ -1603,6 +1603,171 @@ fn main() {
 }
 "##;
 
+// ── Lua ───────────────────────────────────────────────────────────────────────
+
+/// The Lua application: `<dir>/lua/refapp.lua`, run with the generated
+/// module on `LUA_PATH` (`LUA_PATH="src/?.lua;;" lua refapp.lua ...`)
+/// (dgtlrift/cddlc#164).
+pub fn lua_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/lua/refapp.lua"),
+        content: lua_app(module, opts),
+    }
+}
+
+fn lua_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    use backend_lua::{lua_module_name, lua_str, lua_type_name};
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::DashDash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "\n-- Reference application (Lua): decodes, re-encodes and reports (docs/interop.md).\n",
+    );
+    s.push_str(
+        "-- Run it with the module on LUA_PATH: LUA_PATH=\"src/?.lua;;\" lua refapp.lua types\n\n",
+    );
+    s.push_str(&format!(
+        "local M = require({})\n\n",
+        lua_str(&lua_module_name(&module.name, opts.namespace.as_deref()))
+    ));
+    s.push_str("-- The types, by CDDL name.\nlocal TYPES = {\n");
+    for t in types(module) {
+        s.push_str(&format!("  [{}] = M.{},\n", lua_str(&t), lua_type_name(&t)));
+    }
+    s.push_str("}\n\nlocal ORDER = {\n");
+    for t in types(module) {
+        s.push_str(&format!("  {},\n", lua_str(&t)));
+    }
+    s.push_str("}\n");
+    s.push_str(LUA_MAIN);
+    s
+}
+
+const LUA_MAIN: &str = r##"
+local USAGE = "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE] | batch --type T --in ITEMS.hex [--report FILE]"
+
+local function hex(b)
+  return (b:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+local function unhex(h)
+  if #h % 2 ~= 0 or h:find("[^%x]") then return nil end
+  return (h:gsub("..", function(x) return string.char(tonumber(x, 16)) end))
+end
+
+local function json_str(s)
+  local esc = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+  return '"' .. s:gsub('[\0-\31"\\]', function(c) return esc[c] or string.format("\\u%04x", c:byte()) end) .. '"'
+end
+
+-- One decode and re-encode: the report (one line of JSON), the exit code, the bytes.
+local function one(kind, cmd, data, index)
+  local T = TYPES[kind]
+  local fields = {
+    { "language", json_str("lua") }, { "type", json_str(kind) },
+    { "command", json_str(cmd) }, { "input", json_str(hex(data)) },
+  }
+  local function add(k, v) fields[#fields + 1] = { k, v } end
+  local code, out
+  local ok, v = pcall(T.decode, data)
+  local e = not ok and M.decode_error(v) or nil
+  if not ok and e == nil then
+    add("outcome", json_str("crash"))
+    add("error", "{\"message\":" .. json_str(tostring(v)) .. "}")
+    code = 3
+  elseif not ok then
+    add("outcome", json_str(e.constraint and "constraint-violation" or "decode-error"))
+    -- Where and why (dgtlrift/cddlc#164).
+    local msg = e.path .. ": expected " .. e.expected .. (e.found and (", found " .. e.found) or "")
+    local parts = {
+      "\"message\":" .. json_str("DecodeError: " .. msg),
+      "\"path\":" .. json_str(e.path),
+      "\"expected\":" .. json_str(e.expected),
+    }
+    if e.found then parts[#parts + 1] = "\"found\":" .. json_str(e.found) end
+    if e.offset then parts[#parts + 1] = "\"offset\":" .. string.format("%d", e.offset) end
+    add("error", "{" .. table.concat(parts, ",") .. "}")
+    code = 1
+  else
+    local ok2, b = pcall(T.encode, v)
+    if not ok2 then
+      add("outcome", json_str("crash"))
+      add("error", "{\"message\":" .. json_str("encode: " .. tostring(b)) .. "}")
+      code = 3
+    else
+      local same = b == data
+      add("outcome", json_str(same and "ok" or "mismatch"))
+      add("output", json_str(hex(b)))
+      code = (not same and cmd == "roundtrip") and 1 or 0
+      out = b
+    end
+  end
+  if index then add("index", string.format("%d", index)) end
+  local body = {}
+  for i, f in ipairs(fields) do body[i] = json_str(f[1]) .. ":" .. f[2] end
+  return "{" .. table.concat(body, ",") .. "}", code, out
+end
+
+local function readfile(path)
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local d = f:read("a")
+  f:close()
+  return d
+end
+
+local function writefile(path, text)
+  local f = io.open(path, "wb")
+  if f then f:write(text) f:close() end
+end
+
+local function emit(text, report)
+  if report then writefile(report, text) else io.write(text, "\n") end
+end
+
+local function usage(msg)
+  io.stderr:write(msg, "\n")
+  os.exit(2)
+end
+
+local cmd = arg[1] or ""
+if cmd ~= "types" and cmd ~= "decode" and cmd ~= "roundtrip" and cmd ~= "batch" then usage(USAGE) end
+if cmd == "types" then
+  io.write(table.concat(ORDER, "\n"), "\n")
+  os.exit(0)
+end
+if (#arg - 1) % 2 ~= 0 then usage("refapp: options take a value") end
+local opts = {}
+for i = 2, #arg, 2 do opts[arg[i]] = arg[i + 1] end
+local kind, path = opts["--type"], opts["--in"]
+if not kind or not path or not TYPES[kind] then
+  usage("refapp: --type <one of `refapp types`> and --in <file> are required")
+end
+local data = readfile(path)
+if not data then usage("refapp: can't read " .. path) end
+if cmd == "batch" then
+  -- One item per line, in hex; one report per line, with its index
+  -- (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+  local lines, code, i = {}, 0, 0
+  for line in data:gmatch("%S+") do
+    local item = unhex(line)
+    if not item then usage("refapp: line " .. i .. " isn't hex") end
+    local r, c = one(kind, "decode", item, i)
+    lines[#lines + 1] = r
+    if c > code then code = c end
+    i = i + 1
+  end
+  emit(table.concat(lines, "\n"), opts["--report"])
+  os.exit(code)
+end
+local r, code, out = one(kind, cmd, data)
+if opts["--out"] and out then writefile(opts["--out"], out) end
+emit(r, opts["--report"])
+os.exit(code)
+"##;
+
 // ── Node.js ───────────────────────────────────────────────────────────────────
 
 /// The Node.js application: `<dir>/nodejs/refapp.ts`, to put in the generated

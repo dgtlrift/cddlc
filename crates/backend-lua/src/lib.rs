@@ -683,6 +683,58 @@ fn emit_checks(w: &mut IndentWriter, ty: &TypeRef, constraints: &[Constraint], x
     }
 }
 
+/// The constraint checks on a member just read, `x`: a failure is the item
+/// read last, the member's (dgtlrift/cddlc#164).
+fn checks_decoded(ty: &TypeRef, constraints: &[Constraint], x: &str, at: &str) -> Vec<String> {
+    let Some(p) = base_primitive(ty) else {
+        return Vec::new();
+    };
+    constraints
+        .iter()
+        .filter_map(|c| {
+            lua_check(c, p, x).map(|check| {
+                format!(
+                    "if not ({check}) then R.violated({}, {}) end",
+                    lua_str(at),
+                    lua_str(&describe(c))
+                )
+            })
+        })
+        .collect()
+}
+
+/// `{m} = {read}`, then the member's constraint checks.
+fn emit_read_checked(w: &mut IndentWriter, f: &FieldDef, m: &str, read: &str, at: &str) {
+    w.line(&format!("{m} = {read}"));
+    for c in checks_decoded(&f.ty, &f.constraints, m, at) {
+        w.line(&c);
+    }
+}
+
+/// `if {cond} then {m} = {read} end`, with the member's constraint checks.
+fn emit_optional_read(
+    w: &mut IndentWriter,
+    f: &FieldDef,
+    cond: &str,
+    m: &str,
+    read: &str,
+    at: &str,
+) {
+    let checks = checks_decoded(&f.ty, &f.constraints, m, at);
+    if checks.is_empty() {
+        w.line(&format!("if {cond} then {m} = {read} end"));
+        return;
+    }
+    w.line(&format!("if {cond} then"));
+    w.indent();
+    w.line(&format!("{m} = {read}"));
+    for c in checks {
+        w.line(&c);
+    }
+    w.dedent();
+    w.line("end");
+}
+
 // ── Struct ────────────────────────────────────────────────────────────────────
 
 fn struct_fields<'a>(s: &'a StructDef, cx: &Cx) -> Vec<&'a FieldDef> {
@@ -960,7 +1012,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             })
             .collect();
         w.line(&format!(
-            "for k in pairs(m) do if not ({{ {} }})[k] then R.fail({}, \"unknown member \" .. k) end end",
+            "for k in pairs(m) do if not ({{ {} }})[k] then R.unknown(m, k, {}) end end",
             named.join(", "),
             lua_str(&t)
         ));
@@ -981,10 +1033,14 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
                 } else {
                     format!("R.present(m, {key})")
                 };
-                w.line(&format!(
-                    "if {cond} then {m} = {} end",
-                    from_raw(&f.ty, &format!("m[{key}]"), &at)
-                ));
+                emit_optional_read(
+                    w,
+                    f,
+                    &cond,
+                    &m,
+                    &from_raw(&f.ty, &format!("m[{key}]"), &at),
+                    &at,
+                );
             }
             o if is_repeated(o) => {
                 w.line(&format!("{m} = {{}}"));
@@ -996,14 +1052,17 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
                 ));
                 w.line("end");
             }
-            _ => w.line(&format!(
-                "{m} = {}",
-                from_raw(
+            _ => emit_read_checked(
+                w,
+                f,
+                &m,
+                &from_raw(
                     &f.ty,
                     &format!("R.required(m, {key}, {})", lua_str(&t)),
-                    &at
-                )
-            )),
+                    &at,
+                ),
+                &at,
+            ),
         }
     }
     // Keys no member has are the map's other entries; none leaves the member nil.
@@ -1140,7 +1199,7 @@ fn emit_record_raw(w: &mut IndentWriter, _cx: &Cx, s: &StructDef, t: &str) {
         format!("{required} to {}", s.fields.len())
     };
     w.line(&format!(
-        "R.fail({}, \"expected {want} items, got \" .. #a)",
+        "R.fail({}, \"expected {want} items, got \" .. #a, R.whole[a], \"{want} items\")",
         lua_str(t)
     ));
     w.dedent();
@@ -1160,19 +1219,15 @@ fn emit_record_raw(w: &mut IndentWriter, _cx: &Cx, s: &StructDef, t: &str) {
             }
             _ => format!("a[{}]", i + 1),
         };
+        let read = from_raw(&f.ty, &item, &at);
         if f.occurrence.is_required() {
-            w.line(&format!("{m} = {}", from_raw(&f.ty, &item, &at)));
-        } else if let Some(b) = &before {
-            w.line(&format!(
-                "if #a > {} then {m} = {} end",
-                required + b[i],
-                from_raw(&f.ty, &item, &at)
-            ));
+            emit_read_checked(w, f, &m, &read, &at);
         } else {
-            w.line(&format!(
-                "if {item} ~= nil then {m} = {} end",
-                from_raw(&f.ty, &item, &at)
-            ));
+            let cond = match &before {
+                Some(b) => format!("#a > {}", required + b[i]),
+                None => format!("{item} ~= nil"),
+            };
+            emit_optional_read(w, f, &cond, &m, &read, &at);
         }
     }
     w.line(&format!("M.{t}.validate(v)"));
@@ -1183,17 +1238,25 @@ fn emit_record_raw(w: &mut IndentWriter, _cx: &Cx, s: &StructDef, t: &str) {
 
 /// Fails unless a repeated member's item count, `n`, is within its bounds
 /// (dgtlrift/cddlc#134).
-fn emit_lua_repeat_check(w: &mut IndentWriter, t: &str, f: &cddlc_ir::FieldDef, n: &str) {
+/// When decoding, `item` is the array's item, which a failure is.
+fn emit_lua_repeat_check(
+    w: &mut IndentWriter,
+    t: &str,
+    f: &cddlc_ir::FieldDef,
+    n: &str,
+    item: Option<&str>,
+) {
     let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
     let at = lua_str(&format!("{t}.{}", f.name));
+    let item = item.map(|i| format!(", {i}")).unwrap_or_default();
     if min > 0 {
         w.line(&format!(
-            "if {n} < {min} then R.fail({at}, \"needs at least {min} items, got \" .. {n}) end"
+            "if {n} < {min} then R.fail({at}, \"needs at least {min} items, got \" .. {n}{item}) end"
         ));
     }
     if let Some(max) = max {
         w.line(&format!(
-            "if {n} > {max} then R.fail({at}, \"has more than {max} items, got \" .. {n}) end"
+            "if {n} > {max} then R.fail({at}, \"has more than {max} items, got \" .. {n}{item}) end"
         ));
     }
 }
@@ -1210,7 +1273,7 @@ fn emit_record_raw_repeated(w: &mut IndentWriter, s: &StructDef, ri: usize, t: &
     w.line(&format!("function M.{t}.to_raw(v)"));
     w.indent();
     w.line(&format!("M.{t}.validate(v)"));
-    emit_lua_repeat_check(w, t, rf, &format!("#v.{}", lua_member_name(&rf.name)));
+    emit_lua_repeat_check(w, t, rf, &format!("#v.{}", lua_member_name(&rf.name)), None);
     w.line("local a = {}");
     for f in &s.fields {
         let m = format!("v.{}", lua_member_name(&f.name));
@@ -1245,11 +1308,11 @@ fn emit_record_raw_repeated(w: &mut IndentWriter, s: &StructDef, ri: usize, t: &
     };
     w.line(&format!("local a = R.as_array({raw}, {})", lua_str(t)));
     w.line(&format!(
-        "if #a < {fixed} then R.fail({}, \"expected at least {fixed} items, got \" .. #a) end",
+        "if #a < {fixed} then R.fail({}, \"expected at least {fixed} items, got \" .. #a, R.whole[a]) end",
         lua_str(t)
     ));
     w.line(&format!("local reps = #a - {fixed}"));
-    emit_lua_repeat_check(w, t, rf, "reps");
+    emit_lua_repeat_check(w, t, rf, "reps", Some("R.whole[a]"));
     w.line(&format!("local v = setmetatable({{}}, M.{t})"));
     for (i, f) in s.fields.iter().enumerate() {
         let m = format!("v.{}", lua_member_name(&f.name));
@@ -1266,7 +1329,7 @@ fn emit_record_raw_repeated(w: &mut IndentWriter, s: &StructDef, ri: usize, t: &
             } else {
                 format!("a[{i} + reps]")
             };
-            w.line(&format!("{m} = {}", from_raw(&f.ty, &item, &at)));
+            emit_read_checked(w, f, &m, &from_raw(&f.ty, &item, &at), &at);
         }
     }
     w.line(&format!("M.{t}.validate(v)"));
@@ -1575,7 +1638,7 @@ fn emit_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     match any_item {
         Some(v) => w.line(&format!("return {}", ctor(v, Some("item")))),
         None => w.line(&format!(
-            "R.fail({at}, \"no variant matches \" .. R.kind_name(item))"
+            "R.fail({at}, \"no variant matches \" .. R.kind_name(item), raw, \"one of the alternatives\")"
         )),
     }
     w.dedent();
@@ -1657,7 +1720,7 @@ fn emit_array(w: &mut IndentWriter, cx: &Cx, a: &ArrayDef) {
     if let Some(n) = flat {
         w.line(&format!("local all = R.as_array({raw}, {})", lua_str(&t)));
         w.line(&format!(
-            "if #all % {n} ~= 0 then R.fail({}, \"a partial group\") end",
+            "if #all % {n} ~= 0 then R.fail({}, \"a partial group\", R.whole[all]) end",
             lua_str(&t)
         ));
         w.line(&format!("for i = 1, #all, {n} do"));
@@ -1804,6 +1867,9 @@ fn emit_alias(w: &mut IndentWriter, cx: &Cx, a: &AliasDef) {
         None => "raw".into(),
     };
     w.line(&format!("local v = {}", from_raw(&a.ty, &raw, &t)));
+    for c in checks_decoded(&a.ty, &a.constraints, "v", &t) {
+        w.line(&c);
+    }
     w.line(&format!("M.{t}.validate(v)"));
     w.line("return v");
     w.dedent();

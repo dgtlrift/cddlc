@@ -192,6 +192,12 @@ def build(lang, schema, work, cddlc, python, include_dirs=()):
         if r.returncode:
             raise SystemExit(f"rust: cargo build failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
         return [str(pkg / "target" / "debug" / "refapp")], None
+    if lang == "lua":
+        # A script beside the generated module, found on LUA_PATH (dgtlrift/cddlc#164).
+        env = dict(os.environ, LUA_PATH=f"{pkg / 'src'}/?.lua;;")
+        # Lua 5.3 or later: a plain `lua` may be 5.1.
+        lua = next((x for x in ("lua5.4", "lua54", "lua5.3", "lua") if shutil.which(x)), "lua")
+        return [lua, str(app / "refapp.lua")], env
     raise SystemExit(f"no reference application for {lang}")
 
 
@@ -247,7 +253,7 @@ def classify(report, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs,rust,c")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs,rust,c,lua")
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))

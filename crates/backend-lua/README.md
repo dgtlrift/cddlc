@@ -53,6 +53,26 @@ Every type `T` has `T.validate(v)`, `T.encode(v)`, `T.decode(data)`, and
 are raised with `error()` and name the type and member
 (`Holder.temp: value must be >= -40 and <= 85`).
 
+### Decode errors
+
+`M.decode_error(err)`, given the error a CBOR decode raised, says where and why
+(dgtlrift/cddlc#164), as the other languages' libraries do:
+
+```lua
+local ok, err = pcall(iot.SensorReading.decode, bytes)
+if not ok then
+  local e = iot.decode_error(err)
+  -- e.path       "$.readings[1].value": from the root to the item that failed
+  -- e.offset     28: that item's byte offset, its tags included
+  -- e.found      "\"x\"": the item, in diagnostic notation
+  -- e.expected   "a number"
+  -- e.constraint true when the item had the right type but broke a control (`.le 9`)
+end
+```
+
+Truncated or malformed bytes give `expected` `well-formed CBOR`, with no offset.
+It's `nil` for an error that isn't a decode failure (a bug).
+
 | CDDL | Lua |
 |---|---|
 | map (struct) | a table with the type as metatable: `T.new({ member = ... })`; members are snake_case, optional ones `nil` when absent |
@@ -68,8 +88,8 @@ are raised with `error()` and name the type and member
 
 - Members are written in schema order, with definite lengths, so the bytes
   match the other backends.
-- Decoding checks every item's kind and every CDDL constraint; encoding checks
-  the Lua values' types and the constraints.
+- Decoding checks every item's kind and every CDDL constraint, each member's as
+  it's read; encoding checks the Lua values' types and the constraints.
 - Members whose names are Lua keywords or the type's functions get a trailing
   underscore (`end_`, `encode_`).
 

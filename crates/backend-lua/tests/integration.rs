@@ -123,9 +123,11 @@ fn test_struct_members_in_schema_order() {
     );
     assert!(m.contains("  m[#m + 1] = { \"sensor-id\", R.uint(v.sensor_id) }\n  m[#m + 1] = { \"value\", R.f32(v.value) }\n  if v.unit ~= nil then m[#m + 1] = { \"unit\", R.text(v.unit) } end\n  m[#m + 1] = { \"raw\", R.bytes(v.raw) }"), "{m}");
     assert!(m.contains("v.sensor_id = R.as_uint(R.required(m, \"sensor-id\", \"Reading\"), \"Reading.sensor-id\")"), "{m}");
+    // A member's constraints are checked as it's read, so a failure is its item's
+    // (dgtlrift/cddlc#164).
     assert!(
         m.contains(
-            "if R.present(m, \"unit\") then v.unit = R.as_text(m[\"unit\"], \"Reading.unit\") end"
+            "if R.present(m, \"unit\") then\n    v.unit = R.as_text(m[\"unit\"], \"Reading.unit\")\n    if not (#v.unit == 4) then R.violated(\"Reading.unit\", \"length must be 4\") end\n  end"
         ),
         "{m}"
     );
