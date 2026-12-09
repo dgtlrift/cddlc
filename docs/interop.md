@@ -14,7 +14,8 @@ cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
 # out/<schema>-interop/php/refapp.php   (run from the package: it loads vendor/autoload.php,
 #                                        which `composer dump-autoload` writes)
 # out/<schema>-interop/go/refapp/main.go (the module's cmd/refapp: go build ./cmd/refapp)
-# out/<schema>-interop/java/RefApp.java (beside the package's classes; run with its classpath)
+# out/<schema>-interop/java/RefApp.java (beside the package's classes; run with its classpath;
+#                                        the same app for Java SE and --java-flavor ee)
 # out/<schema>-interop/nodejs/refapp.ts (the package's src/refapp.ts: npx tsc; node dist/src/refapp.js)
 # out/<schema>-interop/rust/refapp.rs   (the crate's src/bin/refapp.rs: cargo build --bin refapp)
 # out/<schema>-interop/c/refapp.c       (beside the library's test, linked with it)
@@ -178,6 +179,11 @@ scripts/refapp-matrix.py crates/backend-buildtest/schemas/iot_sensor.cddl \
     --langs cpp,csharp,python,php,go,java
 # refapp matrix: iot_sensor.cddl, cpp, csharp, python, php, go, java: 180 ok
 ```
+
+`java-ee` is Java's application built on the library generated with
+`--java-flavor ee`, which carries Jakarta Bean Validation annotations
+(dgtlrift/cddlc#341). It's in the default languages of `refapp-matrix.py`,
+`decode-errors.py` and `schema-fuzz.py`, beside `java`.
 
 For each type that every application knows and `cddlc sample` can give a value
 of:

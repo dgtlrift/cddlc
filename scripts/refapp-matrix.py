@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interop matrix of the reference applications (dgtlrift/cddlc#163, #164).
 
-    scripts/refapp-matrix.py SCHEMA.cddl [--langs cpp,csharp,python,php,go,java,nodejs] [--work DIR]
+    scripts/refapp-matrix.py SCHEMA.cddl [--langs cpp,csharp,python,php,go,java,java-ee,nodejs,...] [--work DIR]
 
 For each language: generates the library and its reference application
 (`cddlc generate --interop`), and builds the application. Then, for each type
@@ -81,7 +81,7 @@ def ensure_tools(cddlc, langs, python):
         return langs
     here = []
     for lang in langs:
-        r = subprocess.run([str(checker), "--check", lang], capture_output=True, text=True,
+        r = subprocess.run([str(checker), "--check", base_lang(lang)], capture_output=True, text=True,
                            env=dict(os.environ, CDDLC_PYTHON=python))
         if r.returncode == 0:
             here.append(lang)
@@ -106,13 +106,24 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw)
 
 
+# A language's variants: the same application, generated with other options.
+VARIANTS = {"java-ee": ("java", ["--java-flavor", "ee"])}
+
+
+def base_lang(lang):
+    """The language a variant (`java-ee`) is generated in."""
+    return VARIANTS.get(lang, (lang, []))[0]
+
+
 def build(lang, schema, work, cddlc, python, include_dirs=()):
     """Generates and builds one language's application; returns how to run it."""
     out = work / lang
     includes = [a for d in include_dirs for a in ("--include-dir", str(d))]
-    r = run([cddlc, "generate", str(schema), "-l", lang, "--interop", "--interop-langs", lang, "-o", str(out)] + includes)
+    variant, (lang, options) = lang, VARIANTS.get(lang, (lang, []))
+    r = run([cddlc, "generate", str(schema), "-l", lang, "--interop", "--interop-langs", lang, "-o", str(out)]
+            + options + includes)
     if r.returncode:
-        raise SystemExit(f"{lang}: generate failed\n{r.stderr}")
+        raise SystemExit(f"{variant}: generate failed\n{r.stderr}")
     name = schema.stem
     # Dart's package is snake_case (`iot_sensor_cbor`).
     pkg = next(out.glob(f"{name}-cbor*"), None) or next(out.glob("*_cbor"))
@@ -265,7 +276,7 @@ def classify(report, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs,rust,c,lua,dart")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,java-ee,nodejs,rust,c,lua,dart")
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))
