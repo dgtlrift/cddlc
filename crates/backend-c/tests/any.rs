@@ -48,7 +48,8 @@ fn an_any_alternative_takes_what_the_others_dont() {
     let g = generate(SRC, &CodegenOptions::default());
     // Text is read from a probe, so text no alternative takes is left for `any`.
     assert!(g.contains("nanocbor_value_t _t = *dec;"), "{g}");
-    assert!(g.contains("if (nanocbor_get_subcbor(dec, &out->value.Any.ptr, &out->value.Any.len) < 0) return -1;"), "{g}");
+    // A failure records where (dgtlrift/cddlc#164).
+    assert!(g.contains("if (nanocbor_get_subcbor(dec, &out->value.Any.ptr, &out->value.Any.len) < 0) return cddlc_fail((dec)->cur, NULL, false);"), "{g}");
     assert!(
         g.contains(
             "if (cddlc_put_item(enc, val->value.Any.ptr, val->value.Any.len) < 0) return -1;"

@@ -1,0 +1,304 @@
+/* ── Decode errors that say where and why (dgtlrift/cddlc#164) ────────────
+ * A decode function that fails records where (the first failure, the
+ * innermost, wins); PFX_decode_error() turns that into the path from the root,
+ * the item's byte offset (its tags included), the item and what was expected. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define CDDLC_TLS _Thread_local
+#else
+#define CDDLC_TLS
+#endif
+
+static CDDLC_TLS const uint8_t *cddlc_fail_pos;
+static CDDLC_TLS const char *cddlc_fail_expected;
+static CDDLC_TLS bool cddlc_fail_constraint;
+
+/* Where decoding failed, and why: kept if nothing failed before (further in). */
+static int cddlc_fail(const uint8_t *pos, const char *expected, bool constraint) {
+    if (!cddlc_fail_pos && pos) {
+        cddlc_fail_pos = pos;
+        cddlc_fail_expected = expected;
+        cddlc_fail_constraint = constraint;
+    }
+    return -1;
+}
+
+void PFX_decode_error_reset(void) {
+    cddlc_fail_pos = NULL;
+    cddlc_fail_expected = NULL;
+    cddlc_fail_constraint = false;
+}
+
+static void cddlc_append(char *out, size_t cap, const char *s) {
+    size_t n = strlen(out);
+    if (n + 1 < cap) {
+        snprintf(out + n, cap - n, "%s", s);
+    }
+}
+
+static void cddlc_skip_tags(nanocbor_value_t *v) {
+    uint64_t t;
+    while (nanocbor_get_type(v) == NANOCBOR_TYPE_TAG) {
+        if (nanocbor_get_tag64(v, &t) < 0) return;
+    }
+}
+
+/* A float as Python writes it (1.5, 0.0, 1e+16), so every language agrees. */
+static void cddlc_float_text(double f, char *out, size_t cap) {
+    char e[40], digits[32];
+    int prec, exp, nd = 0, point;
+    const char *m;
+    if (f != f) { snprintf(out, cap, "nan"); return; }
+    if (f > 1.7976931348623157e308) { snprintf(out, cap, "inf"); return; }
+    if (f < -1.7976931348623157e308) { snprintf(out, cap, "-inf"); return; }
+    if (f == 0) { snprintf(out, cap, signbit(f) ? "-0.0" : "0.0"); return; }
+    /* The fewest digits that read back as f. */
+    for (prec = 0; prec < 17; prec++) {
+        snprintf(e, sizeof e, "%.*e", prec, fabs(f));
+        if (strtod(e, NULL) == fabs(f)) break;
+    }
+    for (m = e; *m && *m != 'e'; m++) {
+        if (*m >= '0' && *m <= '9') digits[nd++] = *m;
+    }
+    digits[nd] = 0;
+    exp = atoi(m + 1);
+    out[0] = 0;
+    if (f < 0) cddlc_append(out, cap, "-");
+    if (exp >= -4 && exp < 16) {
+        char buf[64];
+        point = exp + 1;
+        if (point <= 0) {
+            snprintf(buf, sizeof buf, "0.%.*s%s", -point, "0000", digits);
+        } else if (point >= nd) {
+            snprintf(buf, sizeof buf, "%s%.*s.0", digits, point - nd, "0000000000000000");
+        } else {
+            snprintf(buf, sizeof buf, "%.*s.%s", point, digits, digits + point);
+        }
+        cddlc_append(out, cap, buf);
+    } else {
+        char buf[64];
+        if (nd == 1) {
+            snprintf(buf, sizeof buf, "%se%c%02d", digits, exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
+        } else {
+            snprintf(buf, sizeof buf, "%c.%se%c%02d", digits[0], digits + 1, exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
+        }
+        cddlc_append(out, cap, buf);
+    }
+}
+
+/* A negative integer's head argument n (the value is -1 - n), read by hand:
+ * nanocbor's int64 can't hold one below -2^63. */
+static bool cddlc_nint_arg(const uint8_t *p, const uint8_t *end, uint64_t *n) {
+    int ai = p[0] & 0x1f, len = ai < 24 ? 0 : ai == 24 ? 1 : ai == 25 ? 2 : ai == 26 ? 4 : ai == 27 ? 8 : -1;
+    int i;
+    if (len < 0 || p + 1 + len > end) return false;
+    *n = len == 0 ? (uint64_t)ai : 0;
+    for (i = 0; i < len; i++) *n = (*n << 8) | p[1 + i];
+    return true;
+}
+
+/* An item in short diagnostic notation, as every language's report writes it. */
+static void cddlc_diag(nanocbor_value_t v, char *out, size_t cap) {
+    out[0] = 0;
+    switch (nanocbor_get_type(&v)) {
+    case NANOCBOR_TYPE_UINT: {
+        uint64_t x;
+        if (nanocbor_get_uint64(&v, &x) >= 0) snprintf(out, cap, "%llu", (unsigned long long)x);
+        return;
+    }
+    case NANOCBOR_TYPE_NINT: {
+        int64_t x;
+        uint64_t n;
+        if (nanocbor_get_int64(&v, &x) >= 0) {
+            snprintf(out, cap, "%lld", (long long)x);
+        } else if (cddlc_nint_arg(v.cur, v.end, &n)) {
+            if (n == UINT64_MAX) snprintf(out, cap, "-18446744073709551616");
+            else snprintf(out, cap, "-%llu", (unsigned long long)n + 1);
+        }
+        return;
+    }
+    case NANOCBOR_TYPE_TSTR: {
+        const uint8_t *p;
+        size_t l, i, chars = 0;
+        if (nanocbor_get_tstr(&v, &p, &l) < 0) return;
+        cddlc_append(out, cap, "\"");
+        for (i = 0; i < l; i++) {
+            char c[3] = {0, 0, 0};
+            if ((p[i] & 0xc0) != 0x80 && chars++ == 32) {
+                cddlc_append(out, cap, "...");
+                break;
+            }
+            if (p[i] == '"' || p[i] == '\\') { c[0] = '\\'; c[1] = (char)p[i]; }
+            else c[0] = (char)p[i];
+            cddlc_append(out, cap, c);
+        }
+        cddlc_append(out, cap, "\"");
+        return;
+    }
+    case NANOCBOR_TYPE_BSTR: {
+        const uint8_t *p;
+        size_t l, i;
+        char h[4];
+        if (nanocbor_get_bstr(&v, &p, &l) < 0) return;
+        cddlc_append(out, cap, "h'");
+        for (i = 0; i < l && i < 16; i++) {
+            snprintf(h, sizeof h, "%02x", p[i]);
+            cddlc_append(out, cap, h);
+        }
+        cddlc_append(out, cap, l > 16 ? "...'" : "'");
+        return;
+    }
+    case NANOCBOR_TYPE_ARR:
+    case NANOCBOR_TYPE_MAP: {
+        bool map = nanocbor_get_type(&v) == NANOCBOR_TYPE_MAP;
+        nanocbor_value_t in;
+        unsigned long n = 0;
+        if ((map ? nanocbor_enter_map(&v, &in) : nanocbor_enter_array(&v, &in)) < 0) return;
+        while (!nanocbor_at_end(&in)) {
+            if (nanocbor_skip(&in) < 0) return;
+            if (map && nanocbor_skip(&in) < 0) return;
+            n++;
+        }
+        snprintf(out, cap, "%s(%lu)", map ? "map" : "array", n);
+        return;
+    }
+    case NANOCBOR_TYPE_TAG: {
+        uint64_t t;
+        char inner[128];
+        if (nanocbor_get_tag64(&v, &t) < 0) return;
+        cddlc_diag(v, inner, sizeof inner);
+        snprintf(out, cap, "%llu(%s)", (unsigned long long)t, inner);
+        return;
+    }
+    case NANOCBOR_TYPE_FLOAT: {
+        bool b;
+        double d;
+        nanocbor_value_t c = v;
+        if (nanocbor_get_bool(&c, &b) >= 0) { snprintf(out, cap, b ? "true" : "false"); return; }
+        c = v;
+        if (nanocbor_get_null(&c) >= 0) { snprintf(out, cap, "null"); return; }
+        c = v;
+        if (nanocbor_get_undefined(&c) >= 0) { snprintf(out, cap, "undefined"); return; }
+        c = v;
+        if (nanocbor_get_double(&c, &d) >= 0) cddlc_float_text(d, out, cap);
+        return;
+    }
+    }
+}
+
+/* A map key as a step: .name, ["a b"] (a JSON string), or [1]. */
+static void cddlc_key_seg(nanocbor_value_t k, char *seg, size_t cap) {
+    const uint8_t *s;
+    size_t n, i;
+    seg[0] = 0;
+    if (nanocbor_get_type(&k) == NANOCBOR_TYPE_TSTR && nanocbor_get_tstr(&k, &s, &n) >= 0) {
+        bool ident = n > 0 && (((s[0] | 0x20) >= 'a' && (s[0] | 0x20) <= 'z') || s[0] == '_');
+        for (i = 1; ident && i < n; i++) {
+            uint8_t c = s[i];
+            ident = ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        }
+        if (ident) {
+            snprintf(seg, cap, ".%.*s", (int)n, (const char *)s);
+            return;
+        }
+        cddlc_append(seg, cap, "[\"");
+        for (i = 0; i < n; i++) {
+            char c[8] = {0};
+            switch (s[i]) {
+            case '"': snprintf(c, sizeof c, "\\\""); break;
+            case '\\': snprintf(c, sizeof c, "\\\\"); break;
+            case '\n': snprintf(c, sizeof c, "\\n"); break;
+            case '\r': snprintf(c, sizeof c, "\\r"); break;
+            case '\t': snprintf(c, sizeof c, "\\t"); break;
+            case '\b': snprintf(c, sizeof c, "\\b"); break;
+            case '\f': snprintf(c, sizeof c, "\\f"); break;
+            default:
+                if (s[i] < 0x20) snprintf(c, sizeof c, "\\u%04x", s[i]);
+                else c[0] = (char)s[i];
+            }
+            cddlc_append(seg, cap, c);
+        }
+        cddlc_append(seg, cap, "\"]");
+        return;
+    }
+    {
+        char d[96];
+        cddlc_diag(k, d, sizeof d);
+        snprintf(seg, cap, "[%s]", d);
+    }
+}
+
+/* The item at pos: its path (appended), its offset, and its content's (after
+ * its tags). A position on a map's key is that entry. */
+static bool cddlc_walk(nanocbor_value_t *v, const uint8_t *pos, char *path, size_t cap,
+                       const uint8_t **item, const uint8_t **content) {
+    const uint8_t *start = v->cur;
+    cddlc_skip_tags(v);
+    *item = start;
+    *content = v->cur;
+    if (pos <= v->cur) return true;
+    if (nanocbor_get_type(v) == NANOCBOR_TYPE_ARR) {
+        nanocbor_value_t arr;
+        unsigned long i;
+        if (nanocbor_enter_array(v, &arr) < 0) return false;
+        for (i = 0; !nanocbor_at_end(&arr); i++) {
+            nanocbor_value_t next = arr;
+            if (nanocbor_skip(&next) < 0) return false;
+            if (pos >= arr.cur && pos < next.cur) {
+                char seg[32];
+                snprintf(seg, sizeof seg, "[%lu]", i);
+                cddlc_append(path, cap, seg);
+                return cddlc_walk(&arr, pos, path, cap, item, content);
+            }
+            arr = next;
+        }
+    } else if (nanocbor_get_type(v) == NANOCBOR_TYPE_MAP) {
+        nanocbor_value_t map;
+        if (nanocbor_enter_map(v, &map) < 0) return false;
+        while (!nanocbor_at_end(&map)) {
+            const uint8_t *ks = map.cur;
+            char seg[160];
+            nanocbor_value_t val = map, next;
+            cddlc_key_seg(map, seg, sizeof seg);
+            if (nanocbor_skip(&val) < 0) return false;
+            next = val;
+            if (nanocbor_skip(&next) < 0) return false;
+            if (pos >= ks && pos < val.cur) {
+                cddlc_append(path, cap, seg);
+                *item = val.cur;
+                cddlc_skip_tags(&val);
+                *content = val.cur;
+                return true;
+            }
+            if (pos >= val.cur && pos < next.cur) {
+                cddlc_append(path, cap, seg);
+                return cddlc_walk(&val, pos, path, cap, item, content);
+            }
+            map = next;
+        }
+    }
+    *item = start;
+    return true;
+}
+
+void PFX_decode_error(const uint8_t *buf, size_t len, PFX_decode_error_t *err) {
+    const uint8_t *item = NULL, *content = NULL;
+    nanocbor_value_t v;
+    memset(err, 0, sizeof *err);
+    snprintf(err->path, sizeof err->path, "$");
+    snprintf(err->expected, sizeof err->expected, "%s",
+             cddlc_fail_expected ? cddlc_fail_expected : "the schema's type");
+    err->constraint = cddlc_fail_constraint;
+    if (cddlc_fail_pos && cddlc_fail_pos >= buf && cddlc_fail_pos <= buf + len) {
+        nanocbor_decoder_init(&v, buf, len);
+        if (cddlc_walk(&v, cddlc_fail_pos, err->path, sizeof err->path, &item, &content) && item) {
+            nanocbor_value_t at;
+            bool whole = strncmp(err->expected, "tag ", 4) == 0;
+            err->offset = (size_t)(item - buf);
+            err->has_offset = true;
+            /* A wrong tag: the whole item; otherwise what didn't match, a tag's content. */
+            nanocbor_decoder_init(&at, whole ? item : content, len - (size_t)((whole ? item : content) - buf));
+            cddlc_diag(at, err->found, sizeof err->found);
+        }
+    }
+    PFX_decode_error_reset();
+}

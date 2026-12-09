@@ -129,6 +129,17 @@ def build(lang, schema, work, cddlc, python, include_dirs=()):
             if r.returncode:
                 raise SystemExit(f"cpp: {' '.join(step)} failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
         return [str(pkg / "build" / "refapp")], None
+    if lang == "c":
+        # An executable beside the library's test (dgtlrift/cddlc#164).
+        shutil.copy(app / "refapp.c", pkg / "test" / "refapp.c")
+        cmake = (pkg / "CMakeLists.txt").read_text()
+        lib = next(l.split()[1].rstrip(")") for l in cmake.splitlines() if l.startswith("target_link_libraries(test_roundtrip"))
+        (pkg / "CMakeLists.txt").write_text(cmake + f"\nadd_executable(refapp test/refapp.c)\ntarget_link_libraries(refapp {lib})\n")
+        for step in (["cmake", "-S", str(pkg), "-B", str(pkg / "build")], ["cmake", "--build", str(pkg / "build"), "--target", "refapp"]):
+            r = run(step)
+            if r.returncode:
+                raise SystemExit(f"c: {' '.join(step)} failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
+        return [str(pkg / "build" / "refapp")], None
     if lang == "csharp":
         shutil.copytree(app / "refapp", pkg / "refapp", dirs_exist_ok=True)
         r = run(["dotnet", "build", str(pkg / "refapp"), "-c", "Release", "--nologo", "-v", "q", "-o", str(pkg / "refapp" / "out")])
@@ -236,7 +247,7 @@ def classify(report, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs,rust")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,nodejs,rust,c")
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))

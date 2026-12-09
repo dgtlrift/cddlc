@@ -301,7 +301,7 @@ fn test_unknown_field_rejected() {
     let g = compile("sensor = { id: uint }");
     assert!(
         g.source
-            .contains("cb->on_unknown_field(ctx, uk);\n            }\n            return -1;"),
+            .contains("cb->on_unknown_field(ctx, uk);\n            }\n            return cddlc_fail(map.cur, \"no other members\", false);"),
         "{}",
         g.source
     );
