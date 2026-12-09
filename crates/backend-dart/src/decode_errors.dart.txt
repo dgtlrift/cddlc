@@ -66,6 +66,33 @@ String _text(CborValue v) => v is CborString ? v.toString() : throw DecodeError(
 Uint8List _bytes(CborValue v) =>
     v is CborBytes ? Uint8List.fromList(v.bytes) : throw DecodeError('a byte string', v);
 
+/// The value [read] makes of [c], if it meets each of [checks]; a check gives
+/// what the value broke, or null (dgtlrift/cddlc#342).
+T _checked<T>(CborValue c, T Function(CborValue) read, List<String? Function(T)> checks) {
+  final v = read(c);
+  for (final check in checks) {
+    final broke = check(v);
+    if (broke != null) throw DecodeError(broke, c, constraint: true);
+  }
+  return v;
+}
+
+/// Whether [v] sets no bit outside [mask] (`.bits`).
+bool _bitsOk(List<int> v, List<int> mask) {
+  for (var i = 0; i < v.length; i++) {
+    if (v[i] & ~(i < mask.length ? mask[i] : 0) & 0xff != 0) return false;
+  }
+  return true;
+}
+
+bool _bytesEqual(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
 /// An inline choice's value, when it [fits] one of the alternatives: a number
 /// as a number, not the DateTime package:cbor makes of tag 1.
 Object? _choice(CborValue v, bool Function(CborValue) fits) {
