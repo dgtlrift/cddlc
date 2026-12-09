@@ -555,7 +555,7 @@ fn emit_record_codec_repeated(
     } else {
         (
             "CborValue",
-            "CborValue _toCborValue([List<int> tags = const []])",
+            "CborValue _toCborValue([List<int> tags$ = const []])",
         )
     };
     if json {
@@ -596,8 +596,8 @@ fn emit_record_codec_repeated(
         w.line("return items;");
     } else {
         let tags = match s.tagged {
-            Some(tag) => add_tag("tags", tag.0),
-            None => "tags".to_owned(),
+            Some(tag) => add_tag("tags$", tag.0),
+            None => "tags$".to_owned(),
         };
         w.line(&format!("return CborList(items, tags: {tags});"));
     }
@@ -719,7 +719,7 @@ fn emit_record_codec(
     } else {
         (
             "CborValue",
-            "CborValue _toCborValue([List<int> tags = const []])",
+            "CborValue _toCborValue([List<int> tags$ = const []])",
         )
     };
     if json {
@@ -796,8 +796,8 @@ fn emit_record_codec(
         w.line("return items;");
     } else {
         let tags = match s.tagged {
-            Some(tag) => add_tag("tags", tag.0),
-            None => "tags".to_owned(),
+            Some(tag) => add_tag("tags$", tag.0),
+            None => "tags$".to_owned(),
         };
         w.line(&format!("return CborList(items, tags: {tags});"));
     }
@@ -1039,7 +1039,7 @@ fn emit_struct_to_cbor(
 ) {
     w.line("Uint8List encode() => Uint8List.fromList(cbor.encode(_toCborValue()));");
     w.blank();
-    w.line("CborValue _toCborValue([List<int> tags = const []]) {");
+    w.line("CborValue _toCborValue([List<int> tags$ = const []]) {");
     w.indent();
     w.line("return CborMap({");
     w.indent();
@@ -1080,8 +1080,8 @@ fn emit_struct_to_cbor(
     }
     w.dedent();
     let tags = match s.tagged {
-        Some(tag) => add_tag("tags", tag.0),
-        None => "tags".to_owned(),
+        Some(tag) => add_tag("tags$", tag.0),
+        None => "tags$".to_owned(),
     };
     w.line(&format!("}}, tags: {tags});"));
     w.dedent();
@@ -1395,11 +1395,11 @@ fn emit_enum_cbor(
 ) {
     w.line("Uint8List encode() => Uint8List.fromList(cbor.encode(_toCborValue()));");
     w.blank();
-    w.line("CborValue _toCborValue([List<int> tags = const []]) {");
+    w.line("CborValue _toCborValue([List<int> tags$ = const []]) {");
     w.indent();
     let tags = match e.tagged {
-        Some(tag) => add_tag("tags", tag.0),
-        None => "tags".to_owned(),
+        Some(tag) => add_tag("tags$", tag.0),
+        None => "tags$".to_owned(),
     };
     w.line("switch (kind) {");
     w.indent();
