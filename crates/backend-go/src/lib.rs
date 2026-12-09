@@ -1316,6 +1316,7 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
         .types
         .values()
         .any(|d| matches!(d, TypeDef::Struct(s) if s.rest.as_ref().is_some_and(|r| !text_rest(r))));
+    let regexps = cddlc_codegen::module_regexps(module);
     w.line("import (");
     if opts.is_json() {
         let mut imps = vec![
@@ -1326,6 +1327,9 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
             "\"fmt\"",
             "\"math\"",
         ];
+        if !regexps.is_empty() {
+            imps.push("\"regexp\"");
+        }
         if tables {
             imps.push("\"slices\"");
         }
@@ -1346,6 +1350,9 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
         w.line("\t\"fmt\"");
         w.line("\t\"math\"");
         w.line("\t\"math/big\"");
+        if !regexps.is_empty() {
+            w.line("\t\"regexp\"");
+        }
         if tables {
             w.line("\t\"slices\"");
         }
@@ -1359,6 +1366,18 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
     }
     w.line(")");
     w.blank();
+    // `.regexp` (dgtlrift/cddlc#351): all of the text matches.
+    if !regexps.is_empty() {
+        w.line("var (");
+        for (name, pattern, _) in &regexps {
+            w.line(&format!(
+                "\t{name} = regexp.MustCompile({})",
+                go_str(&format!(r"\A(?:{pattern})\z"))
+            ));
+        }
+        w.line(")");
+        w.blank();
+    }
 
     for (_, def) in &module.types {
         emit_type(&mut w, def, module, opts);
@@ -1968,6 +1987,13 @@ fn go_check(c: &Constraint, p: &Primitive, x: &str) -> Option<String> {
             let m = cddlc_codegen::bits_mask_bytes(bits);
             Some(format!("maskFits({x}, {})", go_bytes_lit(&m)))
         }
+        // `.regexp` (dgtlrift/cddlc#351): the pattern compiled with the
+        // package, for each pattern `cddlc validate`'s engine can table.
+        Constraint::Regexp {
+            pattern,
+            hook: None,
+        } if matches!(p, Primitive::Tstr) => cddlc_codegen::RegexpDfa::new(pattern)
+            .map(|_| format!("{}.MatchString({x})", cddlc_codegen::regexp_name(pattern))),
         _ => None,
     }
 }
@@ -2034,6 +2060,7 @@ fn describe(c: &Constraint) -> String {
         } => bounds_description("value", *min, *max, *inclusive),
         Constraint::Eq(v) => format!("must equal {}", literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", literal_text(v)),
+        Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
         _ => "constraint violated".into(),
     }
 }
@@ -3938,6 +3965,12 @@ fn go_value(
             _ => None,
         }) {
             return l;
+        }
+        // Text its `.regexp` takes (dgtlrift/cddlc#351).
+        if matches!(p, Primitive::Tstr) {
+            if let Some(t) = cddlc_codegen::regexp_text_sample(constraints) {
+                return go_str(&t);
+            }
         }
         for c in constraints {
             match (c, p) {

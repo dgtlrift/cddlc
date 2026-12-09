@@ -158,8 +158,12 @@ assert(strlen(s->device_id) == 16);
 assert(s->value >= 0 && s->value <= 100);
 ```
 
-A `@regex-hook name` pragma causes the generated code to call `name(field_ptr, field_len)`;
-the implementation must be supplied by the user.
+`.regexp` is checked, matching the whole text, on a table cddlc builds from the
+pattern with the engine `cddlc validate` uses (dgtlrift/cddlc#351), so it accepts
+exactly the text the validator does. A `@regex-hook name` pragma makes the
+generated code call `name(field_ptr, field_len)` instead, a function the user
+supplies. A pattern the engine can't make a table of (one with a word boundary, or
+one too large) isn't checked.
 
 ## dCBOR support
 
@@ -184,8 +188,6 @@ ctest --output-on-failure    # runs Unity tests
   fall back to stack-style code.
 - **No cross-platform CMake presets**: no presets for common embedded toolchains
   (ARM GCC, LLVM Embedded).
-- **Partial constraint validation**: `.regexp` requires a user-supplied `@regex-hook`;
-  inline validation is not emitted.
 - **No `@doc` comment emission**: doc pragmas are not rendered as C header comments.
 - **Unity version pinning**: the CMake file uses a fixed Unity test framework version.
 

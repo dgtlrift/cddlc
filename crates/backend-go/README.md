@@ -146,7 +146,9 @@ type Timestamp uint64   // #6.1(uint): the tag is written and checked
 ## Known gaps
 
 - **`float16`** is written at float32 width.
-- **`.regexp`** constraints are not checked.
+- **`.regexp`** is checked with Go's `regexp`, matching the whole text
+  (dgtlrift/cddlc#351). A pattern `cddlc validate`'s engine can't make a table of
+  (a word boundary) isn't checked, as in the languages that use the tables.
 - **JSON `bstr` / `tstr` choices**: in JSON a byte string is text, so an enum
   with both a `bstr` and a `tstr` variant decodes such text as the `tstr` one.
 

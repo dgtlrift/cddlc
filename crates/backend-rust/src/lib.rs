@@ -791,6 +791,27 @@ fn rest_test_value(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptio
     }
 }
 
+/// A required member's default when an empty or zero one doesn't decode: its
+/// literal, or text its `.regexp` takes (dgtlrift/cddlc#351).
+fn required_default(f: &FieldDef, opts: &CodegenOptions) -> Option<String> {
+    if let Some(lit) = field_literal(f) {
+        return Some(literal_value_expr(lit, opts.no_std));
+    }
+    regexp_value(f, opts)
+}
+
+/// Text a text member's `.regexp` takes, as the member's Rust value.
+fn regexp_value(f: &FieldDef, opts: &CodegenOptions) -> Option<String> {
+    if !matches!(f.ty, TypeRef::Primitive(Primitive::Tstr)) {
+        return None;
+    }
+    let t = cddlc_codegen::regexp_text_sample(&f.constraints)?;
+    Some(literal_value_expr(
+        &LiteralValue::Text(t.into()),
+        opts.no_std,
+    ))
+}
+
 fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, module: &IrModule) {
     emit_doc(w, s.doc.as_deref());
     if s.deprecated {
@@ -800,7 +821,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
     let has_required_literal = s
         .fields
         .iter()
-        .any(|f| f.occurrence.is_required() && field_literal(f).is_some());
+        .any(|f| f.occurrence.is_required() && required_default(f, opts).is_some());
     if has_required_literal {
         w.line("#[derive(Debug, Clone, PartialEq)]");
     } else {
@@ -834,8 +855,8 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
         w.line("Self {");
         w.indent();
         for f in &s.fields {
-            let val = match field_literal(f) {
-                Some(lit) if f.occurrence.is_required() => literal_value_expr(lit, opts.no_std),
+            let val = match required_default(f, opts) {
+                Some(v) if f.occurrence.is_required() => v,
                 _ => "Default::default()".into(),
             };
             w.line(&format!("{}: {val},", field_ident(&f.name)));
@@ -3074,6 +3095,9 @@ fn emit_struct_roundtrip(
             {
                 bits_value(&f.constraints, p, opts).expect("checked")
             }
+            (Occurrence::Required, _) if regexp_value(f, opts).is_some() => {
+                regexp_value(f, opts).expect("checked")
+            }
             (Occurrence::Required, TypeRef::Named(n)) => {
                 if let Some(v) = tstr_test_value_for(n, module, opts) {
                     v
@@ -4649,7 +4673,10 @@ fn emit_alias_json(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
         w.line("let inner = val.into();");
         for c in &a.constraints {
             if let Some(check) = constraint_to_rust_check(c, "inner") {
-                w.line(&format!("if !({check}) {{ return Err(format!(\"constraint violated: {{}}\", {check:?})); }}"));
+                w.line(&format!(
+                    "if !({check}) {{ return Err(format!(\"constraint violated: {{}}\", {:?})); }}",
+                    cddlc_codegen::describe::constraint_description(c)
+                ));
             }
         }
         w.line("Ok(Self(inner))");

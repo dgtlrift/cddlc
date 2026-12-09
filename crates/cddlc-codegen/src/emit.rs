@@ -249,6 +249,11 @@ pub fn constraint_to_rust_check(c: &Constraint, val_expr: &str) -> Option<String
         Constraint::Eq(v) => Some(format!("{val_expr} == {}", literal_to_rust(v))),
         Constraint::Ne(v) => Some(format!("{val_expr} != {}", literal_to_rust(v))),
         Constraint::Regexp { hook: Some(h), .. } => Some(format!("{h}({val_expr})")),
+        // Without a hook, the pattern's table (dgtlrift/cddlc#351).
+        Constraint::Regexp {
+            pattern,
+            hook: None,
+        } => cddlc_ir::regexp_dfa::regexp_rust_check(pattern, val_expr),
         // The generated crate's `BitsCheck`, for a `u64` or bytes.
         Constraint::Bits(bits) => Some(format!(
             "({val_expr}).bits_ok(&[{}])",
@@ -259,7 +264,6 @@ pub fn constraint_to_rust_check(c: &Constraint, val_expr: &str) -> Option<String
                 .join(", ")
         )),
         Constraint::Default(_)
-        | Constraint::Regexp { hook: None, .. }
         | Constraint::CborEmbedded(_)
         | Constraint::CborSeq(_)
         | Constraint::TextEncoded { .. }

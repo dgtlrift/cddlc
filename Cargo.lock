@@ -353,6 +353,7 @@ dependencies = [
  "indexmap",
  "pretty_assertions",
  "regex",
+ "regex-automata",
  "smol_str",
  "thiserror",
 ]

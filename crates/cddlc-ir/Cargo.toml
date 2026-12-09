@@ -18,6 +18,7 @@ cddlc-parser = { workspace = true }
 indexmap     = "2"
 thiserror    = "1"
 smol_str     = "0.2"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "dfa-build", "unicode", "perf-inline"] }
 
 [dev-dependencies]
 cddlc-parser      = { path = "../cddlc-parser" }

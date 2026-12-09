@@ -559,6 +559,8 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         w.blank();
     }
 
+    emit_regexps(&mut w, module);
+
     for (_, def) in &module.types {
         w.blank();
         emit_encode_fn(&mut w, def, module, name, opts);
@@ -2401,8 +2403,77 @@ fn c_constraint_check(c: &Constraint, val_expr: &str, p: &Primitive) -> Option<S
             }
             _ => None,
         },
+        // `.regexp` (dgtlrift/cddlc#351), on the table `emit_regexps` wrote.
+        Constraint::Regexp {
+            pattern,
+            hook: None,
+        } if *p == Primitive::Tstr => cddlc_codegen::RegexpDfa::new(pattern).map(|_| {
+            format!(
+                "cddlc_{}({val_expr}.ptr, {val_expr}.len)",
+                cddlc_codegen::regexp_name(pattern)
+            )
+        }),
         _ => constraint_to_c_check(c, val_expr),
     }
+}
+
+/// Each `.regexp` the module checks, as a table and a function matching all
+/// of a text against it (dgtlrift/cddlc#351): C has no regular expressions
+/// of its own, so the tables are those `cddlc validate`'s engine builds.
+fn emit_regexps(w: &mut IndentWriter, module: &IrModule) {
+    let res = cddlc_codegen::module_regexps(module);
+    if res.is_empty() {
+        return;
+    }
+    w.line("/* `.regexp`: whether all of the text matches, run on the pattern's table. */");
+    w.line("static bool cddlc_regexp_ok(const uint8_t *p, size_t n, const uint8_t *cls, size_t k, const uint16_t *trans, const bool *accept) {");
+    w.indent();
+    w.line("size_t i, s = 1;");
+    w.line("for (i = 0; i < n; i++) {");
+    w.indent();
+    w.line("s = trans[s * k + cls[p[i]]];");
+    w.line("if (s == 0) return false;");
+    w.dedent();
+    w.line("}");
+    w.line("return accept[s];");
+    w.dedent();
+    w.line("}");
+    for (name, pattern, d) in &res {
+        w.blank();
+        w.line(&format!("/* {} */", c_comment_safe(pattern)));
+        w.line(&format!(
+            "static const uint8_t cddlc_{name}_cls[256] = {{{}}};",
+            d.class_list()
+        ));
+        w.line(&format!(
+            "static const uint16_t cddlc_{name}_trans[{}] = {{{}}};",
+            d.trans.len(),
+            d.trans_list()
+        ));
+        w.line(&format!(
+            "static const bool cddlc_{name}_accept[{}] = {{{}}};",
+            d.states,
+            d.accept_list("true", "false")
+        ));
+        w.line(&format!(
+            "static bool cddlc_{name}(const void *p, size_t n) {{"
+        ));
+        w.indent();
+        w.line(&format!(
+            "return cddlc_regexp_ok((const uint8_t *)p, n, cddlc_{name}_cls, {}, cddlc_{name}_trans, cddlc_{name}_accept);",
+            d.classes
+        ));
+        w.dedent();
+        w.line("}");
+    }
+    w.blank();
+}
+
+/// Text that can sit in a C block comment.
+fn c_comment_safe(s: &str) -> String {
+    s.replace("*/", "*\\/")
+        .replace("/*", "/\\*")
+        .replace(['\n', '\r'], " ")
 }
 
 /// The bits a member's `.bits` allows.
@@ -2541,7 +2612,7 @@ fn emit_c_struct_test(
         }
         match effective_primitive(&f.ty) {
             Some(Primitive::Tstr) => {
-                let text = text_literal_of(f).unwrap_or("hello");
+                let text = test_text_of(f);
                 w.line(&format!(
                     "static const char _{fname}_str[] = {text_lit};",
                     text_lit = q_lit(&text)
@@ -2620,7 +2691,7 @@ fn emit_c_struct_test(
         }
         match effective_primitive(&f.ty) {
             Some(Primitive::Tstr) => {
-                let len = text_literal_of(f).map_or(5, str::len);
+                let len = test_text_of(f).len();
                 w.line(&format!("original.{fname}.ptr = _{base}_str;"));
                 w.line(&format!("original.{fname}.len = {len};"));
                 continue;
@@ -2982,6 +3053,15 @@ fn tstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize>
 }
 
 /// The text a `tstr` member is pinned to (`kind: "kernel"`), if any.
+/// A text member's test value: its literal, text its `.regexp` takes
+/// (dgtlrift/cddlc#351), or `hello`.
+fn test_text_of(f: &cddlc_ir::FieldDef) -> String {
+    text_literal_of(f)
+        .map(str::to_owned)
+        .or_else(|| cddlc_codegen::regexp_text_sample(&f.constraints))
+        .unwrap_or_else(|| "hello".to_owned())
+}
+
 fn text_literal_of(f: &cddlc_ir::FieldDef) -> Option<&str> {
     f.constraints.iter().find_map(|c| match c {
         Constraint::Eq(cddlc_ir::LiteralValue::Text(t)) => Some(t.as_str()),

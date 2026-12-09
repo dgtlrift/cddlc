@@ -136,7 +136,10 @@ The generated tests build each type, encode and decode it, and assert
 
 ## Known gaps and future enhancements
 
-- **`.regexp`** constraints are checked only through a user-supplied `@regex-hook`.
+- **`.regexp`** is checked with `re.fullmatch`, unless a `@regex-hook` names a function
+  to call instead (dgtlrift/cddlc#351). Python's grammar is close to the XSD one CDDL
+  names; `\p{...}` classes aren't supported. A pattern `cddlc validate`'s engine can't
+  make a table of (a word boundary) isn't checked, as in the languages that use the tables.
 - **No `__slots__`**: `@dataclass` classes do not set `__slots__`.
 - **No `@doc` as docstrings**: doc pragmas are not rendered as `"""…"""` docstrings.
 - **No packaging for PyPI**: the `pyproject.toml` has no classifiers or publishing setup.

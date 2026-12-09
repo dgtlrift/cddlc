@@ -130,8 +130,10 @@ types too, and name the member; they don't give a path yet.
 
 ## Known gaps and future enhancements
 
-- **Partial constraint validation**: `.size` string-length checks are emitted; numeric
-  range checks and `.regexp` validation are not yet emitted in the generated TypeScript.
+- **`.regexp`** is checked with JavaScript's `RegExp` (the `u` flag), matching the
+  whole text, unless a `@regex-hook` names a function to call instead. A pattern
+  `cddlc validate`'s engine can't make a table of (a word boundary) isn't checked, as
+  in the languages that use the tables (dgtlrift/cddlc#351).
 - **No ESLint / Prettier config**: the generated project has no linting or formatting
   configuration.
 - **`any` typed fields**: `any`-typed CDDL fields generate TypeScript `unknown` (or

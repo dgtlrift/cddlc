@@ -1685,6 +1685,17 @@ fn py_constraint_check(c: &Constraint, expr: &str) -> Option<String> {
         Constraint::Eq(v) => Some(format!("{expr} == {}", py_literal(v))),
         Constraint::Ne(v) => Some(format!("{expr} != {}", py_literal(v))),
         Constraint::Regexp { hook: Some(h), .. } => Some(format!("{h}({expr})")),
+        // `.regexp` (dgtlrift/cddlc#351): all of the text matches, for each
+        // pattern `cddlc validate`'s engine can table.
+        Constraint::Regexp {
+            pattern,
+            hook: None,
+        } => cddlc_codegen::RegexpDfa::new(pattern).map(|_| {
+            format!(
+                "re.fullmatch({}, {expr}) is not None",
+                cddlc_codegen::string_literal(pattern, cddlc_codegen::StringSyntax::Python)
+            )
+        }),
         // `.bits` (dgtlrift/cddlc#107).
         Constraint::Bits(bits) => Some(format!(
             "_bits_ok({expr}, b\"{}\")",
@@ -1768,6 +1779,7 @@ fn py_constraint_description(c: &Constraint) -> String {
         } => bounds_description("value", *min, *max, *inclusive),
         Constraint::Eq(v) => format!("must equal {}", py_literal(v)),
         Constraint::Ne(v) => format!("must not equal {}", py_literal(v)),
+        Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
         _ => "constraint violated".into(),
     }
 }

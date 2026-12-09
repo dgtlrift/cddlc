@@ -1688,6 +1688,22 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
             (_, Occurrence::Required) if dart_literal(f).is_some() => {
                 dart_literal(f).expect("checked")
             }
+            // A `true` or `false` member, whose value decoding checks.
+            (_, Occurrence::Required)
+                if f.constraints.iter().any(|c| {
+                    matches!(c, cddlc_ir::Constraint::Eq(cddlc_ir::LiteralValue::Bool(_)))
+                }) =>
+            {
+                f.constraints
+                    .iter()
+                    .find_map(|c| match c {
+                        cddlc_ir::Constraint::Eq(cddlc_ir::LiteralValue::Bool(b)) => {
+                            Some(b.to_string())
+                        }
+                        _ => None,
+                    })
+                    .expect("checked")
+            }
             (TypeRef::Named(n), Occurrence::Required) => match module.get(n) {
                 Some(TypeDef::Map(m)) => test_table_for(m, opts),
                 _ => test_default_for(&f.ty, &f.occurrence, opts),
