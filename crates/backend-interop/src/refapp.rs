@@ -1431,6 +1431,13 @@ const JAVA_MAIN: &str = r#"
                 out.append(json((java.util.Map<String, Object>) m));
             } else if (v instanceof Number) {
                 out.append(v);
+            } else if (v instanceof java.util.List<?> l) {
+                out.append('[');
+                for (int i = 0; i < l.size(); i++) {
+                    if (i > 0) out.append(',');
+                    out.append(jsonString(String.valueOf(l.get(i))));
+                }
+                out.append(']');
             } else {
                 out.append(jsonString(String.valueOf(v)));
             }
@@ -1456,7 +1463,18 @@ const JAVA_MAIN: &str = r#"
             value = c.decode().apply(data);
         } catch (java.lang.Throwable t) {
             report.put("outcome", "decode-error");
-            report.put("error", new java.util.LinkedHashMap<>(java.util.Map.of("message", message(t))));
+            java.util.Map<String, Object> e = new java.util.LinkedHashMap<>();
+            e.put("message", message(t));
+            // A DecodeError says where and why (dgtlrift/cddlc#164).
+            if (t instanceof Cddl.DecodeError d) {
+                if (d.constraint) report.put("outcome", "constraint-violation");
+                e.put("path", d.path);
+                e.put("expected", d.expected);
+                if (d.found != null) e.put("found", d.found);
+                if (d.offset != null) e.put("offset", d.offset);
+                if (!d.attempts.isEmpty()) e.put("attempts", d.attempts);
+            }
+            report.put("error", e);
             return new Object[] {report, 1, null};
         }
         byte[] encoded;

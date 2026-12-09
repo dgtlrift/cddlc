@@ -974,13 +974,20 @@ fn literal_text(v: &LiteralValue) -> String {
     }
 }
 
-fn emit_checks(w: &mut IndentWriter, ty: &TypeRef, constraints: &[Constraint], x: &str, at: &str) {
+fn emit_checks(
+    w: &mut IndentWriter,
+    ty: &TypeRef,
+    constraints: &[Constraint],
+    x: &str,
+    step: &str,
+) {
     let Some(p) = base_primitive(ty) else { return };
     for c in constraints {
         if let Some(check) = java_check(c, p, x) {
+            // At the member, with the value it holds (dgtlrift/cddlc#164).
             w.line(&format!(
-                "if (!({check})) throw Cddl.invalid({}, {});",
-                java_str(at),
+                "if (!({check})) throw Cddl.violated({}, {}, {x});",
+                java_str(step),
                 java_str(&describe(c))
             ));
         }
@@ -1259,7 +1266,10 @@ fn emit_encode_decode(w: &mut IndentWriter, cx: &Cx, class: &str, is_static_ctx:
         "{}static {class} decode(byte[] data) {{",
         if is_static_ctx { "" } else { "public " }
     ));
-    w.line("    return fromRaw(Cddl.decode(data));");
+    // A failure says where and why (dgtlrift/cddlc#164).
+    w.line(&format!(
+        "    return Cddl.decodeAs(data, {class}::fromRaw);"
+    ));
     w.line("}");
 }
 
@@ -1383,15 +1393,21 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     w.line("/** Checks the CDDL constraints on every member; throws {@link IllegalArgumentException}. */");
     w.line("public void validate() {");
     w.indent();
-    for f in &s.fields {
+    for (fi, f) in s.fields.iter().enumerate() {
         let m = format!("this.{}", java_member_name(&f.name));
         let at = format!("{class}.{}", f.name);
+        // A broken constraint is at the member: its key, or a record's index.
+        let step = if s.encoding == cddlc_ir::StructEncoding::Array {
+            format!("[{fi}]")
+        } else {
+            cddlc_codegen::describe::path_step(&f.key, false)
+        };
         match &f.occurrence {
             Occurrence::Optional => {
                 if has_checks(&f.ty, &f.constraints) {
                     w.line(&format!("if ({m} != null) {{"));
                     w.indent();
-                    emit_checks(w, &f.ty, &f.constraints, &m, &at);
+                    emit_checks(w, &f.ty, &f.constraints, &m, &step);
                     w.dedent();
                     w.line("}");
                 }
@@ -1409,7 +1425,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
                         java_str(&at)
                     ));
                 }
-                emit_checks(w, &f.ty, &f.constraints, &m, &at);
+                emit_checks(w, &f.ty, &f.constraints, &m, &step);
             }
         }
     }
@@ -1564,14 +1580,21 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
     // A map has only the members its schema gives it (RFC 8610 §3.5;
     // dgtlrift/cddlc#102), unless it has other entries.
     if s.rest.is_none() {
-        let named: Vec<String> = s
-            .fields
-            .iter()
-            .map(|f| java_str(&cddlc_codegen::field_key_json(&f.key)))
-            .collect();
+        // The first key no member has is an error at it: `[99]` for an
+        // integer key, `.x` for text (dgtlrift/cddlc#164).
+        let (texts, ints) = if cx.opts.is_json() {
+            // JSON keys are text: an integer member's is its decimal text.
+            let all: Vec<String> = s
+                .fields
+                .iter()
+                .map(|f| java_str(&cddlc_codegen::field_key_json(&f.key)))
+                .collect();
+            (all.join(", "), String::new())
+        } else {
+            named_keys(&s.fields)
+        };
         w.line(&format!(
-            "for (String k : m.keySet()) if (!List.<String>of({}).contains(k)) throw Cddl.invalid({}, \"unknown member \" + k);",
-            named.join(", "),
+            "Cddl.onlyNamed({raw}, {}, List.<String>of({texts}), List.<Long>of({ints}));",
             java_str(&class)
         ));
     }
@@ -1580,6 +1603,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
         // Read keys are text: an integer key as its decimal text.
         let key = java_str(&cddlc_codegen::field_key_json(&f.key));
         let at = format!("{class}.{}", cddlc_codegen::field_key_json(&f.key));
+        let step = java_str(&cddlc_codegen::describe::path_step(&f.key, false));
         match &f.occurrence {
             Occurrence::Optional => {
                 let is_null = matches!(
@@ -1593,7 +1617,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
                     format!("Cddl.present(m, {key})")
                 };
                 w.line(&format!(
-                    "{} {local} = {cond} ? {} : null;",
+                    "{} {local} = {cond} ? Cddl.step({step}, () -> {}) : null;",
                     member_type(f),
                     from_raw(&f.ty, &format!("m.get({key})"), &at, None)
                 ));
@@ -1602,22 +1626,26 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
                 w.line(&format!("{} {local} = new ArrayList<>();", member_type(f)));
                 w.line(&format!("if (Cddl.present(m, {key})) {{"));
                 w.line(&format!(
-                    "    for (Object x : Cddl.asList(m.get({key}), {})) {local}.add({});",
-                    java_str(&at),
-                    from_raw(&f.ty, "x", &at, None)
+                    "    List<Object> l_{local} = Cddl.step({step}, () -> Cddl.asList(m.get({key}), {}));",
+                    java_str(&at)
+                ));
+                w.line(&format!(
+                    "    for (int i = 0; i < l_{local}.size(); i++) {{ final int j = i; {local}.add(Cddl.step({step} + \"[\" + j + \"]\", () -> {})); }}",
+                    from_raw(&f.ty, &format!("l_{local}.get(j)"), &at, None)
                 ));
                 w.line("}");
             }
             _ => {
+                // Present, or the error is at the map; its value, an error below it.
                 w.line(&format!(
-                    "{} {local} = {};",
+                    "Object r_{local} = Cddl.required(m, {key}, {}{});",
+                    java_str(&class),
+                    if typed { ", whole" } else { "" }
+                ));
+                w.line(&format!(
+                    "{} {local} = Cddl.step({step}, () -> {});",
                     member_type(f),
-                    from_raw(
-                        &f.ty,
-                        &format!("Cddl.required(m, {key}, {})", java_str(&class)),
-                        &at,
-                        None
-                    )
+                    from_raw(&f.ty, &format!("r_{local}"), &at, None)
                 ));
             }
         }
@@ -1644,9 +1672,12 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
             w.line(&format!(
                 "if (Cddl.isNamedKey(e.getKey(), List.<String>of({texts}), List.<Long>of({ints}))) continue;"
             ));
+            // At its key; a key of another type is a member the type doesn't
+            // have (dgtlrift/cddlc#164, #318).
             w.line(&format!(
-                "rest.put({}, {});",
+                "rest.put(Cddl.step(Cddl.seg(e.getKey()), () -> Cddl.otherKey(() -> {}, e.getValue(), {})), Cddl.step(Cddl.seg(e.getKey()), () -> {}));",
                 from_raw(&r.key_ty, "e.getKey()", &format!("{class} key"), None),
+                java_str(&format!("no other members ({class})")),
                 from_raw(&r.val_ty, "e.getValue()", &format!("{class} value"), None)
             ));
             w.dedent();
@@ -1662,7 +1693,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
                 ));
             }
             w.line(&format!(
-                "rest.put(e.getKey(), {});",
+                "rest.put(e.getKey(), Cddl.step(Cddl.seg(e.getKey()), () -> {}));",
                 from_raw(&r.val_ty, "e.getValue()", &format!("{class} value"), None)
             ));
             w.dedent();
@@ -1769,7 +1800,11 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class: &str) {
             }
             _ => i.to_string(),
         };
-        let conv = from_raw(&f.ty, &format!("a.get({index})"), &at, None);
+        // At its index in the array (dgtlrift/cddlc#164).
+        let conv = format!(
+            "Cddl.step(\"[\" + ({index}) + \"]\", () -> {})",
+            from_raw(&f.ty, &format!("a.get({index})"), &at, None)
+        );
         let present = match &before {
             Some(b) => format!("a.size() > {}", required + b[i]),
             None => format!("a.size() > {i}"),
@@ -1875,15 +1910,15 @@ fn emit_record_raw_repeated(w: &mut IndentWriter, s: &StructDef, ri: usize, clas
                 format!("{} + reps", i - 1)
             };
             w.line(&format!(
-                "{} {local} = {};",
+                "{} {local} = Cddl.step(\"[\" + ({index}) + \"]\", () -> {});",
                 member_type(f),
                 from_raw(&f.ty, &format!("a.get({index})"), &at, None)
             ));
         } else {
             w.line(&format!("{} {local} = new ArrayList<>();", member_type(f)));
             w.line(&format!(
-                "for (int k = 0; k < reps; k++) {local}.add({});",
-                from_raw(&f.ty, &format!("a.get({i} + k)"), &at, None)
+                "for (int k = 0; k < reps; k++) {{ final int j = {i} + k; {local}.add(Cddl.step(\"[\" + j + \"]\", () -> {})); }}",
+                from_raw(&f.ty, "a.get(j)", &at, None)
             ));
         }
         args.push(local);
@@ -2342,19 +2377,23 @@ fn emit_array(w: &mut IndentWriter, cx: &Cx, a: &ArrayDef) {
             java_str(&class)
         ));
         w.line(&format!(
-            "for (int i = 0; i < all.size(); i += {n}) out.add({});",
+            "for (int i = 0; i < all.size(); i += {n}) {{ final int j = i; out.add(Cddl.inGroup(j, () -> {})); }}",
             from_raw(
                 &a.element,
-                &format!("all.subList(i, i + {n})"),
+                &format!("all.subList(j, j + {n})"),
                 &format!("{class} item"),
                 None
             )
         ));
     } else {
+        // Each item at its index (dgtlrift/cddlc#164).
         w.line(&format!(
-            "for (Object x : Cddl.asList({raw}, {})) out.add({});",
-            java_str(&class),
-            from_raw(&a.element, "x", &format!("{class} item"), None)
+            "List<Object> items = Cddl.asList({raw}, {});",
+            java_str(&class)
+        ));
+        w.line(&format!(
+            "for (int i = 0; i < items.size(); i++) {{ final int j = i; out.add(Cddl.step(\"[\" + j + \"]\", () -> {})); }}",
+            from_raw(&a.element, "items.get(j)", &format!("{class} item"), None)
         ));
     }
     w.line(&format!("return new {class}(out);"));
@@ -2431,12 +2470,23 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
         None => "raw".into(),
     };
     w.line(&format!("Map<{key}, {val}> out = new LinkedHashMap<>();"));
-    w.line(&format!(
-        "for (Map.Entry<String, Object> e : Cddl.asMap({raw}, {}).entrySet()) out.put({}, {});",
-        java_str(&class),
-        from_raw(&m.key_ty, "e.getKey()", &format!("{class} key"), None),
-        from_raw(&m.val_ty, "e.getValue()", &format!("{class} value"), None)
-    ));
+    if cx.opts.is_json() {
+        w.line(&format!(
+            "for (Map.Entry<String, Object> e : Cddl.asMap({raw}, {}).entrySet()) out.put({}, Cddl.step(Cddl.seg(e.getKey()), () -> {}));",
+            java_str(&class),
+            from_raw(&m.key_ty, "e.getKey()", &format!("{class} key"), None),
+            from_raw(&m.val_ty, "e.getValue()", &format!("{class} value"), None)
+        ));
+    } else {
+        // The keys as read, with their types: an integer key is an integer
+        // (dgtlrift/cddlc#181), and an entry's error is at it (#164).
+        w.line(&format!(
+            "for (Map.Entry<?, ?> e : Cddl.asRawMap({raw}, {}).entrySet()) out.put(Cddl.step(Cddl.seg(e.getKey()), () -> {}), Cddl.step(Cddl.seg(e.getKey()), () -> {}));",
+            java_str(&class),
+            from_raw(&m.key_ty, "e.getKey()", &format!("{class} key"), None),
+            from_raw(&m.val_ty, "e.getValue()", &format!("{class} value"), None)
+        ));
+    }
     w.line(&format!("return new {class}(out);"));
     w.dedent();
     w.line("}");
@@ -2470,7 +2520,7 @@ fn emit_alias(w: &mut IndentWriter, cx: &Cx, a: &AliasDef) {
             java_str(&class)
         ));
     }
-    emit_checks(w, &a.ty, &a.constraints, "this.value", &class);
+    emit_checks(w, &a.ty, &a.constraints, "this.value", "");
     w.dedent();
     w.line("}");
     w.blank();

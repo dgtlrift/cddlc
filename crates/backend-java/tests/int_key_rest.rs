@@ -33,7 +33,8 @@ fn the_entries_are_keyed_by_the_key_type() {
     assert!(s.contains("Map<Label, Values> extra"), "{s}");
     assert!(s.contains("Map<Long, Long> extra"), "{s}");
     assert!(
-        s.contains("rest.put(Label.fromRaw(e.getKey()), Values.fromRaw(e.getValue()));"),
+        s.contains("Cddl.otherKey(() -> Label.fromRaw(e.getKey()), e.getValue(), \"no other members (HeaderMap)\")")
+            && s.contains("Cddl.step(Cddl.seg(e.getKey()), () -> Values.fromRaw(e.getValue()))"),
         "{s}"
     );
 }

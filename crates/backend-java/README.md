@@ -120,6 +120,25 @@ map's keys keep their types: an integer key is a `Long` or `BigInteger`, text a
 `String` (dgtlrift/cddlc#181). A choice's `any` variant
 takes any item the others don't.
 
+## Decode errors
+
+A failed `T.decode(data)` throws `Cddl.DecodeError`, an `IllegalArgumentException`
+that says where and why (dgtlrift/cddlc#164):
+
+| Field | |
+|---|---|
+| `path` | from the root: `$.readings[1].value`, `$["a b"]`, `$[1]` for an integer key |
+| `offset` | the byte offset of the item at `path`, its tags included (CBOR; `null` in JSON) |
+| `found` | that item in diagnostic notation: `"x"`, `h'0102'`, `array(2)`, `1("x")` |
+| `expected` | what was expected there: `an unsigned integer`, `member 'id' (T)` |
+| `constraint` | `true` when the item had the right type but broke a control (`.le 9`) |
+| `attempts` | for a choice: why each alternative didn't decode |
+
+Each member, item and entry is read inside `Cddl.step`, which adds its step to an
+error from below it, and `T.decode` finds the offset by walking the input along
+the path. The reference application reports every field, and agrees with the other
+languages' on the path, offset and item found (`scripts/decode-errors.py`).
+
 ## Jakarta EE
 
 `--java-flavor ee` adds, on top of the same types and checks:
