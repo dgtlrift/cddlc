@@ -72,7 +72,7 @@ One JSON object, the same in every language
 
 | Field | |
 |---|---|
-| `language` | `cpp`, `csharp`, `python`, `php`, `go`, `java` or `nodejs` |
+| `language` | `cpp`, `csharp`, `python`, `php`, `go`, `java`, `nodejs` or `rust` |
 | `type`, `command` | as given |
 | `input` | the bytes read, in hex |
 | `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error`, `constraint-violation` (the item was the right type, but broke a control such as `.le`) or `crash` |
@@ -97,7 +97,7 @@ integer key in a map or an index in an array:
 }
 ```
 
-The C++, C#, Python, PHP, Go, Node.js and Java apps give every field (dgtlrift/cddlc#164),
+The C++, C#, Python, PHP, Go, Node.js, Java and Rust apps give every field (dgtlrift/cddlc#164),
 and for the same input they agree on the path, offset and item found:
 `scripts/decode-errors.py` checks it (below). A quoted key in a path is a JSON string:
 `"`, `\` and control characters escaped, every other character as itself
@@ -151,6 +151,7 @@ The apps report what each language's generated library gives (dgtlrift/cddlc#164
 | Go | `DecodeT(data)` | returns a `*DecodeError`: `Path`, `Offset` (`HasOffset`), `Found`, `Expected`, `Constraint`, `Attempts` |
 | Node.js | `decodeT(data)` | throws `DecodeError` (an `Error`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 | Java | `T.decode(data)` | throws `Cddl.DecodeError` (an `IllegalArgumentException`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
+| Rust | `cddlc_runtime::errors::decode::<T>(data)` | returns `Err(DecodeFailure)`: `path`, `offset`, `found`, `expected`, `constraint` |
 
 Each language's README has the details. In C++, `CDDLC_NO_DECODE_ERRORS` leaves the
 path out, for targets without `thread_local` storage. In Go, the error is relative

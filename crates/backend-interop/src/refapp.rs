@@ -1175,6 +1175,219 @@ func main() {
 }
 "#;
 
+// ── Rust ──────────────────────────────────────────────────────────────────────
+
+/// The Rust application: `<dir>/rust/refapp.rs`, to put in the generated crate
+/// as `src/bin/refapp.rs`; `cargo build --bin refapp` (dgtlrift/cddlc#164).
+pub fn rust_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/rust/refapp.rs"),
+        content: rust_app(module, opts),
+    }
+}
+
+fn rust_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    // Rust renames a rule whose type would hide one the crate uses (#191).
+    let renames = cddlc_codegen::rust_reserved_renames(module);
+    let krate = format!("{}_cbor", cddlc_codegen::to_snake_case(&module.name));
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "\n//! Reference application (Rust): decodes, re-encodes and reports (docs/interop.md).\n",
+    );
+    s.push_str(
+        "//! Put it in the generated crate as src/bin/refapp.rs: cargo build --bin refapp\n\n",
+    );
+    s.push_str(&format!(
+        "use {krate}::cddlc_runtime::errors::{{self, DecodeFailure}};\n\n"
+    ));
+    s.push_str("/// The types, by CDDL name: decode bytes to a value and encode it again.\n");
+    s.push_str("fn codec(kind: &str, data: &[u8]) -> Option<Result<Result<Vec<u8>, String>, DecodeFailure>> {\n");
+    s.push_str("    Some(match kind {\n");
+    for (name, def) in &module.types {
+        let ty = renamed(name, &renames);
+        let flat = matches!(def, cddlc_ir::TypeDef::Array(a) if a.flat);
+        if flat {
+            let snake = cddlc_codegen::to_snake_case(name);
+            s.push_str(&format!(
+                "        {name:?} => {{\n            let mut d = minicbor::Decoder::new(data);\n            match {krate}::decode_{snake}(&mut d, &mut ()) {{\n                Ok(v) if d.position() == data.len() => Ok(encode_with(|e| {krate}::encode_{snake}(&v, e, &mut ()))),\n                Ok(_) => Err(DecodeFailure {{ path: \"$\".into(), offset: Some(d.position()), found: None, expected: \"the end of the input\".into(), constraint: false }}),\n                Err(e) => Err(errors::explain(data, &e)),\n            }}\n        }}\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "        {name:?} => errors::decode::<{krate}::{ty}>(data).map(|v| minicbor::to_vec(&v).map_err(|e| e.to_string())),\n"
+            ));
+        }
+    }
+    s.push_str("        _ => return None,\n    })\n}\n\n");
+    s.push_str("const ORDER: &[&str] = &[\n");
+    for t in types(module) {
+        s.push_str(&format!("    {t:?},\n"));
+    }
+    s.push_str("];\n");
+    s.push_str(RUST_MAIN);
+    s
+}
+
+const RUST_MAIN: &str = r##"
+#[allow(dead_code)]
+fn encode_with(
+    f: impl FnOnce(&mut minicbor::Encoder<&mut Vec<u8>>) -> Result<(), minicbor::encode::Error<core::convert::Infallible>>,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    f(&mut minicbor::Encoder::new(&mut buf)).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// One decode and re-encode: the report (one line of JSON), the exit code, the bytes.
+fn one(kind: &str, cmd: &str, data: &[u8], index: Option<usize>) -> (String, i32, Option<Vec<u8>>) {
+    let mut fields = vec![
+        ("language", json_str("rust")),
+        ("type", json_str(kind)),
+        ("command", json_str(cmd)),
+        ("input", json_str(&hex(data))),
+    ];
+    let (code, bytes) = match std::panic::catch_unwind(|| codec(kind, data).expect("a known type")) {
+        Err(_) => {
+            fields.push(("outcome", json_str("crash")));
+            fields.push(("error", format!("{{\"message\":{}}}", json_str("panic"))));
+            (3, None)
+        }
+        Ok(Err(f)) => {
+            fields.push(("outcome", json_str(if f.constraint { "constraint-violation" } else { "decode-error" })));
+            // A DecodeFailure says where and why (dgtlrift/cddlc#164).
+            let mut e = vec![
+                format!("\"message\":{}", json_str(&format!("DecodeError: {f}"))),
+                format!("\"path\":{}", json_str(&f.path)),
+                format!("\"expected\":{}", json_str(&f.expected)),
+            ];
+            if let Some(x) = &f.found {
+                e.push(format!("\"found\":{}", json_str(x)));
+            }
+            if let Some(o) = f.offset {
+                e.push(format!("\"offset\":{o}"));
+            }
+            fields.push(("error", format!("{{{}}}", e.join(","))));
+            (1, None)
+        }
+        Ok(Ok(Err(msg))) => {
+            fields.push(("outcome", json_str("crash")));
+            fields.push(("error", format!("{{\"message\":{}}}", json_str(&format!("encode: {msg}")))));
+            (3, None)
+        }
+        Ok(Ok(Ok(out))) => {
+            let same = out == data;
+            fields.push(("outcome", json_str(if same { "ok" } else { "mismatch" })));
+            fields.push(("output", json_str(&hex(&out))));
+            (if !same && cmd == "roundtrip" { 1 } else { 0 }, Some(out))
+        }
+    };
+    if let Some(i) = index {
+        fields.push(("index", i.to_string()));
+    }
+    let body: Vec<String> = fields.iter().map(|(k, v)| format!("{}:{v}", json_str(k))).collect();
+    (format!("{{{}}}", body.join(",")), code, bytes)
+}
+
+fn write(text: &str, report: Option<&String>) {
+    match report {
+        Some(p) => {
+            let _ = std::fs::write(p, text);
+        }
+        None => println!("{text}"),
+    }
+}
+
+const USAGE: &str = "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE] | batch --type T --in ITEMS.hex [--report FILE]";
+
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let argv: Vec<String> = std::env::args().collect();
+    let cmd = argv.get(1).map(String::as_str).unwrap_or("");
+    if !["types", "decode", "roundtrip", "batch"].contains(&cmd) {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    }
+    if cmd == "types" {
+        println!("{}", ORDER.join("\n"));
+        return;
+    }
+    let rest = &argv[2..];
+    if rest.len() % 2 != 0 {
+        eprintln!("refapp: options take a value");
+        std::process::exit(2);
+    }
+    let args: std::collections::HashMap<&str, &String> = rest.chunks(2).map(|c| (c[0].as_str(), &c[1])).collect();
+    let (Some(kind), Some(path)) = (args.get("--type"), args.get("--in")) else {
+        eprintln!("refapp: --type <one of `refapp types`> and --in <file> are required");
+        std::process::exit(2);
+    };
+    if !ORDER.contains(&kind.as_str()) {
+        eprintln!("refapp: --type <one of `refapp types`> and --in <file> are required");
+        std::process::exit(2);
+    }
+    let Ok(data) = std::fs::read(path) else {
+        eprintln!("refapp: can't read {path}");
+        std::process::exit(2);
+    };
+    let report = args.get("--report").copied();
+    if cmd == "batch" {
+        // One item per line, in hex; one report per line, with its index
+        // (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+        let text = String::from_utf8_lossy(&data).into_owned();
+        let mut lines = Vec::new();
+        let mut code = 0;
+        for (i, line) in text.split_whitespace().enumerate() {
+            let Some(item) = unhex(line) else {
+                eprintln!("refapp: line {i} isn't hex");
+                std::process::exit(2);
+            };
+            let (r, c, _) = one(kind, "decode", &item, Some(i));
+            lines.push(r);
+            code = code.max(c);
+        }
+        write(&lines.join("\n"), report);
+        std::process::exit(code);
+    }
+    let (r, code, bytes) = one(kind, cmd, &data, None);
+    if let (Some(out), Some(b)) = (args.get("--out"), bytes) {
+        let _ = std::fs::write(out, b);
+    }
+    write(&r, report);
+    std::process::exit(code);
+}
+"##;
+
 // ── Node.js ───────────────────────────────────────────────────────────────────
 
 /// The Node.js application: `<dir>/nodejs/refapp.ts`, to put in the generated

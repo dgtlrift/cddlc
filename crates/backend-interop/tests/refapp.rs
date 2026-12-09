@@ -65,8 +65,9 @@ fn apps_for_cpp_csharp_python() {
 
 #[test]
 fn no_apps_for_other_languages() {
+    // Rust has one (refapp_rust.rs); Lua has none yet.
     let f = files(InteropLangs {
-        rust: true,
+        lua: true,
         ..Default::default()
     });
     assert!(!f.iter().any(|(p, _)| p.contains("refapp")));

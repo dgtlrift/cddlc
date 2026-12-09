@@ -93,7 +93,7 @@ fn test_tagged_alias() {
 fn test_tagged_decode_verifies_tag() {
     let code = generate("timestamp = #6.1(uint)");
     assert!(code.contains("d.tag()?"));
-    assert!(code.contains("unexpected CBOR tag"));
+    assert!(code.contains("DecodeError::message(\"tag "));
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn test_optional_field_is_option() {
 #[test]
 fn test_required_field_missing_errors() {
     let code = generate("msg = { id: uint }");
-    assert!(code.contains("missing field"));
+    assert!(code.contains("DecodeError::message(\"member '"));
 }
 
 #[test]
