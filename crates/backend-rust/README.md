@@ -125,6 +125,26 @@ writing.  This produces canonical CBOR output required for COSE signing.
 | `.ge/.le N` | `assert!(v >= N)` etc. |
 | `.regexp "pat"` | Calls user-supplied `@regex-hook` function |
 
+## Decode errors
+
+With the `alloc` feature (on by default), `cddlc_runtime::errors::decode::<T>(bytes)`
+decodes all of `bytes` and, on failure, says where and why (dgtlrift/cddlc#164):
+
+| `DecodeFailure` | |
+|---|---|
+| `path` | from the root: `$.readings[1].value`, `$["a b"]`, `$[1]` for an integer key |
+| `offset` | the byte offset of the item at `path`, its tags included |
+| `found` | that item in diagnostic notation: `"x"`, `h'0102'`, `array(2)`, `1("x")` |
+| `expected` | what was expected there |
+| `constraint` | `true` when the item had the right type but broke a control (`.le 9`) |
+
+minicbor's error has the position of the item that failed, and the generated code
+gives its own errors (a missing or unknown member, a wrong tag, a broken control) one
+too; `cddlc_runtime::errors::explain(bytes, &err)` walks the input to it for the rest.
+`minicbor::decode` still works as before. The reference application
+(`<schema>-interop/rust/refapp.rs`, built as the crate's `src/bin/refapp.rs`) reports
+every field, and agrees with the other languages' (`scripts/decode-errors.py`).
+
 ## Known gaps and future enhancements
 
 - **`ciborium` and `cbor4ii` runtimes**: only `minicbor` is fully implemented; others are

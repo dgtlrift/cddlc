@@ -172,6 +172,11 @@ fn no_std_text(expr: &str) -> String {
     format!("cddlc_text({expr}).expect(\"fits its capacity\")")
 }
 
+thread_local! {
+    /// The enums `lift_inline_choices` made of members' inline choices.
+    static LIFTED: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+}
+
 /// The module with each member whose type is an inline choice of primitives
 /// or named types (`value: int / float`, `hashAlg: (int / tstr)`) given an
 /// enum of its own, `<rule>-<member>`, declared before the rule. A Rust type
@@ -197,6 +202,7 @@ fn lift_inline_choices(module: &IrModule) -> IrModule {
     }
     let mut out = module.clone();
     out.types.clear();
+    LIFTED.with(|l| l.borrow_mut().clear());
     let mut taken: std::collections::HashSet<SmolStr> = module.types.keys().cloned().collect();
     for (name, def) in &module.types {
         let mut def = def.clone();
@@ -219,6 +225,7 @@ fn lift_inline_choices(module: &IrModule) -> IrModule {
                 }
                 let Some(cs) = take(ty, &ename) else { continue };
                 taken.insert(ename.clone());
+                LIFTED.with(|l| l.borrow_mut().insert(ename.to_string()));
                 let mut seen = std::collections::HashSet::new();
                 let variants = cs
                     .into_iter()
@@ -631,6 +638,16 @@ fn emit_header(w: &mut IndentWriter, module: &IrModule, opts: &CodegenOptions) {
     w.line("ValidationFailed,");
     w.dedent();
     w.line("}");
+    if !opts.is_json() {
+        w.blank();
+        for l in DECODE_ERRORS.lines() {
+            if l.is_empty() {
+                w.blank();
+            } else {
+                w.line(l);
+            }
+        }
+    }
     w.dedent();
     w.line("}");
     let free: Vec<&str> = RUNTIME_TYPES
@@ -646,6 +663,12 @@ fn emit_header(w: &mut IndentWriter, module: &IrModule, opts: &CodegenOptions) {
 /// The module holding cddlc's runtime types (snake_case, so no rule's
 /// PascalCase type can take its name), and the types in it.
 const RUNTIME_MOD: &str = "cddlc_runtime";
+
+/// Decode errors that say where and why (dgtlrift/cddlc#164): minicbor's error
+/// has the position of the item that failed (the generated code gives its own
+/// errors one too), and `explain` walks the input to that position for the path
+/// from the root, the item's offset (its tags included) and the item found.
+const DECODE_ERRORS: &str = include_str!("decode_errors.rs.txt");
 const RUNTIME_TYPES: &[&str] = &["ErrorCode", "FieldError"];
 
 // ── Struct ────────────────────────────────────────────────────────────────────
@@ -1087,7 +1110,7 @@ fn emit_record_decode(
     }
     if let Some(ri) = repeated {
         w.line(&format!(
-            "let reps = count.checked_sub({required}).ok_or_else(|| DecodeError::message(\"{}: too few items\"))?;",
+            "let reps = count.checked_sub({required}).ok_or_else(|| DecodeError::message(\"{}: too few items\").at(_cddlc_p0))?;",
             s.name
         ));
         emit_repeat_check(w, s, &s.fields[ri], "reps", "DecodeError");
@@ -1103,7 +1126,9 @@ fn emit_record_decode(
             ));
             w.line("for _ in 0..reps {");
             w.indent();
-            w.line(&format!("let val = {decode_expr};"));
+            w.line(&format!(
+                "let _cddlc_pv = d.position(); let val = {decode_expr};"
+            ));
             emit_field_validation(
                 w,
                 &f.constraints,
@@ -1125,12 +1150,14 @@ fn emit_record_decode(
             w.line("if !more(d, len, i)? {");
             w.indent();
             w.line(&format!(
-                "return Err(DecodeError::message(\"{}: missing item '{}'\"));",
+                "return Err(DecodeError::message(\"{}: missing item '{}'\").at(_cddlc_p0));",
                 s.name, f.name
             ));
             w.dedent();
             w.line("}");
-            w.line(&format!("let {local} = {{ let val = {decode_expr};"));
+            w.line(&format!(
+                "let {local} = {{ let _cddlc_pv = d.position(); let val = {decode_expr};"
+            ));
             w.indent();
             emit_field_validation(
                 w,
@@ -1151,7 +1178,9 @@ fn emit_record_decode(
             };
             w.line(&format!("let {local} = if {cond} {{"));
             w.indent();
-            w.line(&format!("let val = {decode_expr};"));
+            w.line(&format!(
+                "let _cddlc_pv = d.position(); let val = {decode_expr};"
+            ));
             emit_field_validation(
                 w,
                 &f.constraints,
@@ -1167,7 +1196,7 @@ fn emit_record_decode(
     w.line("match len {");
     w.indent();
     w.line(&format!(
-        "Some(n) if i < n => return Err(DecodeError::message(\"{}: too many items\")),",
+        "Some(n) if i < n => return Err(DecodeError::message(\"{}: too many items\").at(_cddlc_p0)),",
         s.name
     ));
     w.line("None => {");
@@ -1175,7 +1204,7 @@ fn emit_record_decode(
     w.line("if d.datatype()? != minicbor::data::Type::Break {");
     w.indent();
     w.line(&format!(
-        "return Err(DecodeError::message(\"{}: too many items\"));",
+        "return Err(DecodeError::message(\"{}: too many items\").at(_cddlc_p0));",
         s.name
     ));
     w.dedent();
@@ -1214,14 +1243,19 @@ fn emit_struct_decode(
     w.line(&format!("impl<'b> Decode<'b, ()> for {} {{", type_name));
     w.indent();
     w.line("fn decode(d: &mut Decoder<'b>, ctx: &mut ()) -> Result<Self, DecodeError> {");
+    // Where the item starts: an error about it as a whole is there (dgtlrift/cddlc#164).
+    w.line("    let _cddlc_p0 = d.position();");
     w.indent();
 
     // Tag verification
     if let Some(tag) = s.tagged {
-        w.line(&format!("let t = d.tag()?;"));
+        w.line("let cddlc_pt = d.position(); let t = d.tag()?;");
         w.line(&format!("if t != minicbor::data::Tag::new({}) {{", tag.0));
         w.indent();
-        w.line("return Err(DecodeError::message(\"unexpected CBOR tag\"));");
+        w.line(&format!(
+            "return Err(DecodeError::message(\"tag {}\").at(cddlc_pt));",
+            tag.0
+        ));
         w.dedent();
         w.line("}");
     }
@@ -1302,7 +1336,10 @@ fn emit_struct_decode(
         w.line(&format!("{pattern} => {{"));
         w.indent();
         let decode_expr = decode_expr_for_in_module(&f.ty, opts, Some(module));
-        w.line(&format!("let val = {};", decode_expr));
+        w.line(&format!(
+            "let _cddlc_pv = d.position(); let val = {};",
+            decode_expr
+        ));
 
         // Inline validation
         emit_field_validation(
@@ -1335,7 +1372,7 @@ fn emit_struct_decode(
             ));
             if opts.no_std {
                 w.line(&format!(
-                    "let val = {};",
+                    "let _cddlc_pv = d.position(); let val = {};",
                     decode_expr_for_in_module(&r.val_ty, opts, Some(module))
                 ));
                 w.line("rest.insert(k, val).map_err(|_| DecodeError::message(\"map larger than its capacity\"))?;");
@@ -1354,7 +1391,7 @@ fn emit_struct_decode(
             });
             w.indent();
             w.line(&format!(
-                "let val = {};",
+                "let _cddlc_pv = d.position(); let val = {};",
                 decode_expr_for_in_module(&r.val_ty, opts, Some(module))
             ));
             w.line("rest.insert(cddlc_text(key)?, val).map_err(|_| DecodeError::message(\"map larger than its capacity\"))?;");
@@ -1362,7 +1399,7 @@ fn emit_struct_decode(
             w.line("}");
             if int_keys {
                 w.line(&format!(
-                    "_ => {{ return Err(DecodeError::message(\"{}: unknown member\")); }}",
+                    "_ => {{ return Err(DecodeError::message(\"no other members ({})\").at(d.position())); }}",
                     s.name
                 ));
             }
@@ -1370,7 +1407,7 @@ fn emit_struct_decode(
         Some(_) if int_keys => {
             w.line("CddlcKey::Text(key) => { rest.insert(key.to_string(), d.decode()?); }");
             w.line(&format!(
-                "_ => {{ return Err(DecodeError::message(\"{}: unknown member\")); }}",
+                "_ => {{ return Err(DecodeError::message(\"no other members ({})\").at(d.position())); }}",
                 s.name
             ));
         }
@@ -1378,7 +1415,7 @@ fn emit_struct_decode(
         // A map has only the members its schema gives it (RFC 8610 §3.5;
         // dgtlrift/cddlc#102), so a choice of maps decodes to the right one.
         None => w.line(&format!(
-            "_ => {{ return Err(DecodeError::message(\"{}: unknown member\")); }}",
+            "_ => {{ return Err(DecodeError::message(\"no other members ({})\").at(d.position())); }}",
             s.name
         )),
     }
@@ -1397,7 +1434,7 @@ fn emit_struct_decode(
         match &f.occurrence {
             Occurrence::Required => {
                 w.line(&format!(
-                    "{snake}: {local}.ok_or_else(|| DecodeError::message(\"missing field '{}'\" ))?,",
+                    "{snake}: {local}.ok_or_else(|| DecodeError::message(\"member '{}'\").at(_cddlc_p0))?,",
                     f.name
                 ));
             }
@@ -1686,13 +1723,18 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
     w.line(&format!("impl<'b> Decode<'b, ()> for {} {{", type_name));
     w.indent();
     w.line("fn decode(d: &mut Decoder<'b>, ctx: &mut ()) -> Result<Self, DecodeError> {");
+    // Where the item starts: an error about it as a whole is there (dgtlrift/cddlc#164).
+    w.line("    let _cddlc_p0 = d.position();");
     w.indent();
 
     if let Some(tag) = e.tagged {
-        w.line(&format!("let t = d.tag()?;"));
+        w.line("let cddlc_pt = d.position(); let t = d.tag()?;");
         w.line(&format!("if t != minicbor::data::Tag::new({}) {{", tag.0));
         w.indent();
-        w.line("return Err(DecodeError::message(\"unexpected CBOR tag\"));");
+        w.line(&format!(
+            "return Err(DecodeError::message(\"tag {}\").at(cddlc_pt));",
+            tag.0
+        ));
         w.dedent();
         w.line("}");
     }
@@ -1752,7 +1794,9 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
                 enum_name,
                 to_pascal_case(&v.name)
             )),
-            None => w.line("_ => Err(DecodeError::message(\"unknown enum variant\")),"),
+            None => {
+                w.line("_ => Err(DecodeError::message(\"one of the alternatives\").at(_cddlc_p0)),")
+            }
         }
         w.dedent();
         w.line("}");
@@ -1800,7 +1844,7 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
                 };
                 w.line(&format!("{lit} => Ok({}::{}({inner})),", enum_name, vname));
             }
-            w.line("_ => Err(DecodeError::message(\"unknown enum variant\")),");
+            w.line("_ => Err(DecodeError::message(\"one of the alternatives\").at(_cddlc_p0)),");
             w.dedent();
             w.line("}");
         } else {
@@ -1889,9 +1933,34 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
         // commit the first that decodes, so literal fields discriminate the union.
         w.line("_ => {");
         w.indent();
+        // A type or null (`info-list / null`): not null, it's that type, whose
+        // own error (at its path) is the error, as in the other languages
+        // (dgtlrift/cddlc#318, #164).
+        // Only a member's own choice: a named rule (`link = next / null`) is a
+        // choice, whose error is at it.
+        let or_null = e.variants.len() == 2
+            && e.variants
+                .iter()
+                .any(|v| matches!(v.ty, TypeRef::Primitive(Primitive::Null)))
+            && LIFTED.with(|l| l.borrow().contains(e.name.as_str()));
         for v in &e.variants {
             if let TypeRef::Named(n) = &v.ty {
                 let vname = to_pascal_case(&v.name);
+                if or_null {
+                    let call = if has_codec_fns(n, Some(module), opts) {
+                        format!("decode_{}(d, ctx)?", to_snake_case(n))
+                    } else {
+                        format!("<{} as Decode<'b, ()>>::decode(d, ctx)?", to_pascal_case(n))
+                    };
+                    if is_boxed(&e.name, &v.ty, module) {
+                        w.line(&format!(
+                            "return Ok({enum_name}::{vname}(Box::new({call})));"
+                        ));
+                    } else {
+                        w.line(&format!("return Ok({enum_name}::{vname}({call}));"));
+                    }
+                    continue;
+                }
                 w.line("{");
                 w.indent();
                 w.line("let mut probe = d.clone();");
@@ -1923,14 +1992,16 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
         }
         match &any {
             Some(x) => w.line(x),
-            None => w.line("Err(DecodeError::message(\"no enum variant matched\"))"),
+            // The type's decode returned already.
+            None if or_null => {}
+            None => w.line("Err(DecodeError::message(\"one of the alternatives\").at(_cddlc_p0))"),
         }
         w.dedent();
         w.line("}");
     } else if let Some(x) = &any {
         w.line(&format!("_ => {x},"));
     } else {
-        w.line("_ => Err(DecodeError::message(\"unexpected CBOR type for enum\")),");
+        w.line("_ => Err(DecodeError::message(\"one of the alternatives\").at(_cddlc_p0)),");
     }
 
     w.dedent();
@@ -2090,9 +2161,10 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions, module: &Ir
     w.line(&format!(
         "pub fn decode_{snake}(d: &mut Decoder<'_>, ctx: &mut ()) -> Result<{type_name}, DecodeError> {{"
     ));
+    w.line("    let _cddlc_p0 = d.position();");
     w.indent();
     if let Some(tag) = m.tagged {
-        w.line(&format!("if d.tag()? != minicbor::data::Tag::new({}) {{ return Err(DecodeError::message(\"unexpected CBOR tag\")); }}", tag.0));
+        w.line(&format!("let cddlc_pt = d.position(); if d.tag()? != minicbor::data::Tag::new({0}) {{ return Err(DecodeError::message(\"tag {0}\").at(cddlc_pt)); }}", tag.0));
     }
     w.line("let len = d.map()?;");
     w.line("let mut out = heapless::LinearMap::new();");
@@ -2190,13 +2262,14 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions, mo
     w.line(&format!(
         "pub fn decode_{snake}(d: &mut Decoder<'_>, ctx: &mut ()) -> Result<{type_name}, DecodeError> {{"
     ));
+    w.line("    let _cddlc_p0 = d.position();");
     w.indent();
     if let Some(tag) = a.tagged {
-        w.line(&format!("if d.tag()? != minicbor::data::Tag::new({}) {{ return Err(DecodeError::message(\"unexpected CBOR tag\")); }}", tag.0));
+        w.line(&format!("let cddlc_pt = d.position(); if d.tag()? != minicbor::data::Tag::new({0}) {{ return Err(DecodeError::message(\"tag {0}\").at(cddlc_pt)); }}", tag.0));
     }
     w.line("let len = d.array()?;");
     w.line(&format!(
-        "if let Some(n) = len {{ if n % {width} != 0 {{ return Err(DecodeError::message(\"{}: a partial group\")); }} }}",
+        "if let Some(n) = len {{ if n % {width} != 0 {{ return Err(DecodeError::message(\"{}: a partial group\").at(_cddlc_p0)); }} }}",
         a.name
     ));
     w.line(&format!("let mut out = {type_name}::new();"));
@@ -2209,7 +2282,7 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions, mo
     for f in &rec.fields {
         let local = field_local(&f.name);
         w.line(&format!(
-            "let {local} = {{ let val = {};",
+            "let {local} = {{ let _cddlc_pv = d.position(); let val = {};",
             decode_expr_for_in_module(&f.ty, opts, Some(module))
         ));
         w.indent();
@@ -2282,9 +2355,10 @@ fn emit_array_no_std(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions, 
     w.line(&format!(
         "pub fn decode_{snake}(d: &mut Decoder<'_>, ctx: &mut ()) -> Result<{type_name}, DecodeError> {{"
     ));
+    w.line("    let _cddlc_p0 = d.position();");
     w.indent();
     if let Some(tag) = a.tagged {
-        w.line(&format!("if d.tag()? != minicbor::data::Tag::new({}) {{ return Err(DecodeError::message(\"unexpected CBOR tag\")); }}", tag.0));
+        w.line(&format!("let cddlc_pt = d.position(); if d.tag()? != minicbor::data::Tag::new({0}) {{ return Err(DecodeError::message(\"tag {0}\").at(cddlc_pt)); }}", tag.0));
     }
     w.line("let len = d.array()?;");
     w.line("let mut out = heapless::Vec::new();");
@@ -2484,15 +2558,23 @@ fn emit_tagged_newtype_decode(
     w.line(&format!("impl<'b> Decode<'b, ()> for {} {{", type_name));
     w.indent();
     w.line("fn decode(d: &mut Decoder<'b>, ctx: &mut ()) -> Result<Self, DecodeError> {");
+    // Where the item starts: an error about it as a whole is there (dgtlrift/cddlc#164).
+    w.line("    let _cddlc_p0 = d.position();");
     w.indent();
-    w.line("let t = d.tag()?;");
+    w.line("let cddlc_pt = d.position(); let t = d.tag()?;");
     w.line(&format!("if t != minicbor::data::Tag::new({}) {{", tag.0));
     w.indent();
-    w.line("return Err(DecodeError::message(\"unexpected CBOR tag\"));");
+    w.line(&format!(
+        "return Err(DecodeError::message(\"tag {}\").at(cddlc_pt));",
+        tag.0
+    ));
     w.dedent();
     w.line("}");
     let decode_expr = decode_expr_for(inner, opts);
-    w.line(&format!("let val = {};", decode_expr));
+    w.line(&format!(
+        "let _cddlc_pv = d.position(); let val = {};",
+        decode_expr
+    ));
     emit_field_validation(w, constraints, "val", type_name);
     w.line("Ok(Self(val))");
     w.dedent();
@@ -2531,9 +2613,14 @@ fn emit_constrained_newtype_decode(
     w.line(&format!("impl<'b> Decode<'b, ()> for {} {{", type_name));
     w.indent();
     w.line("fn decode(d: &mut Decoder<'b>, ctx: &mut ()) -> Result<Self, DecodeError> {");
+    // Where the item starts: an error about it as a whole is there (dgtlrift/cddlc#164).
+    w.line("    let _cddlc_p0 = d.position();");
     w.indent();
     let decode_expr = decode_expr_for(inner, opts);
-    w.line(&format!("let val = {};", decode_expr));
+    w.line(&format!(
+        "let _cddlc_pv = d.position(); let val = {};",
+        decode_expr
+    ));
     emit_field_validation(w, constraints, "val", type_name);
     w.line("Ok(Self(val))");
     w.dedent();
@@ -2676,7 +2763,7 @@ fn decode_expr_for_in_module(
         // A tagged member must carry its tag, which is checked and consumed
         // before the value (dgtlrift/cddlc#47).
         TypeRef::Tagged(tag, inner) => format!(
-            "{{ if d.tag()? != minicbor::data::Tag::new({}) {{ return Err(DecodeError::message(\"unexpected CBOR tag\")); }} {} }}",
+            "{{ let cddlc_pt = d.position(); if d.tag()? != minicbor::data::Tag::new({0}) {{ return Err(DecodeError::message(\"tag {0}\").at(cddlc_pt)); }} {1} }}",
             tag.0,
             decode_expr_for_in_module(inner, opts, module)
         ),
@@ -2733,10 +2820,18 @@ fn emit_field_validation(
         if let Some(check) = constraint_to_rust_check(c, val_expr) {
             w.line(&format!("if !({check}) {{"));
             w.indent();
+            // At the value, a constraint (dgtlrift/cddlc#164).
             w.line(&format!(
-                "return Err(DecodeError::message(\"validation failed for field '{}'\"));",
-                field_name
+                "return Err(DecodeError::message({}).at(_cddlc_pv));",
+                cddlc_codegen::string_literal(
+                    &format!(
+                        "constraint: {}",
+                        cddlc_codegen::describe::constraint_description(c)
+                    ),
+                    cddlc_codegen::StringSyntax::Rust
+                )
             ));
+            let _ = field_name;
             w.dedent();
             w.line("}");
         }

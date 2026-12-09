@@ -187,6 +187,12 @@ pub fn generate(
     if langs.java {
         files.push(refapp::java_file(module, &dir, opts));
     }
+    if langs.rust && !opts.is_json() {
+        files.push(refapp::rust_file(module, &dir, opts));
+    }
+    if langs.c && !opts.is_json() {
+        files.push(refapp::c_file(module, &dir, opts));
+    }
 
     files
 }

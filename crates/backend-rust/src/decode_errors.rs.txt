@@ -1,0 +1,331 @@
+/// Decode errors that say where and why (dgtlrift/cddlc#164).
+#[cfg(feature = "alloc")]
+pub mod errors {
+    extern crate alloc;
+    use alloc::format;
+    use alloc::string::{String, ToString};
+    use minicbor::data::Type;
+    use minicbor::Decoder;
+
+    /// A failed decode: the path from the root to the item that failed
+    /// (`$.readings[1].value`), its byte offset, the item found (diagnostic
+    /// notation) and what was expected. A constraint error is an item of the
+    /// right type that breaks a control (`.le 9`).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DecodeFailure {
+        pub path: String,
+        pub offset: Option<usize>,
+        pub found: Option<String>,
+        pub expected: String,
+        pub constraint: bool,
+    }
+
+    impl core::fmt::Display for DecodeFailure {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(f, "{}: expected {}", self.path, self.expected)?;
+            match &self.found {
+                Some(x) => write!(f, ", found {x}"),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Decodes all of `bytes` as a `T`; a failure says where and why.
+    pub fn decode<'i, T: minicbor::Decode<'i, ()>>(bytes: &'i [u8]) -> Result<T, DecodeFailure> {
+        let mut d = Decoder::new(bytes);
+        match T::decode(&mut d, &mut ()) {
+            Ok(v) if d.position() == bytes.len() => Ok(v),
+            Ok(_) => Err(DecodeFailure {
+                path: "$".into(),
+                offset: Some(d.position()),
+                found: diag_at(bytes, d.position(), true),
+                expected: "the end of the input".into(),
+                constraint: false,
+            }),
+            Err(e) => Err(explain(bytes, &e)),
+        }
+    }
+
+    /// What a decode error says, with where it is in `bytes`.
+    pub fn explain(bytes: &[u8], e: &minicbor::decode::Error) -> DecodeFailure {
+        let mut msg = e.to_string();
+        if let Some(i) = msg.find(" at position ") {
+            let rest = &msg[i + 13..];
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            msg = format!("{}{}", &msg[..i], rest[digits..].trim_start_matches(':'));
+        }
+        if e.is_end_of_input() || (e.position().is_none() && !e.is_message()) {
+            return DecodeFailure {
+                path: "$".into(),
+                offset: None,
+                found: Some(msg),
+                expected: "well-formed CBOR".into(),
+                constraint: false,
+            };
+        }
+        let (constraint, expected) = match msg.strip_prefix("constraint: ") {
+            Some(m) => (true, m.to_string()),
+            None => (false, msg),
+        };
+        let Some((path, item, content)) = e.position().and_then(|p| locate(bytes, p)) else {
+            return DecodeFailure { path: "$".into(), offset: None, found: None, expected, constraint };
+        };
+        // A wrong tag: the whole item; otherwise what didn't match, a tag's content.
+        let found = if expected.starts_with("tag ") {
+            diag_at(bytes, item, false)
+        } else {
+            diag_at(bytes, content, false)
+        };
+        DecodeFailure { path, offset: Some(item), found, expected, constraint }
+    }
+
+    /// The path to the item at `pos`, its offset and its content's (after its
+    /// tags). A position on a map's key is that entry.
+    fn locate(b: &[u8], pos: usize) -> Option<(String, usize, usize)> {
+        walk(&mut Decoder::new(b), pos, String::from("$"))
+    }
+
+    fn after_tags(d: &mut Decoder<'_>) -> Option<usize> {
+        while d.datatype().ok()? == Type::Tag {
+            d.tag().ok()?;
+        }
+        Some(d.position())
+    }
+
+    fn walk(d: &mut Decoder<'_>, pos: usize, path: String) -> Option<(String, usize, usize)> {
+        let start = d.position();
+        let content = after_tags(d)?;
+        if pos <= content {
+            return Some((path, start, content));
+        }
+        match d.datatype().ok()? {
+            Type::Array | Type::ArrayIndef => {
+                let len = d.array().ok()?;
+                let mut i = 0u64;
+                while len != Some(i) && d.datatype().ok()? != Type::Break {
+                    let es = d.position();
+                    let mut p = d.probe();
+                    p.skip().ok()?;
+                    let ee = p.position();
+                    if pos >= es && pos < ee {
+                        return walk(d, pos, format!("{path}[{i}]"));
+                    }
+                    d.skip().ok()?;
+                    i += 1;
+                }
+                Some((path, start, content))
+            }
+            Type::Map | Type::MapIndef => {
+                let len = d.map().ok()?;
+                let mut i = 0u64;
+                while len != Some(i) && d.datatype().ok()? != Type::Break {
+                    let ks = d.position();
+                    let seg = key_seg(&mut d.probe())?;
+                    d.skip().ok()?;
+                    let vs = d.position();
+                    let mut p = d.probe();
+                    p.skip().ok()?;
+                    let ve = p.position();
+                    if pos >= ks && pos < vs {
+                        let mut v = d.probe();
+                        let vc = after_tags(&mut v)?;
+                        return Some((format!("{path}{seg}"), vs, vc));
+                    }
+                    if pos >= vs && pos < ve {
+                        return walk(d, pos, format!("{path}{seg}"));
+                    }
+                    d.skip().ok()?;
+                    i += 1;
+                }
+                Some((path, start, content))
+            }
+            _ => Some((path, start, content)),
+        }
+    }
+
+    /// A map key as a step: `.name`, `["a b"]` (a JSON string), or `[1]`.
+    fn key_seg(d: &mut Decoder<'_>) -> Option<String> {
+        Some(match d.datatype().ok()? {
+            Type::String => {
+                let k = d.str().ok()?;
+                let mut cs = k.chars();
+                let ident = cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if ident {
+                    format!(".{k}")
+                } else {
+                    format!("[{}]", json_quote(k))
+                }
+            }
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("[{}]", d.u64().ok()?),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 => format!("[{}]", d.i64().ok()?),
+            Type::Int => format!("[{}]", i128::from(d.int().ok()?)),
+            _ => format!("[{}]", diag(d)?),
+        })
+    }
+
+    fn json_quote(s: &str) -> String {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn diag_at(b: &[u8], at: usize, skip_tags: bool) -> Option<String> {
+        let mut d = Decoder::new(b);
+        d.set_position(at);
+        if skip_tags {
+            after_tags(&mut d)?;
+        }
+        diag(&mut d)
+    }
+
+    /// An item in short diagnostic notation, as every language's report writes it.
+    fn diag(d: &mut Decoder<'_>) -> Option<String> {
+        Some(match d.datatype().ok()? {
+            Type::Bool => d.bool().ok()?.to_string(),
+            Type::Null => {
+                d.null().ok()?;
+                "null".into()
+            }
+            Type::Undefined => {
+                d.undefined().ok()?;
+                "undefined".into()
+            }
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => d.u64().ok()?.to_string(),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 => d.i64().ok()?.to_string(),
+            Type::Int => i128::from(d.int().ok()?).to_string(),
+            Type::F16 => {
+                // Read here: minicbor's f16() needs its `half` feature.
+                let at = d.position();
+                let b = d.input().get(at + 1..at + 3)?;
+                d.skip().ok()?;
+                float_text(half(u16::from_be_bytes([b[0], b[1]])))
+            }
+            Type::F32 => float_text(d.f32().ok()? as f64),
+            Type::F64 => float_text(d.f64().ok()?),
+            Type::String => quote(d.str().ok()?),
+            Type::StringIndef => {
+                let mut t = String::new();
+                for c in d.str_iter().ok()? {
+                    t.push_str(c.ok()?);
+                }
+                quote(&t)
+            }
+            Type::Bytes => hex(d.bytes().ok()?),
+            Type::BytesIndef => {
+                let mut v = alloc::vec::Vec::new();
+                for c in d.bytes_iter().ok()? {
+                    v.extend_from_slice(c.ok()?);
+                }
+                hex(&v)
+            }
+            Type::Array | Type::ArrayIndef => format!("array({})", count(d, false)?),
+            Type::Map | Type::MapIndef => format!("map({})", count(d, true)?),
+            Type::Tag => {
+                let t = d.tag().ok()?;
+                format!("{}({})", t.as_u64(), diag(d)?)
+            }
+            Type::Simple => format!("simple({})", d.simple().ok()?),
+            _ => return None,
+        })
+    }
+
+    fn half(h: u16) -> f64 {
+        let (e, m) = ((h >> 10) & 0x1f, f64::from(h & 0x3ff));
+        let v = match e {
+            // Powers of two from their bits: powi needs std.
+            0 => m * f64::from_bits(999 << 52),
+            31 if m == 0.0 => f64::INFINITY,
+            31 => f64::NAN,
+            _ => (1.0 + m / 1024.0) * f64::from_bits((u64::from(e) + 1008) << 52),
+        };
+        if h & 0x8000 != 0 { -v } else { v }
+    }
+
+    fn count(d: &mut Decoder<'_>, map: bool) -> Option<u64> {
+        let len = if map { d.map().ok()? } else { d.array().ok()? };
+        if let Some(n) = len {
+            return Some(n);
+        }
+        let mut n = 0;
+        while d.datatype().ok()? != Type::Break {
+            d.skip().ok()?;
+            if map {
+                d.skip().ok()?;
+            }
+            n += 1;
+        }
+        Some(n)
+    }
+
+    fn quote(s: &str) -> String {
+        let long = s.chars().count() > 32;
+        let q: String = s.chars().take(32).collect();
+        format!(
+            "\"{}{}\"",
+            q.replace('\\', "\\\\").replace('"', "\\\""),
+            if long { "..." } else { "" }
+        )
+    }
+
+    fn hex(b: &[u8]) -> String {
+        let mut out = String::from("h'");
+        for x in b.iter().take(16) {
+            out.push_str(&format!("{x:02x}"));
+        }
+        if b.len() > 16 {
+            out.push_str("...");
+        }
+        out.push('\'');
+        out
+    }
+
+    /// A float as Python writes it (`1.5`, `0.0`, `1e+16`), so every language's
+    /// report agrees.
+    pub fn float_text(f: f64) -> String {
+        if f.is_nan() {
+            return "nan".into();
+        }
+        if f.is_infinite() {
+            return if f > 0.0 { "inf".into() } else { "-inf".into() };
+        }
+        if f == 0.0 {
+            return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        }
+        let e = format!("{:e}", f.abs());
+        let (mant, exp) = e.split_once('e').unwrap_or((&e, "0"));
+        let exp: i32 = exp.parse().unwrap_or(0);
+        let digits: String = mant.chars().filter(|c| *c != '.').collect();
+        let sign = if f < 0.0 { "-" } else { "" };
+        if (-4..16).contains(&exp) {
+            let point = exp + 1;
+            let s = if point <= 0 {
+                format!("0.{}{}", "0".repeat((-point) as usize), digits)
+            } else if point as usize >= digits.len() {
+                format!("{}{}.0", digits, "0".repeat(point as usize - digits.len()))
+            } else {
+                format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+            };
+            return format!("{sign}{s}");
+        }
+        let m = if digits.len() == 1 {
+            digits.clone()
+        } else {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        };
+        format!("{sign}{m}e{}{:02}", if exp < 0 { "-" } else { "+" }, exp.abs())
+    }
+}

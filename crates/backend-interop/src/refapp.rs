@@ -1175,6 +1175,434 @@ func main() {
 }
 "#;
 
+// ── C ─────────────────────────────────────────────────────────────────────────
+
+/// The C application: `<dir>/c/refapp.c`, built with the generated library
+/// (`add_executable(refapp test/refapp.c)` beside its test) (dgtlrift/cddlc#164).
+pub fn c_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/c/refapp.c"),
+        content: c_app(module, opts),
+    }
+}
+
+fn c_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    // C renames a rule named like a C library type (#154).
+    let renames = cddlc_codegen::c_reserved_renames(module);
+    let pfx = cddlc_codegen::to_snake_case(&module.name);
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::CBlock) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "\n/* Reference application (C): decodes, re-encodes and reports (docs/interop.md). */\n",
+    );
+    s.push_str(&format!("#include \"{}.h\"\n", module.name));
+    s.push_str(C_PRELUDE.replace("PFX", &pfx).as_str());
+    s.push_str("\n/* Decodes one item of `kind`, all of buf, and encodes it again into out. */\n");
+    s.push_str("static int one_codec(const char *kind, const uint8_t *buf, size_t len, uint8_t *out, size_t cap, size_t *out_len, int *encode_failed) {\n");
+    s.push_str("    nanocbor_value_t dec;\n    nanocbor_encoder_t enc;\n    int rc;\n");
+    s.push_str("    nanocbor_decoder_init(&dec, buf, len);\n    *encode_failed = 0;\n");
+    for name in module.types.keys() {
+        let c = cddlc_codegen::to_snake_case(renames.get(name).map(|s| s.as_str()).unwrap_or(name));
+        s.push_str(&format!(
+            "    if (strcmp(kind, {name:?}) == 0) {{\n        {c}_t *v = calloc(1, sizeof *v);\n        if (!v) return -2;\n        rc = {pfx}_{c}_decode(&dec, v, &app_cb, NULL);\n        if (rc == 0 && dec.cur != buf + len) rc = trailing(dec.cur);\n        if (rc == 0) {{\n            nanocbor_encoder_init(&enc, out, cap);\n            if ({pfx}_{c}_encode(&enc, v) < 0 || nanocbor_encoded_len(&enc) > cap) *encode_failed = 1;\n            *out_len = nanocbor_encoded_len(&enc);\n        }}\n        free(v); /* a recursive member's memory too, at exit */\n        return rc;\n    }}\n"
+        ));
+    }
+    s.push_str("    return -2;\n}\n\nstatic const char *ORDER[] = {\n");
+    for t in types(module) {
+        s.push_str(&format!("    {t:?},\n"));
+    }
+    s.push_str("    NULL,\n};\n");
+    s.push_str(&C_MAIN.replace("PFX", &pfx));
+    s
+}
+
+const C_PRELUDE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void *app_alloc(void *ctx, size_t size) { (void)ctx; return calloc(1, size); }
+static void app_release(void *ctx, void *ptr) { (void)ctx; free(ptr); }
+static const PFX_callbacks_t app_cb = { .alloc = app_alloc, .release = app_release };
+
+/* Bytes left after the item: an error there. */
+static const uint8_t *trailing_at;
+static int trailing(const uint8_t *at) { trailing_at = at; return -3; }
+"#;
+
+const C_MAIN: &str = r#"
+static void hex(const uint8_t *b, size_t n, char *out) {
+    size_t i;
+    for (i = 0; i < n; i++) sprintf(out + 2 * i, "%02x", b[i]);
+    out[2 * n] = 0;
+}
+
+static void json_str(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') fprintf(f, "\\%c", c);
+        else if (c == '\n') fputs("\\n", f);
+        else if (c == '\r') fputs("\\r", f);
+        else if (c == '\t') fputs("\\t", f);
+        else if (c < 0x20) fprintf(f, "\\u%04x", c);
+        else fputc(c, f);
+    }
+    fputc('"', f);
+}
+
+/* One decode and re-encode, reported as one line of JSON; the exit code. */
+static int one(FILE *f, const char *kind, const char *cmd, const uint8_t *buf, size_t len, long index, const char *out_path) {
+    static uint8_t out[1 << 20];
+    size_t out_len = 0;
+    int encode_failed, rc, code;
+    char *h = malloc(2 * (len > sizeof out ? len : sizeof out) + 1);
+    PFX_decode_error_reset();
+    rc = one_codec(kind, buf, len, out, sizeof out, &out_len, &encode_failed);
+    fprintf(f, "{\"language\":\"c\",\"type\":");
+    json_str(f, kind);
+    fprintf(f, ",\"command\":");
+    json_str(f, cmd);
+    hex(buf, len, h);
+    fprintf(f, ",\"input\":\"%s\"", h);
+    if (rc == -3) {
+        fprintf(f, ",\"outcome\":\"decode-error\",\"error\":{\"message\":\"bytes after the item\",\"path\":\"$\",\"expected\":\"the end of the input\",\"offset\":%lu}", (unsigned long)(trailing_at - buf));
+        code = 1;
+    } else if (rc != 0) {
+        /* A decode error says where and why (dgtlrift/cddlc#164). */
+        PFX_decode_error_t e;
+        char msg[600];
+        PFX_decode_error(buf, len, &e);
+        snprintf(msg, sizeof msg, "DecodeError: %s: expected %s%s%s", e.path, e.expected, e.found[0] ? ", found " : "", e.found);
+        fprintf(f, ",\"outcome\":\"%s\",\"error\":{\"message\":", e.constraint ? "constraint-violation" : "decode-error");
+        json_str(f, msg);
+        fprintf(f, ",\"path\":");
+        json_str(f, e.path);
+        fprintf(f, ",\"expected\":");
+        json_str(f, e.expected);
+        if (e.found[0]) {
+            fprintf(f, ",\"found\":");
+            json_str(f, e.found);
+        }
+        if (e.has_offset) fprintf(f, ",\"offset\":%lu", (unsigned long)e.offset);
+        fputc('}', f);
+        code = 1;
+    } else if (encode_failed) {
+        fprintf(f, ",\"outcome\":\"crash\",\"error\":{\"message\":\"encode failed\"}");
+        code = 3;
+    } else {
+        int same = out_len == len && memcmp(out, buf, len) == 0;
+        hex(out, out_len, h);
+        fprintf(f, ",\"outcome\":\"%s\",\"output\":\"%s\"", same ? "ok" : "mismatch", h);
+        code = !same && strcmp(cmd, "roundtrip") == 0 ? 1 : 0;
+        if (out_path) {
+            FILE *o = fopen(out_path, "wb");
+            if (o) {
+                fwrite(out, 1, out_len, o);
+                fclose(o);
+            }
+        }
+    }
+    if (index >= 0) fprintf(f, ",\"index\":%ld", index);
+    fputs("}\n", f);
+    free(h);
+    return code;
+}
+
+static uint8_t *read_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    uint8_t *b;
+    long n;
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    b = malloc(n > 0 ? (size_t)n : 1);
+    *len = fread(b, 1, (size_t)n, f);
+    fclose(f);
+    return b;
+}
+
+static const char *USAGE = "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE] | batch --type T --in ITEMS.hex [--report FILE]";
+
+int main(int argc, char **argv) {
+    const char *kind = NULL, *in = NULL, *out = NULL, *report = NULL, *cmd;
+    FILE *f = stdout;
+    uint8_t *data;
+    size_t len;
+    int i, known = 0, code = 0;
+    if (argc < 2 || (strcmp(argv[1], "types") && strcmp(argv[1], "decode") && strcmp(argv[1], "roundtrip") && strcmp(argv[1], "batch"))) {
+        fprintf(stderr, "%s\n", USAGE);
+        return 2;
+    }
+    cmd = argv[1];
+    if (strcmp(cmd, "types") == 0) {
+        for (i = 0; ORDER[i]; i++) printf("%s\n", ORDER[i]);
+        return 0;
+    }
+    if ((argc - 2) % 2 != 0) {
+        fprintf(stderr, "refapp: options take a value\n");
+        return 2;
+    }
+    for (i = 2; i + 1 < argc; i += 2) {
+        if (strcmp(argv[i], "--type") == 0) kind = argv[i + 1];
+        else if (strcmp(argv[i], "--in") == 0) in = argv[i + 1];
+        else if (strcmp(argv[i], "--out") == 0) out = argv[i + 1];
+        else if (strcmp(argv[i], "--report") == 0) report = argv[i + 1];
+    }
+    for (i = 0; kind && ORDER[i]; i++) known |= strcmp(ORDER[i], kind) == 0;
+    if (!known || !in || !(data = read_file(in, &len))) {
+        fprintf(stderr, "refapp: --type <one of `refapp types`> and --in <file> are required\n");
+        return 2;
+    }
+    if (report && !(f = fopen(report, "w"))) return 2;
+    if (strcmp(cmd, "batch") == 0) {
+        /* One item per line, in hex; one report per line, with its index
+         * (dgtlrift/cddlc#281). Exit: the worst of the items' codes. */
+        char *text = malloc(len + 1), *line, *save = NULL;
+        long n = 0;
+        memcpy(text, data, len);
+        text[len] = 0;
+        for (line = strtok_r(text, " \t\r\n", &save); line; line = strtok_r(NULL, " \t\r\n", &save), n++) {
+            size_t k, m = strlen(line) / 2;
+            uint8_t *item = malloc(m ? m : 1);
+            for (k = 0; k < m; k++) {
+                unsigned v;
+                if (sscanf(line + 2 * k, "%2x", &v) != 1) {
+                    fprintf(stderr, "refapp: line %ld isn't hex\n", n);
+                    return 2;
+                }
+                item[k] = (uint8_t)v;
+            }
+            i = one(f, kind, "decode", item, m, n, NULL);
+            if (i > code) code = i;
+            free(item);
+        }
+        free(text);
+    } else {
+        code = one(f, kind, cmd, data, len, -1, out);
+    }
+    if (f != stdout) fclose(f);
+    free(data);
+    return code;
+}
+"#;
+
+// ── Rust ──────────────────────────────────────────────────────────────────────
+
+/// The Rust application: `<dir>/rust/refapp.rs`, to put in the generated crate
+/// as `src/bin/refapp.rs`; `cargo build --bin refapp` (dgtlrift/cddlc#164).
+pub fn rust_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/rust/refapp.rs"),
+        content: rust_app(module, opts),
+    }
+}
+
+fn rust_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    // Rust renames a rule whose type would hide one the crate uses (#191).
+    let renames = cddlc_codegen::rust_reserved_renames(module);
+    let krate = format!("{}_cbor", cddlc_codegen::to_snake_case(&module.name));
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "\n//! Reference application (Rust): decodes, re-encodes and reports (docs/interop.md).\n",
+    );
+    s.push_str(
+        "//! Put it in the generated crate as src/bin/refapp.rs: cargo build --bin refapp\n\n",
+    );
+    s.push_str(&format!(
+        "use {krate}::cddlc_runtime::errors::{{self, DecodeFailure}};\n\n"
+    ));
+    s.push_str("/// The types, by CDDL name: decode bytes to a value and encode it again.\n");
+    s.push_str("fn codec(kind: &str, data: &[u8]) -> Option<Result<Result<Vec<u8>, String>, DecodeFailure>> {\n");
+    s.push_str("    Some(match kind {\n");
+    for (name, def) in &module.types {
+        let ty = renamed(name, &renames);
+        let flat = matches!(def, cddlc_ir::TypeDef::Array(a) if a.flat);
+        if flat {
+            let snake = cddlc_codegen::to_snake_case(name);
+            s.push_str(&format!(
+                "        {name:?} => {{\n            let mut d = minicbor::Decoder::new(data);\n            match {krate}::decode_{snake}(&mut d, &mut ()) {{\n                Ok(v) if d.position() == data.len() => Ok(encode_with(|e| {krate}::encode_{snake}(&v, e, &mut ()))),\n                Ok(_) => Err(DecodeFailure {{ path: \"$\".into(), offset: Some(d.position()), found: None, expected: \"the end of the input\".into(), constraint: false }}),\n                Err(e) => Err(errors::explain(data, &e)),\n            }}\n        }}\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "        {name:?} => errors::decode::<{krate}::{ty}>(data).map(|v| minicbor::to_vec(&v).map_err(|e| e.to_string())),\n"
+            ));
+        }
+    }
+    s.push_str("        _ => return None,\n    })\n}\n\n");
+    s.push_str("const ORDER: &[&str] = &[\n");
+    for t in types(module) {
+        s.push_str(&format!("    {t:?},\n"));
+    }
+    s.push_str("];\n");
+    s.push_str(RUST_MAIN);
+    s
+}
+
+const RUST_MAIN: &str = r##"
+#[allow(dead_code)]
+fn encode_with(
+    f: impl FnOnce(&mut minicbor::Encoder<&mut Vec<u8>>) -> Result<(), minicbor::encode::Error<core::convert::Infallible>>,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    f(&mut minicbor::Encoder::new(&mut buf)).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// One decode and re-encode: the report (one line of JSON), the exit code, the bytes.
+fn one(kind: &str, cmd: &str, data: &[u8], index: Option<usize>) -> (String, i32, Option<Vec<u8>>) {
+    let mut fields = vec![
+        ("language", json_str("rust")),
+        ("type", json_str(kind)),
+        ("command", json_str(cmd)),
+        ("input", json_str(&hex(data))),
+    ];
+    let (code, bytes) = match std::panic::catch_unwind(|| codec(kind, data).expect("a known type")) {
+        Err(_) => {
+            fields.push(("outcome", json_str("crash")));
+            fields.push(("error", format!("{{\"message\":{}}}", json_str("panic"))));
+            (3, None)
+        }
+        Ok(Err(f)) => {
+            fields.push(("outcome", json_str(if f.constraint { "constraint-violation" } else { "decode-error" })));
+            // A DecodeFailure says where and why (dgtlrift/cddlc#164).
+            let mut e = vec![
+                format!("\"message\":{}", json_str(&format!("DecodeError: {f}"))),
+                format!("\"path\":{}", json_str(&f.path)),
+                format!("\"expected\":{}", json_str(&f.expected)),
+            ];
+            if let Some(x) = &f.found {
+                e.push(format!("\"found\":{}", json_str(x)));
+            }
+            if let Some(o) = f.offset {
+                e.push(format!("\"offset\":{o}"));
+            }
+            fields.push(("error", format!("{{{}}}", e.join(","))));
+            (1, None)
+        }
+        Ok(Ok(Err(msg))) => {
+            fields.push(("outcome", json_str("crash")));
+            fields.push(("error", format!("{{\"message\":{}}}", json_str(&format!("encode: {msg}")))));
+            (3, None)
+        }
+        Ok(Ok(Ok(out))) => {
+            let same = out == data;
+            fields.push(("outcome", json_str(if same { "ok" } else { "mismatch" })));
+            fields.push(("output", json_str(&hex(&out))));
+            (if !same && cmd == "roundtrip" { 1 } else { 0 }, Some(out))
+        }
+    };
+    if let Some(i) = index {
+        fields.push(("index", i.to_string()));
+    }
+    let body: Vec<String> = fields.iter().map(|(k, v)| format!("{}:{v}", json_str(k))).collect();
+    (format!("{{{}}}", body.join(",")), code, bytes)
+}
+
+fn write(text: &str, report: Option<&String>) {
+    match report {
+        Some(p) => {
+            let _ = std::fs::write(p, text);
+        }
+        None => println!("{text}"),
+    }
+}
+
+const USAGE: &str = "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE] | batch --type T --in ITEMS.hex [--report FILE]";
+
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let argv: Vec<String> = std::env::args().collect();
+    let cmd = argv.get(1).map(String::as_str).unwrap_or("");
+    if !["types", "decode", "roundtrip", "batch"].contains(&cmd) {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    }
+    if cmd == "types" {
+        println!("{}", ORDER.join("\n"));
+        return;
+    }
+    let rest = &argv[2..];
+    if rest.len() % 2 != 0 {
+        eprintln!("refapp: options take a value");
+        std::process::exit(2);
+    }
+    let args: std::collections::HashMap<&str, &String> = rest.chunks(2).map(|c| (c[0].as_str(), &c[1])).collect();
+    let (Some(kind), Some(path)) = (args.get("--type"), args.get("--in")) else {
+        eprintln!("refapp: --type <one of `refapp types`> and --in <file> are required");
+        std::process::exit(2);
+    };
+    if !ORDER.contains(&kind.as_str()) {
+        eprintln!("refapp: --type <one of `refapp types`> and --in <file> are required");
+        std::process::exit(2);
+    }
+    let Ok(data) = std::fs::read(path) else {
+        eprintln!("refapp: can't read {path}");
+        std::process::exit(2);
+    };
+    let report = args.get("--report").copied();
+    if cmd == "batch" {
+        // One item per line, in hex; one report per line, with its index
+        // (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+        let text = String::from_utf8_lossy(&data).into_owned();
+        let mut lines = Vec::new();
+        let mut code = 0;
+        for (i, line) in text.split_whitespace().enumerate() {
+            let Some(item) = unhex(line) else {
+                eprintln!("refapp: line {i} isn't hex");
+                std::process::exit(2);
+            };
+            let (r, c, _) = one(kind, "decode", &item, Some(i));
+            lines.push(r);
+            code = code.max(c);
+        }
+        write(&lines.join("\n"), report);
+        std::process::exit(code);
+    }
+    let (r, code, bytes) = one(kind, cmd, &data, None);
+    if let (Some(out), Some(b)) = (args.get("--out"), bytes) {
+        let _ = std::fs::write(out, b);
+    }
+    write(&r, report);
+    std::process::exit(code);
+}
+"##;
+
 // ── Node.js ───────────────────────────────────────────────────────────────────
 
 /// The Node.js application: `<dir>/nodejs/refapp.ts`, to put in the generated

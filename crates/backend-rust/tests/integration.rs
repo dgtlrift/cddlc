@@ -235,7 +235,9 @@ fn test_tagged_alias() {
 fn test_tagged_decode_verifies_tag() {
     let g = compile("timestamp = #6.1(uint)");
     assert!(g.lib_rs.contains("d.tag()?"));
-    assert!(g.lib_rs.contains("unexpected CBOR tag"));
+    assert!(g
+        .lib_rs
+        .contains("DecodeError::message(\"tag 1\").at(cddlc_pt)"));
 }
 
 #[test]
@@ -279,7 +281,9 @@ fn test_optional_field_is_option() {
 #[test]
 fn test_required_field_missing_errors() {
     let g = compile("msg = { id: uint }");
-    assert!(g.lib_rs.contains("missing field"));
+    assert!(g
+        .lib_rs
+        .contains("DecodeError::message(\"member 'id'\").at(_cddlc_p0)"));
 }
 
 #[test]
@@ -288,7 +292,7 @@ fn test_unknown_field_rejected() {
     let g = compile("msg = { id: uint }");
     assert!(
         g.lib_rs
-            .contains("_ => { return Err(DecodeError::message(\"msg: unknown member\")); }"),
+            .contains("_ => { return Err(DecodeError::message(\"no other members (msg)\").at(d.position())); }"),
         "{}",
         g.lib_rs
     );
@@ -643,7 +647,7 @@ fn test_member_typed_true_is_a_bool() {
     let cbor = compile(src).lib_rs;
     assert!(cbor.contains("pub present: Option<bool>,"), "{cbor}");
     assert!(
-        cbor.contains("validation failed for field 'present'"),
+        cbor.contains("DecodeError::message(\"constraint: "),
         "{cbor}"
     );
     assert!(cbor.contains("pub enabled: Option<bool>,"), "{cbor}");
@@ -686,7 +690,7 @@ fn test_tagged_member_writes_and_checks_tag() {
     let out = compile("reading = { stamp: #6.1(uint), times: [* #6.1(uint)] }");
     let lib = &out.lib_rs;
     assert!(lib.contains("e.str(\"stamp\")?;\n        e.tag(minicbor::data::Tag::new(1))?;\n        e.u64(self.stamp)?;"), "{lib}");
-    assert!(lib.contains("let val = { if d.tag()? != minicbor::data::Tag::new(1) { return Err(DecodeError::message(\"unexpected CBOR tag\")); } d.u64()? };"), "{lib}");
+    assert!(lib.contains("let val = { let cddlc_pt = d.position(); if d.tag()? != minicbor::data::Tag::new(1) { return Err(DecodeError::message(\"tag 1\").at(cddlc_pt)); } d.u64()? };"), "{lib}");
     // A repeated tagged member's items each carry the tag.
     assert!(
         lib.contains("pub type ReadingTimes = Vec<minicbor::data::Tagged<1, u64>>;"),

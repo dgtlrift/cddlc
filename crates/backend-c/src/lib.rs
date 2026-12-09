@@ -158,6 +158,11 @@ add_library({name}_cbor
     ${{NANOCBOR_SOURCES}}
 )
 target_include_directories({name}_cbor PUBLIC include ${{nanocbor_SOURCE_DIR}}/include)
+# Decode errors format floats (fabs, dgtlrift/cddlc#164): the math library where
+# there is one.
+if(NOT MSVC)
+    target_link_libraries({name}_cbor PUBLIC m)
+endif()
 
 # Tests (requires Unity test framework)
 enable_testing()
@@ -234,6 +239,33 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("size_t          index;");
     w.dedent();
     w.line(&format!("}} {}_field_err_t;", to_snake_case(name)));
+    w.blank();
+
+    // Decode errors that say where and why (dgtlrift/cddlc#164).
+    let pfx = to_snake_case(name);
+    w.line("/* Decode errors that say where and why (dgtlrift/cddlc#164): after a decode");
+    w.line(&format!(
+        " * returns < 0, {pfx}_decode_error(buf, len, &err) fills err: the path from the"
+    ));
+    w.line(" * root, the byte offset of the item there (its tags included), the item in");
+    w.line(&format!(
+        " * diagnostic notation and what was expected. Call {pfx}_decode_error_reset()"
+    ));
+    w.line(" * before a decode whose failure you'll explain. Per thread with C11 threads. */");
+    w.line("typedef struct {");
+    w.indent();
+    w.line("char path[256];");
+    w.line("size_t offset;");
+    w.line("bool has_offset;");
+    w.line("char found[128];");
+    w.line("char expected[96];");
+    w.line("bool constraint;");
+    w.dedent();
+    w.line(&format!("}} {pfx}_decode_error_t;"));
+    w.line(&format!("void {pfx}_decode_error_reset(void);"));
+    w.line(&format!(
+        "void {pfx}_decode_error(const uint8_t *buf, size_t len, {pfx}_decode_error_t *err);"
+    ));
     w.blank();
 
     // ── Callbacks ─────────────────────────────────────────────────────────────
@@ -496,6 +528,18 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     }
     w.line(&format!("#include \"{name}.h\""));
     w.line("#include <string.h>");
+    w.line("#include <stdio.h>");
+    w.line("#include <stdlib.h>");
+    w.line("#include <math.h>");
+    w.blank();
+    // Decode errors that say where and why (dgtlrift/cddlc#164).
+    for l in DECODE_ERRORS.replace("PFX", &to_snake_case(name)).lines() {
+        if l.is_empty() {
+            w.blank();
+        } else {
+            w.line(l);
+        }
+    }
     w.blank();
     if cddlc_codegen::module_uses_bits(module) {
         w.line("/* `.bits`: only the bits `m` has set may be set (bit n is bit n % 8 of byte n / 8). */");
@@ -524,7 +568,138 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         emit_release_fn(&mut w, def, module, &to_snake_case(name), false);
     }
 
-    w.finish()
+    instrument_decoders(&w.finish())
+}
+
+/// The C runtime's decode errors (`PFX` is the module's prefix).
+const DECODE_ERRORS: &str = include_str!("decode_errors.c.txt");
+
+/// Each decode function, failing, records where and why (dgtlrift/cddlc#164):
+/// a read nanocbor refuses at the item it was at (it doesn't advance), a
+/// broken control at the value, a wrong tag at the tag, an unknown member at
+/// its value, a missing one at the map, anything else at the item. The first
+/// failure, the innermost, is kept, so a decode function returning another's
+/// failure changes nothing.
+fn instrument_decoders(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + src.len() / 4);
+    let mut in_decode = false;
+    let mut pending: Option<String> = None;
+    // The decoder an inline choice's probes copy: its value's position.
+    let mut probe_src: Option<String> = None;
+    for line in src.lines() {
+        let t = line.trim_start();
+        let indent = &line[..line.len() - t.len()];
+        if line.starts_with("int ")
+            && line.contains("_decode(nanocbor_value_t *dec,")
+            && line.ends_with('{')
+        {
+            in_decode = true;
+            out.push_str(line);
+            out.push_str("\n    const uint8_t *cddlc_p0 = dec->cur, *cddlc_pv = dec->cur, *cddlc_pt = dec->cur;\n    (void)cddlc_p0; (void)cddlc_pv; (void)cddlc_pt;\n");
+            continue;
+        }
+        if in_decode && line == "}" {
+            in_decode = false;
+            pending = None;
+        }
+        if in_decode {
+            if let Some(d) = t
+                .strip_prefix("nanocbor_value_t _probe = *(")
+                .and_then(|r| r.strip_suffix(");"))
+            {
+                probe_src = Some(d.to_string());
+            }
+        }
+        // An alternative tried on a probe and refused leaves no failure: the
+        // choice's own (or the next alternative's) is the one.
+        if in_decode
+            && t.contains("_decode(&probe,")
+            && t.contains("== 0)")
+            && !t.contains("return -1;")
+        {
+            out.push_str(line);
+            out.push('\n');
+            out.push_str(indent);
+            out.push_str("cddlc_fail_pos = NULL;\n");
+            continue;
+        }
+        if !in_decode || !t.contains("return -1;") {
+            if in_decode {
+                if t.contains("_ERR_VALIDATION") {
+                    pending = Some(
+                        "cddlc_fail(cddlc_pv, \"a value the schema's controls allow\", true)"
+                            .into(),
+                    );
+                } else if t.contains("_ERR_MISSING") {
+                    pending =
+                        Some("cddlc_fail(cddlc_p0, \"a member the map lacks\", false)".into());
+                } else if t.contains("on_unknown_field(ctx, uk);") {
+                    pending = Some("cddlc_fail(map.cur, \"no other members\", false)".into());
+                } else if let Some(n) = t
+                    .strip_prefix("if (tag != ")
+                    .and_then(|r| r.strip_suffix(") {"))
+                {
+                    pending = Some(format!("cddlc_fail(cddlc_pt, \"tag {n}\", false)"));
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        // A nanocbor read: the decoder is its first argument.
+        let read = t
+            .strip_prefix("if (nanocbor_")
+            .or_else(|| t.strip_prefix("if ((nanocbor_"))
+            .and_then(|r| r.split_once('('))
+            .map(|(_, args)| {
+                args.split([',', ')'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            })
+            .filter(|d| !d.is_empty() && t.ends_with("< 0) return -1;"));
+        let new = if let Some(d) = read {
+            let set = if t.starts_with("if (nanocbor_get_tag")
+                || t.starts_with("if ((nanocbor_get_tag")
+            {
+                format!("cddlc_pt = cddlc_pv = ({d})->cur;")
+            } else {
+                format!("cddlc_pv = ({d})->cur;")
+            };
+            let fail = t.replacen(
+                "return -1;",
+                &format!("return cddlc_fail(({d})->cur, NULL, false);"),
+                1,
+            );
+            format!("{indent}{{ {set} {fail} }}")
+        } else if t.starts_with("if (!_matched) return -1;") && probe_src.is_some() {
+            let d = probe_src.take().unwrap_or_default();
+            line.replacen(
+                "return -1;",
+                &format!("return cddlc_fail(({d})->cur, \"one of the alternatives\", false);"),
+                1,
+            )
+        } else if let Some(n) = t
+            .strip_prefix("if (tag != ")
+            .and_then(|r| r.split_once(')'))
+            .map(|(n, _)| n.to_string())
+        {
+            line.replacen(
+                "return -1;",
+                &format!("return cddlc_fail(cddlc_pt, \"tag {n}\", false);"),
+                1,
+            )
+        } else {
+            let fail = pending
+                .take()
+                .unwrap_or_else(|| "cddlc_fail(cddlc_p0, NULL, false)".into());
+            line.replacen("return -1;", &format!("return {fail};"), 1)
+        };
+        out.push_str(&new);
+        out.push('\n');
+    }
+    out
 }
 
 /// The record an array of a repeated group holds, whose members sit inline
