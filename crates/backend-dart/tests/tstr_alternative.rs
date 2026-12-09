@@ -29,7 +29,7 @@ fn cbor() {
         "{l}"
     );
     assert!(
-        l.contains("case \"tstr\": return CborString(value as String, tags: tags);"),
+        l.contains("case \"tstr\": return CborString(value as String, tags: tags$);"),
         "{l}"
     );
     assert!(
