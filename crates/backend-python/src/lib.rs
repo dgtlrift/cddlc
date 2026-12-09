@@ -2805,6 +2805,12 @@ fn py_value(
     }) {
         return lit;
     }
+    // Text its `.regexp` takes, which decoding checks (dgtlrift/cddlc#351).
+    if matches!(ty, TypeRef::Primitive(Primitive::Tstr)) {
+        if let Some(t) = cddlc_codegen::regexp_text_sample(constraints) {
+            return cddlc_codegen::string_literal(&t, cddlc_codegen::StringSyntax::Python);
+        }
+    }
     for c in constraints {
         match (c, ty) {
             (Constraint::SizeExact(n), TypeRef::Primitive(Primitive::Tstr)) => {
