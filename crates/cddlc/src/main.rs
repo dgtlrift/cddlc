@@ -43,6 +43,7 @@ fn parse_interop_langs(s: &str) -> backend_interop::InteropLangs {
             "go" => langs.go = true,
             "java" => langs.java = true,
             "lua" => langs.lua = true,
+            "dart" => langs.dart = true,
             "php" => langs.php = true,
             _ => {}
         }

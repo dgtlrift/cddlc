@@ -42,6 +42,8 @@ pub struct InteropLangs {
     pub java: bool,
     pub lua: bool,
     pub php: bool,
+    /// Dart has a reference application, but no harness (dgtlrift/cddlc#164).
+    pub dart: bool,
 }
 
 impl InteropLangs {
@@ -58,6 +60,7 @@ impl InteropLangs {
             java: true,
             lua: true,
             php: true,
+            dart: true,
         }
     }
 }
@@ -195,6 +198,9 @@ pub fn generate(
     }
     if langs.lua && !opts.is_json() {
         files.push(refapp::lua_file(module, &dir, opts));
+    }
+    if langs.dart && !opts.is_json() {
+        files.push(refapp::dart_file(module, &dir, opts));
     }
 
     files

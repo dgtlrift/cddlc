@@ -132,8 +132,8 @@ fn test_emits_all_files_with_all_langs() {
         &CodegenOptions::default(),
     );
     // 10 harnesses, the vectors twice, the apps: C++, C# (2), Python, PHP,
-    // Go, Java, Node.js, Rust, C, Lua; and the Rust harness's rustfmt.toml.
-    assert_eq!(files.len(), 24);
+    // Go, Java, Node.js, Rust, C, Lua, Dart; and the Rust harness's rustfmt.toml.
+    assert_eq!(files.len(), 25);
 }
 
 #[test]
@@ -454,7 +454,7 @@ status = "ok" / "warn"
         &InteropLangs::all(),
         &CodegenOptions::default(),
     );
-    assert_eq!(files.len(), 24);
+    assert_eq!(files.len(), 25);
     let json = files
         .iter()
         .find(|f| f.path.ends_with("vectors.json"))

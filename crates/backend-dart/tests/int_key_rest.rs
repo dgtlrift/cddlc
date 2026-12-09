@@ -33,7 +33,8 @@ fn the_entries_are_keyed_by_the_key_type() {
     assert!(s.contains("final Map<Label, Values> extra;"), "{s}");
     assert!(s.contains("final Map<int, int> extra;"), "{s}");
     assert!(
-        s.contains("Label._fromCborValue(e.key): Values._fromCborValue(e.value)"),
+        // Each key and value read with its step (dgtlrift/cddlc#164).
+        s.contains("_otherKey(e, (k) => Label._fromCborValue(k), 'HeaderMap'): _step(_seg(e.key), () => Values._fromCborValue(e.value))"),
         "{s}"
     );
 }

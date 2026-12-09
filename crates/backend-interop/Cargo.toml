@@ -17,6 +17,7 @@ path = "src/lib.rs"
 cddlc-ir      = { workspace = true }
 cddlc-codegen = { workspace = true }
 cddlc-validate = { workspace = true }
+backend-dart  = { workspace = true }
 backend-go    = { workspace = true }
 backend-java  = { workspace = true }
 backend-lua   = { workspace = true }

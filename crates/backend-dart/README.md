@@ -114,6 +114,28 @@ class Readings {
 typedef DeviceId = String;
 ```
 
+In CBOR, an array, table or alias typedef `T` gets functions to decode and encode
+with: `decodeT(bytes)` and `encodeT(value)` (dgtlrift/cddlc#164).
+
+## Decode errors
+
+A CBOR decode that fails throws `DecodeError` (an `ArgumentError`) saying where and
+why (dgtlrift/cddlc#164), as the other languages' libraries do:
+
+```dart
+try {
+  SensorReading.decode(bytes);
+} on DecodeError catch (e) {
+  e.path;       // "$.readings[1].value": from the root to the item that failed
+  e.offset;     // 28: that item's byte offset, its tags included
+  e.found;      // "\"x\"": the item, in diagnostic notation
+  e.expected;   // "a float"
+  e.constraint; // whether it broke a control
+}
+```
+
+Truncated or malformed bytes give `expected` `well-formed CBOR`, with no offset.
+
 ## `any`
 
 A member of type `any` is any data item (dgtlrift/cddlc#178): in CBOR,
@@ -134,12 +156,13 @@ The bytes match the other backends' for the same values (checked against the
 `--interop` vectors):
 
 - **Tags** (`#6.N(T)`) on a type, a member or an alias are written, and checked on
-  decode: a value without its tag raises `FormatException`.
+  decode: a value without its tag raises `DecodeError`.
 - **Floats** are written at their CDDL width: `float32` (and `float16`) at 4 bytes,
   rounded to float32 first, and `float64` at 8. `package:cbor` would otherwise pick
   the shortest width that holds the value.
-- **`any`** and inline choices are converted with `CborValue(object)` and decoded
-  with `toObject()`.
+- **`any`** and inline choices are converted with `CborValue(object)`. An inline
+  choice's item must fit one of its alternatives; a number decodes as a number
+  (not the `DateTime` package:cbor makes of tag 1).
 
 ## Install and test generated code
 
@@ -168,18 +191,18 @@ dependencies:
 - **dCBOR deterministic encoding**: the Dart backend does not yet sort CBOR map keys
   before encoding.  This is required for use with COSE or dCBOR protocols.
 - **Constraint validation**: `.size`, `.range`, and `.regexp` constraints reach the IR
-  but no validation code is emitted in the generated Dart.  A future version should emit
-  `RangeError` or custom assertion checks in constructors.
-- **Interop test harness**: `backend-interop` does not yet generate a Dart decode/roundtrip
-  harness, so cross-language interop tests (e.g., decode a Rust-encoded payload in Dart)
-  are not automated.
+  but no validation code is emitted in the generated Dart, so a value that breaks one
+  decodes.
+- **Interop test harness**: `backend-interop` generates a Dart reference application
+  (`docs/interop.md`), which `scripts/refapp-matrix.py` and `scripts/decode-errors.py`
+  check against the other languages, but no harness of the interop vectors.
 - **No `@doc` as Dart doc comments**: `@doc` pragma text is not rendered as `/// …` lines.
 - **No `@deprecated` annotation**: `@deprecated` pragma is not emitted as `@Deprecated(…)`
   on the generated class.
 - **Sealed classes for enums**: Dart 3 sealed classes would provide exhaustive pattern
   matching for CDDL enums; the current tagged-class approach requires manual `if/else`.
-- **Aliases and arrays** are `typedef`s with no `encode` / `decode` of their own;
-  they are encoded as members of structs, and get no generated tests.
+- **Aliases and arrays** are `typedef`s: in CBOR they're decoded and encoded with
+  `decodeT` / `encodeT`, and get no generated tests.
 - **`package:cbor` v6 API**: the generated code targets `cbor: ^6.3.0`; earlier versions
   have a different API and are not supported.
 - **No null-safety migration guard**: the generated code requires sound null safety (Dart

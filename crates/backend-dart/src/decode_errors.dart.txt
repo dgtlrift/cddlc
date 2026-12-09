@@ -1,0 +1,321 @@
+// ── Decode errors (dgtlrift/cddlc#164) ─────────────────────────────────────────
+
+/// A decode that failed, saying where and why: the [path] from the root to the
+/// item that failed (`$.readings[1].value`), its byte [offset] (its tags
+/// included), the item [found] in diagnostic notation, what was [expected], and
+/// whether it broke a [constraint].
+class DecodeError extends ArgumentError {
+  /// The path's steps, outermost first: `.name`, `["a b"]`, `[1]`.
+  final List<String> steps = [];
+  int? offset;
+  final String? found;
+  final String expected;
+  final bool constraint;
+
+  DecodeError(this.expected, CborValue? item, {this.constraint = false})
+      : found = item == null ? null : _diag(item, expected.startsWith('tag ')),
+        super(expected);
+
+  DecodeError._malformed(String message)
+      : found = message,
+        expected = 'well-formed CBOR',
+        constraint = false,
+        super(message);
+
+  /// From the root: `$.readings[1].value`.
+  String get path => '\$${steps.join()}';
+
+  @override
+  String toString() => 'DecodeError: $path: expected $expected${found == null ? '' : ', found $found'}';
+}
+
+/// [f], whose failure is within the item at [step].
+T _step<T>(String step, T Function() f) {
+  try {
+    return f();
+  } on DecodeError catch (e) {
+    e.steps.insert(0, step);
+    rethrow;
+  }
+}
+
+final _ident = RegExp(r'^[A-Za-z_][A-Za-z0-9_-]*$');
+
+/// A map key as a step: `.name`, `["a b"]` (a JSON string), or `[1]`.
+String _seg(CborValue key) {
+  if (key is CborString) {
+    final k = key.toString();
+    return _ident.hasMatch(k) ? '.$k' : '[${jsonEncode(k)}]';
+  }
+  return '[${_diag(key, false)}]';
+}
+
+CborMap _map(CborValue v) => v is CborMap ? v : throw DecodeError('a map', v);
+CborList _list(CborValue v) => v is CborList ? v : throw DecodeError('an array', v);
+
+int _uint(CborValue v) {
+  if (v is CborInt && !v.toBigInt().isNegative) return v.toInt();
+  throw DecodeError('an unsigned integer', v);
+}
+
+int _int(CborValue v) => v is CborInt ? v.toInt() : throw DecodeError('an integer', v);
+double _float(CborValue v) => v is CborFloat ? v.value : throw DecodeError('a float', v);
+bool _bool(CborValue v) => v is CborBool ? v.value : throw DecodeError('a bool', v);
+String _text(CborValue v) => v is CborString ? v.toString() : throw DecodeError('text', v);
+
+Uint8List _bytes(CborValue v) =>
+    v is CborBytes ? Uint8List.fromList(v.bytes) : throw DecodeError('a byte string', v);
+
+/// An inline choice's value, when it [fits] one of the alternatives: a number
+/// as a number, not the DateTime package:cbor makes of tag 1.
+Object? _choice(CborValue v, bool Function(CborValue) fits) {
+  if (!fits(v)) throw DecodeError('one of the alternatives', v);
+  if (v is CborInt) return v.toBigInt().isValidInt ? v.toInt() : v.toBigInt();
+  if (v is CborFloat) return v.value;
+  return v.toObject();
+}
+
+/// A map's member [key], read by [f]; [name] and [t] name it when it's missing.
+T _member<T>(CborMap m, CborValue key, String step, String name, String t, T Function(CborValue) f) {
+  final x = m[key];
+  if (x == null) throw DecodeError("member '$name' ($t)", m);
+  return _step(step, () => f(x));
+}
+
+/// A key no member has: an unknown member, its value the item found.
+Never _unknown(CborMap m, CborValue key, String t) {
+  throw DecodeError('no other members ($t)', m[key])..steps.insert(0, _seg(key));
+}
+
+/// An other entry's key, read by [f]: one of another type is a member the
+/// map doesn't have, as in a struct (dgtlrift/cddlc#318).
+K _otherKey<K>(MapEntry<CborValue, CborValue> e, K Function(CborValue) f, String t) {
+  try {
+    return f(e.key);
+  } on DecodeError {
+    throw DecodeError('no other members ($t)', e.value)..steps.insert(0, _seg(e.key));
+  }
+}
+
+/// An array's items, each read by [f].
+List<T> _listOf<T>(CborValue v, T Function(CborValue) f) {
+  final l = _list(v);
+  return [for (var i = 0; i < l.length; i++) _step('[$i]', () => f(l[i]))];
+}
+
+/// A record's item [i], read by [f].
+T _at<T>(CborList a, int i, T Function(CborValue) f) => _step('[$i]', () => f(a[i]));
+
+/// A repeated group's records, [n] items each, read by [f]: a member's step is
+/// its index in the array (dgtlrift/cddlc#318).
+List<T> _flatOf<T>(CborValue v, int n, T Function(CborValue) f) {
+  final l = _list(v);
+  if (l.length % n != 0) throw DecodeError('groups of $n items', l);
+  final out = <T>[];
+  for (var i = 0; i < l.length; i += n) {
+    try {
+      out.add(f(CborList(l.sublist(i, i + n))));
+    } on DecodeError catch (e) {
+      final first = e.steps.isEmpty ? null : RegExp(r'^\[(\d+)\]$').firstMatch(e.steps[0]);
+      if (first == null) {
+        e.steps.insert(0, '[$i]');
+      } else {
+        e.steps[0] = '[${i + int.parse(first[1]!)}]';
+      }
+      rethrow;
+    }
+  }
+  return out;
+}
+
+/// A map's entries, each key and value read by [k] and [v].
+Map<K, V> _mapOf<K, V>(CborValue item, K Function(CborValue) k, V Function(CborValue) v, String t) {
+  final m = _map(item);
+  return {
+    for (final e in m.entries) _otherKey(e, k, t): _step(_seg(e.key), () => v(e.value)),
+  };
+}
+
+/// Decodes all of [bytes] with [f]; a failure says where and why.
+T _decodeAs<T>(Uint8List bytes, T Function(CborValue) f) {
+  final int end;
+  final CborValue v;
+  try {
+    end = _skip(bytes, 0);
+    v = cbor.decode(bytes.sublist(0, end));
+  } on DecodeError {
+    rethrow;
+  } catch (e) {
+    throw DecodeError._malformed(e.toString());
+  }
+  if (end != bytes.length) {
+    CborValue? rest;
+    try {
+      rest = cbor.decode(bytes.sublist(end, _skip(bytes, end)));
+    } catch (_) {}
+    throw DecodeError('the end of the input', rest)..offset = end;
+  }
+  try {
+    return f(v);
+  } on DecodeError catch (e) {
+    e.offset = _offsetAt(bytes, e.steps);
+    rethrow;
+  }
+}
+
+// The head at [p]: major type, argument (-1: indefinite), and where it ends.
+(int, int, int) _head(Uint8List b, int p) {
+  if (p >= b.length) throw DecodeError._malformed('unexpected end of input');
+  final ib = b[p];
+  final major = ib >> 5, ai = ib & 31;
+  if (ai < 24) return (major, ai, p + 1);
+  if (ai == 31) return (major, -1, p + 1);
+  if (ai > 27) throw DecodeError._malformed('invalid additional information $ai');
+  final n = 1 << (ai - 24);
+  if (p + 1 + n > b.length) throw DecodeError._malformed('unexpected end of input');
+  var arg = 0;
+  for (var i = 1; i <= n; i++) {
+    arg = (arg << 8) | b[p + i];
+  }
+  return (major, arg, p + 1 + n);
+}
+
+/// Where the item at [p] ends.
+int _skip(Uint8List b, int p, [int depth = 0]) {
+  if (depth > 256) throw DecodeError._malformed('nesting too deep');
+  final (major, arg, q) = _head(b, p);
+  switch (major) {
+    case 0 || 1 || 7:
+      return q;
+    case 2 || 3:
+      if (arg >= 0) {
+        if (arg > b.length - q) throw DecodeError._malformed('unexpected end of input');
+        return q + arg;
+      }
+      var r = q;
+      while (r < b.length && b[r] != 0xff) {
+        r = _skip(b, r, depth + 1);
+      }
+      if (r >= b.length) throw DecodeError._malformed('unexpected end of input');
+      return r + 1;
+    case 4 || 5:
+      final per = major == 5 ? 2 : 1;
+      var r = q;
+      if (arg >= 0) {
+        for (var i = 0; i < arg * per; i++) {
+          r = _skip(b, r, depth + 1);
+        }
+        return r;
+      }
+      while (r < b.length && b[r] != 0xff) {
+        r = _skip(b, r, depth + 1);
+      }
+      if (r >= b.length) throw DecodeError._malformed('unexpected end of input');
+      return r + 1;
+    default: // 6: a tag, then its content
+      return _skip(b, q, depth + 1);
+  }
+}
+
+/// After the tags at [p].
+int _untagged(Uint8List b, int p) {
+  while (p < b.length && b[p] >> 5 == 6) {
+    p = _head(b, p).$3;
+  }
+  return p;
+}
+
+/// The byte offset of the item at [steps] from the root, its tags included.
+int _offsetAt(Uint8List b, List<String> steps) {
+  var p = 0;
+  for (final step in steps) {
+    final (major, arg, q) = _head(b, _untagged(b, p));
+    var r = q;
+    var found = false;
+    if (major == 4) {
+      final want = RegExp(r'^\[(\d+)\]$').firstMatch(step);
+      if (want == null) return p;
+      final i = int.parse(want[1]!);
+      if (arg >= 0 && i >= arg) return p;
+      for (var k = 0; k < i; k++) {
+        if (b[r] == 0xff) return p;
+        r = _skip(b, r);
+      }
+      found = true;
+    } else if (major == 5) {
+      for (var k = 0; arg < 0 || k < arg; k++) {
+        if (b[r] == 0xff) break;
+        final ke = _skip(b, r);
+        if (_seg(cbor.decode(b.sublist(r, ke))) == step) {
+          r = ke;
+          found = true;
+          break;
+        }
+        r = _skip(b, ke);
+      }
+    }
+    if (!found) return p;
+    p = r;
+  }
+  return p;
+}
+
+/// [v] in short diagnostic notation, as every language's report writes it;
+/// its tags too when [tags].
+String _diag(CborValue v, bool tags) {
+  var s = _diagContent(v);
+  if (tags) {
+    for (final t in v.tags.reversed) {
+      s = '$t($s)';
+    }
+  }
+  return s;
+}
+
+String _diagContent(CborValue v) {
+  if (v is CborInt) return v.toBigInt().toString();
+  if (v is CborFloat) return _floatText(v.value);
+  if (v is CborBool) return v.value.toString();
+  if (v is CborNull) return 'null';
+  if (v is CborUndefined) return 'undefined';
+  if (v is CborString) {
+    final r = v.toString().runes.toList();
+    final q = String.fromCharCodes(r.take(32)).replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+    return '"$q${r.length > 32 ? '...' : ''}"';
+  }
+  if (v is CborBytes) {
+    final h = v.bytes.take(16).map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+    return "h'$h${v.bytes.length > 16 ? '...' : ''}'";
+  }
+  if (v is CborList) return 'array(${v.length})';
+  if (v is CborMap) return 'map(${v.length})';
+  if (v is CborSimpleValue) return 'simple(${v.simpleValue})';
+  return v.toString();
+}
+
+/// A float as Python writes it (`1.5`, `0.0`, `1e+16`), so every language's
+/// report agrees.
+String _floatText(double f) {
+  if (f.isNaN) return 'nan';
+  if (f.isInfinite) return f > 0 ? 'inf' : '-inf';
+  if (f == 0) return f.isNegative ? '-0.0' : '0.0';
+  final e = f.abs().toStringAsExponential();
+  final i = e.indexOf('e');
+  final digits = e.substring(0, i).replaceAll('.', '');
+  final exp = int.parse(e.substring(i + 1));
+  final sign = f < 0 ? '-' : '';
+  if (exp >= -4 && exp < 16) {
+    final point = exp + 1;
+    final String s;
+    if (point <= 0) {
+      s = '0.${'0' * -point}$digits';
+    } else if (point >= digits.length) {
+      s = '$digits${'0' * (point - digits.length)}.0';
+    } else {
+      s = '${digits.substring(0, point)}.${digits.substring(point)}';
+    }
+    return '$sign$s';
+  }
+  final m = digits.length == 1 ? digits : '${digits[0]}.${digits.substring(1)}';
+  return '$sign${m}e${exp < 0 ? '-' : '+'}${exp.abs().toString().padLeft(2, '0')}';
+}
