@@ -78,10 +78,14 @@ pub const SCHEMAS: &[(&str, &str)] = &[
 /// Reference schemas only some backends can generate yet: each with the
 /// backends that can (by file extension), and whether it's CBOR only.
 /// - A map's other entries with integer keys can't be JSON (JSON objects
-///   have text keys), and Node, Java, Lua and Dart don't hold them yet
-///   (dgtlrift/cddlc#181).
-const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] =
-    &[("other-keys", &["rs", "h", "hpp", "cs", "py", "go"], true)];
+///   have text keys; dgtlrift/cddlc#136, #181).
+const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[(
+    "other-keys",
+    &[
+        "rs", "h", "hpp", "cs", "py", "go", "java", "ts", "php", "lua", "dart",
+    ],
+    true,
+)];
 
 /// Whether a reference schema is built with this backend and format.
 pub fn schema_applies(schema: &str, backend: &dyn Backend, opts: &CodegenOptions) -> bool {

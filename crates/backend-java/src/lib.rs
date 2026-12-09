@@ -58,7 +58,7 @@ impl Backend for JavaBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
-        cddlc_codegen::check_rest_keys(module, opts, "Java", false)?;
+        cddlc_codegen::check_rest_keys(module, opts, "Java", true)?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let pkg = java_package_name(name, opts.namespace.as_deref());
@@ -447,15 +447,9 @@ fn emit_pom(dir: &str, opts: &CodegenOptions) -> String {
                 None,
             );
         }
-    } else {
-        dep(
-            &mut deps,
-            "com.fasterxml.jackson.dataformat",
-            "jackson-dataformat-cbor",
-            JACKSON,
-            None,
-        );
     }
+    // CBOR: the runtime reads and writes it itself (dgtlrift/cddlc#181), so
+    // no library.
     if ee {
         dep(
             &mut deps,
@@ -1303,6 +1297,42 @@ fn struct_fields<'a>(s: &'a StructDef, cx: &Cx) -> Vec<&'a FieldDef> {
     fs
 }
 
+/// Whether a map's other entries have text keys, rather than integers or a
+/// choice (dgtlrift/cddlc#181).
+fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
+    cddlc_codegen::rest_keys_are_text(r, cx.module)
+}
+
+/// The Java type of a map's other entries' keys: `String` for text, else the
+/// key type's own (`Long`, `Label`).
+fn rest_key_type(cx: &Cx, r: &cddlc_ir::MapRest) -> String {
+    if rest_text(cx, r) {
+        "String".into()
+    } else {
+        java_type(&r.key_ty, true, None)
+    }
+}
+
+/// The named members' keys, as Java list items: texts (`"a"`) and integers (`1L`).
+fn named_keys(fields: &[cddlc_ir::FieldDef]) -> (String, String) {
+    let mut texts = Vec::new();
+    let mut ints = Vec::new();
+    for f in fields {
+        match &f.key {
+            cddlc_ir::FieldKey::Text(t) => texts.push(java_str(t)),
+            cddlc_ir::FieldKey::Int(i) => ints.push(format!("{i}L")),
+            cddlc_ir::FieldKey::Uint(u) => ints.push(format!("{}L", *u as i64)),
+        }
+    }
+    (texts.join(", "), ints.join(", "))
+}
+
+/// A Java test that a key's raw value (`raw`) is a named member's key, by type.
+fn named_key_test(fields: &[cddlc_ir::FieldDef], raw: &str) -> String {
+    let (texts, ints) = named_keys(fields);
+    format!("Cddl.isNamedKey({raw}, List.<String>of({texts}), List.<Long>of({ints}))")
+}
+
 fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     let class = java_type_name(&s.name);
     emit_javadoc(w, s.doc.as_deref(), &format!("The {} map.", s.name));
@@ -1327,7 +1357,8 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             String::new()
         };
         components.push(format!(
-            "{ann}Map<String, {}> {}",
+            "{ann}Map<{}, {}> {}",
+            rest_key_type(cx, r),
             java_type(&r.val_ty, true, None),
             java_member_name(&r.name)
         ));
@@ -1394,11 +1425,19 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             .map(|f| java_str(&cddlc_codegen::field_key_json(&f.key)))
             .collect();
         w.line(&format!(
-            "for (Map.Entry<String, {}> e : {m}.entrySet()) {{",
+            "for (Map.Entry<{}, {}> e : {m}.entrySet()) {{",
+            rest_key_type(cx, r),
             java_type(&r.val_ty, true, None)
         ));
         w.line(&format!("    if (e.getKey() == null || e.getValue() == null) throw Cddl.invalid({at}, \"null entry\");"));
-        if !named.is_empty() {
+        if !rest_text(cx, r) {
+            // Keys of their own type: a named member's key by type, `1` or
+            // `"a"` (dgtlrift/cddlc#181).
+            w.line(&format!(
+                "    if ({}) throw Cddl.invalid({at}, \"other entry \" + e.getKey() + \" is a named member's key\");",
+                named_key_test(&s.fields, &to_raw(&r.key_ty, "e.getKey()"))
+            ));
+        } else if !named.is_empty() {
             w.line(&format!(
                 "    if (List.of({}).contains(e.getKey())) throw Cddl.invalid({at}, \"other entry \" + e.getKey() + \" is a named member's key\");",
                 named.join(", ")
@@ -1474,9 +1513,15 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
     }
     if let Some(r) = &s.rest {
         w.line(&format!(
-            "for (Map.Entry<String, {}> e : this.{}.entrySet()) m.put(e.getKey(), {});",
+            "for (Map.Entry<{}, {}> e : this.{}.entrySet()) m.put({}, {});",
+            rest_key_type(cx, r),
             java_type(&r.val_ty, true, None),
             java_member_name(&r.name),
+            if rest_text(cx, r) {
+                "e.getKey()".to_owned()
+            } else {
+                to_raw(&r.key_ty, "e.getKey()")
+            },
             to_raw(&r.val_ty, "e.getValue()")
         ));
     }
@@ -1499,10 +1544,22 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
         Some(t) => format!("Cddl.untag(raw, {}L, {})", t.0, java_str(&class)),
         None => "raw".into(),
     };
-    w.line(&format!(
-        "Map<String, Object> m = Cddl.asMap({raw}, {});",
-        java_str(&class)
-    ));
+    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
+    if typed {
+        // Other entries keyed by integers: `1` and `"1"` may both be keys, so
+        // the named members are those whose keys match by type (#181).
+        let (texts, ints) = named_keys(&s.fields);
+        w.line(&format!("Object whole = {raw};"));
+        w.line(&format!(
+            "Map<String, Object> m = Cddl.namedMembers(whole, {}, List.<String>of({texts}), List.<Long>of({ints}));",
+            java_str(&class)
+        ));
+    } else {
+        w.line(&format!(
+            "Map<String, Object> m = Cddl.asMap({raw}, {});",
+            java_str(&class)
+        ));
+    }
     let mut args = Vec::new();
     // A map has only the members its schema gives it (RFC 8610 §3.5;
     // dgtlrift/cddlc#102), unless it has other entries.
@@ -1573,21 +1630,44 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
             .iter()
             .map(|f| java_str(&cddlc_codegen::field_key_json(&f.key)))
             .collect();
-        w.line(&format!("Map<String, {val}> rest = new LinkedHashMap<>();"));
-        w.line("for (Map.Entry<String, Object> e : m.entrySet()) {");
-        w.indent();
-        if !named.is_empty() {
+        if typed {
+            let (texts, ints) = named_keys(&s.fields);
+            let key_ty = rest_key_type(cx, r);
             w.line(&format!(
-                "if (List.of({}).contains(e.getKey())) continue;",
-                named.join(", ")
+                "Map<{key_ty}, {val}> rest = new LinkedHashMap<>();"
             ));
+            w.line(&format!(
+                "for (Map.Entry<?, ?> e : Cddl.asRawMap(whole, {}).entrySet()) {{",
+                java_str(&class)
+            ));
+            w.indent();
+            w.line(&format!(
+                "if (Cddl.isNamedKey(e.getKey(), List.<String>of({texts}), List.<Long>of({ints}))) continue;"
+            ));
+            w.line(&format!(
+                "rest.put({}, {});",
+                from_raw(&r.key_ty, "e.getKey()", &format!("{class} key"), None),
+                from_raw(&r.val_ty, "e.getValue()", &format!("{class} value"), None)
+            ));
+            w.dedent();
+            w.line("}");
+        } else {
+            w.line(&format!("Map<String, {val}> rest = new LinkedHashMap<>();"));
+            w.line("for (Map.Entry<String, Object> e : m.entrySet()) {");
+            w.indent();
+            if !named.is_empty() {
+                w.line(&format!(
+                    "if (List.of({}).contains(e.getKey())) continue;",
+                    named.join(", ")
+                ));
+            }
+            w.line(&format!(
+                "rest.put(e.getKey(), {});",
+                from_raw(&r.val_ty, "e.getValue()", &format!("{class} value"), None)
+            ));
+            w.dedent();
+            w.line("}");
         }
-        w.line(&format!(
-            "rest.put(e.getKey(), {});",
-            from_raw(&r.val_ty, "e.getValue()", &format!("{class} value"), None)
-        ));
-        w.dedent();
-        w.line("}");
         args.push("rest".into());
     }
     w.line(&format!("{class} out = new {class}({});", args.join(", ")));
@@ -2652,7 +2732,20 @@ fn java_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> St
                     explicit,
                     depth + 1,
                 );
-                format!("Map.of(\"other-key\", {v})")
+                let key = if rest_text(cx, r) {
+                    "\"other-key\"".to_owned()
+                } else {
+                    // A key of its own type (dgtlrift/cddlc#181).
+                    java_value(
+                        cx,
+                        &r.key_ty,
+                        &Occurrence::Required,
+                        &[],
+                        explicit,
+                        depth + 1,
+                    )
+                };
+                format!("Map.of({key}, {v})")
             } else {
                 "Map.of()".into()
             },

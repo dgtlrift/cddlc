@@ -2,8 +2,8 @@
 
 Generates a Maven project — `pom.xml`, Java 17 sources and JUnit tests — from
 an `IrModule`, for **Java SE** or **Jakarta EE** (`--java-flavor ee`). The
-generated code uses [Jackson](https://github.com/FasterXML/jackson-dataformats-binary)
-for CBOR, and Jackson (SE) or Jakarta JSON-P (EE) for JSON.
+generated code reads and writes CBOR itself, with no library, and uses Jackson (SE)
+or Jakarta JSON-P (EE) for JSON.
 
 ## Position in the pipeline
 
@@ -41,8 +41,8 @@ cd generated/<module>-cbor && mvn test
 
 | Flavor | CBOR | JSON | Also |
 |---|---|---|---|
-| Java SE | `jackson-dataformat-cbor` 2.22.4 | `jackson-core` 2.22.4 | — |
-| Jakarta EE | `jackson-dataformat-cbor` 2.22.4 | Jakarta JSON-P 2.1 | Jakarta Bean Validation 3.1 and JSON-B 3.0 annotations |
+| Java SE | none | `jackson-core` 2.22.4 | — |
+| Jakarta EE | none | Jakarta JSON-P 2.1 | Jakarta Bean Validation 3.1 and JSON-B 3.0 annotations |
 
 Requires Java 17+. The Jakarta APIs are `provided` dependencies (the application
 server supplies them); the tests use Hibernate Validator, Expressly, Yasson and
@@ -112,11 +112,12 @@ public record Timestamp(long value) { … }        // timestamp = #6.1(uint)
 ## `any`
 
 A member of type `any` is any data item (dgtlrift/cddlc#178): an `Object`
-holding the runtime's raw value of it (`Map<String, Object>`, `List<Object>`,
+holding the runtime's raw value of it (`Map<Object, Object>`, `List<Object>`,
 `Long` or `BigInteger`, `Double`, `String`, `Boolean`, `byte[]`,
 `Cddl.Tagged`, or `null`), which encoding writes back. The same value comes
-back, though not always the same bytes: a float is written as a float64, and
-CBOR map keys are read as text (dgtlrift/cddlc#181). A choice's `any` variant
+back, though not always the same bytes: a float is written as a float64. A
+map's keys keep their types: an integer key is a `Long` or `BigInteger`, text a
+`String` (dgtlrift/cddlc#181). A choice's `any` variant
 takes any item the others don't.
 
 ## Jakarta EE

@@ -542,6 +542,57 @@ final class R
     }
 
     /**
+     * Whether a key item is one of a map's named members' keys, by type: text
+     * in `$texts`, or an integer whose decimal text is in `$ints`
+     * (dgtlrift/cddlc#181).
+     *
+     * @param list<string> $texts
+     * @param list<string> $ints
+     */
+    public static function isNamedKey(Item $key, array $texts, array $ints): bool
+    {
+        return match ($key->k) {
+            'text' => in_array($key->v, $texts, true),
+            'uint' => in_array(sprintf('%u', $key->v), $ints, true),
+            'nint' => in_array((string) $key->v, $ints, true),
+            default => false,
+        };
+    }
+
+    /**
+     * A map's named members, keyed as asMap keys them: only the entries whose
+     * keys are named members' keys by type, so a text `"1"` among the other
+     * entries isn't the member `1` (dgtlrift/cddlc#181).
+     *
+     * @param list<string> $texts
+     * @param list<string> $ints
+     * @return array<string, Item>
+     */
+    public static function namedMembers(Item $item, string $at, array $texts, array $ints): array
+    {
+        $m = [];
+        foreach (self::asPairs($item, $at) as [$key, $val]) {
+            if (self::isNamedKey($key, $texts, $ints)) {
+                $m[$key->k === 'uint' ? sprintf('%u', $key->v) : (string) $key->v] = $val;
+            }
+        }
+        return $m;
+    }
+
+    /**
+     * An other entry's key, read by `$f`: one of another type is a member the
+     * map doesn't have, as in a struct (dgtlrift/cddlc#318).
+     */
+    public static function otherKey(callable $f, Item $value, string $expected): mixed
+    {
+        try {
+            return $f();
+        } catch (CddlException $e) {
+            self::bad('', $expected, $value, $expected);
+        }
+    }
+
+    /**
      * A map item's entries, keys and values as items.
      *
      * @return list<array{0: Item, 1: Item}>

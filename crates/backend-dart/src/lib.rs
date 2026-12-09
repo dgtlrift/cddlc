@@ -29,7 +29,7 @@ impl Backend for DartBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
-        cddlc_codegen::check_rest_keys(module, opts, "Dart", false)?;
+        cddlc_codegen::check_rest_keys(module, opts, "Dart", true)?;
         // A rule whose class would hide a type the generated code uses
         // (`list` → `List`) is `<module>-<rule>` (dgtlrift/cddlc#222).
         let renamed =
@@ -266,8 +266,15 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
     // The map's other entries (dgtlrift/cddlc#82).
     if let Some(r) = &s.rest {
         w.line("/// The map's other entries.");
+        // Keys of their own type (an int, a choice) where they aren't text
+        // (dgtlrift/cddlc#181).
+        let key = if cddlc_codegen::rest_keys_are_text(r, module) {
+            "String".to_owned()
+        } else {
+            typeref_to_dart(&r.key_ty, opts)
+        };
         w.line(&format!(
-            "final Map<String, {}> {};",
+            "final Map<{key}, {}> {};",
             typeref_to_dart(&r.val_ty, opts),
             dart_field(&r.name)
         ));
@@ -664,6 +671,34 @@ fn emit_record_codec(
 }
 
 /// The keys of a struct's named members, as a Dart set literal.
+/// A Dart test that the CborValue `key` is one of the named members' keys, by
+/// type: a CborString of one's text, or a CborInt of one's number.
+fn typed_named_test(s: &StructDef, key: &str) -> String {
+    let tests: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| match &f.key {
+            cddlc_ir::FieldKey::Text(t) => format!(
+                "({key} is CborString && {key}.toString() == {})",
+                cddlc_codegen::string_literal(t, cddlc_codegen::StringSyntax::Dart)
+            ),
+            cddlc_ir::FieldKey::Int(i) => {
+                format!("({key} is CborInt && ({key} as CborInt).toBigInt() == BigInt.from({i}))")
+            }
+            cddlc_ir::FieldKey::Uint(u) => {
+                format!(
+                    "({key} is CborInt && ({key} as CborInt).toBigInt() == BigInt.parse('{u}'))"
+                )
+            }
+        })
+        .collect();
+    if tests.is_empty() {
+        "false".into()
+    } else {
+        format!("({})", tests.join(" || "))
+    }
+}
+
 fn named_keys(s: &StructDef) -> String {
     let keys: Vec<String> = s
         .fields
@@ -829,10 +864,20 @@ fn emit_struct_from_cbor(
     }
     if let Some(r) = &s.rest {
         let conv = cbor_from_expr(&r.val_ty, "e.value", module, opts);
-        w.line(&format!(
-            "{}: {{for (final e in m.entries) if (!{}.contains(e.key.toString())) (e.key as CborString).toString(): {conv}}},",
-            dart_field(&r.name), named_keys(s)
-        ));
+        if cddlc_codegen::rest_keys_are_text(r, module) {
+            w.line(&format!(
+                "{}: {{for (final e in m.entries) if (!{}.contains(e.key.toString())) (e.key as CborString).toString(): {conv}}},",
+                dart_field(&r.name), named_keys(s)
+            ));
+        } else {
+            // A named member's key by type: `1` isn't `"1"` (dgtlrift/cddlc#181).
+            let key = cbor_from_expr(&r.key_ty, "e.key", module, opts);
+            w.line(&format!(
+                "{}: {{for (final e in m.entries) if (!{}) {key}: {conv}}},",
+                dart_field(&r.name),
+                typed_named_test(s, "e.key")
+            ));
+        }
     }
     w.dedent();
     w.line(");");
@@ -881,8 +926,13 @@ fn emit_struct_to_cbor(
     }
     if let Some(r) = &s.rest {
         let val = cbor_to_expr(&r.val_ty, "e.value", module, opts);
+        let key = if cddlc_codegen::rest_keys_are_text(r, module) {
+            "CborString(e.key)".to_owned()
+        } else {
+            cbor_to_expr(&r.key_ty, "e.key", module, opts)
+        };
         w.line(&format!(
-            "for (final e in {}.entries) CborString(e.key): {val},",
+            "for (final e in {}.entries) {key}: {val},",
             dart_field(&r.name)
         ));
     }
@@ -1499,9 +1549,23 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
     }
     // One other entry when its value is a primitive.
     if let Some(r) = &s.rest {
-        if let TypeRef::Primitive(_) = &r.val_ty {
+        let text = cddlc_codegen::rest_keys_are_text(r, module);
+        // A key of its own type where it isn't text (dgtlrift/cddlc#181): a
+        // primitive one; a named key type is left out, as a named value is.
+        let key = match (&r.key_ty, text) {
+            (_, true) => Some(("String".to_owned(), "'other-key'".to_owned())),
+            (TypeRef::Primitive(p), false) => Some((
+                typeref_to_dart(&r.key_ty, opts),
+                match p {
+                    Primitive::Int | Primitive::Uint => "1000".to_owned(),
+                    _ => test_default_for(&r.key_ty, &Occurrence::Required, opts),
+                },
+            )),
+            _ => None,
+        };
+        if let (TypeRef::Primitive(_), Some((kt, k))) = (&r.val_ty, key) {
             w.line(&format!(
-                "{}: <String, {}>{{'other-key': {}}},",
+                "{}: <{kt}, {}>{{{k}: {}}},",
                 dart_field(&r.name),
                 typeref_to_dart(&r.val_ty, opts),
                 test_default_for(&r.val_ty, &Occurrence::Required, opts)
