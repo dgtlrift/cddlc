@@ -21,6 +21,9 @@ M.null = NULL
 local failure
 -- The item each list or table was read from (an array's items, a map's members).
 local whole = setmetatable({}, { __mode = "k" })
+-- Each decoded item's byte offset, its tags included (dgtlrift/cddlc#164):
+-- beside the item, not in it, as an `any` member is the item itself.
+local offsets = setmetatable({}, { __mode = "k" })
 R.whole = whole
 -- The item read last, which a member's constraint checks refer to.
 local last
@@ -363,7 +366,7 @@ function M.decode_error(err)
     while item.k == "tag" do item = item.v end
   end
   r.path = path or "$"
-  r.offset = (outer or f.item).p
+  r.offset = offsets[outer or f.item]
   r.found = diag(item)
   return r
 end
@@ -587,10 +590,10 @@ local function dec_item(s, pos, depth)
   error("cbor: unsupported simple value " .. ai, 0)
 end
 
--- Each item keeps its byte offset, `p`, its tags included (dgtlrift/cddlc#164).
+-- Each item's byte offset (`offsets`, above).
 dec = function(s, pos, depth)
   local item, after = dec_item(s, pos, depth)
-  item.p = pos - 1
+  offsets[item] = pos - 1
   return item, after
 end
 

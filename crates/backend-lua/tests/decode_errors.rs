@@ -41,7 +41,7 @@ fn the_module_explains_failures() {
     let s = module();
     assert!(s.contains("function M.decode_error(err)"), "{s}");
     // Each item keeps its offset.
-    assert!(s.contains("item.p = pos - 1"), "{s}");
+    assert!(s.contains("offsets[item] = pos - 1"), "{s}");
 }
 
 #[test]
