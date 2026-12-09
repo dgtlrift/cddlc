@@ -4,7 +4,7 @@ A reference application is a small CLI, generated beside a language's library
 for one schema, with the same interface in every language. Any one can check
 the bytes another writes (dgtlrift/cddlc#163, #164).
 
-Today C++, C#, Python, PHP, Go, Java and Node.js have one. They're generated with the interop output:
+Today C++, C#, Python, PHP, Go, Java, Node.js, Rust, C and Lua have one. They're generated with the interop output:
 
 ```bash
 cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
@@ -16,6 +16,9 @@ cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
 # out/<schema>-interop/go/refapp/main.go (the module's cmd/refapp: go build ./cmd/refapp)
 # out/<schema>-interop/java/RefApp.java (beside the package's classes; run with its classpath)
 # out/<schema>-interop/nodejs/refapp.ts (the package's src/refapp.ts: npx tsc; node dist/src/refapp.js)
+# out/<schema>-interop/rust/refapp.rs   (the crate's src/bin/refapp.rs: cargo build --bin refapp)
+# out/<schema>-interop/c/refapp.c       (beside the library's test, linked with it)
+# out/<schema>-interop/lua/refapp.lua   (LUA_PATH="<package>/src/?.lua;;" lua5.4 refapp.lua)
 ```
 
 ## Interface
@@ -72,7 +75,7 @@ One JSON object, the same in every language
 
 | Field | |
 |---|---|
-| `language` | `cpp`, `csharp`, `python`, `php`, `go`, `java`, `nodejs` or `rust` |
+| `language` | `cpp`, `csharp`, `python`, `php`, `go`, `java`, `nodejs`, `rust`, `c` or `lua` |
 | `type`, `command` | as given |
 | `input` | the bytes read, in hex |
 | `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error`, `constraint-violation` (the item was the right type, but broke a control such as `.le`) or `crash` |
@@ -97,7 +100,7 @@ integer key in a map or an index in an array:
 }
 ```
 
-The C++, C#, Python, PHP, Go, Node.js, Java and Rust apps give every field (dgtlrift/cddlc#164),
+Every app gives every field (dgtlrift/cddlc#164),
 and for the same input they agree on the path, offset and item found:
 `scripts/decode-errors.py` checks it (below). A quoted key in a path is a JSON string:
 `"`, `\` and control characters escaped, every other character as itself
@@ -152,6 +155,8 @@ The apps report what each language's generated library gives (dgtlrift/cddlc#164
 | Node.js | `decodeT(data)` | throws `DecodeError` (an `Error`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 | Java | `T.decode(data)` | throws `Cddl.DecodeError` (an `IllegalArgumentException`): `path`, `offset`, `found`, `expected`, `constraint`, `attempts` |
 | Rust | `cddlc_runtime::errors::decode::<T>(data)` | returns `Err(DecodeFailure)`: `path`, `offset`, `found`, `expected`, `constraint` |
+| C | `pfx_t_decode(&dec, &v, cb, ctx)` | returns < 0; then `pfx_decode_error(buf, len, &err)` fills `pfx_decode_error_t`: `path`, `offset` (`has_offset`), `found`, `expected`, `constraint` (`pfx_decode_error_reset()` first) |
+| Lua | `M.T.decode(data)` | raises an error; `M.decode_error(err)` gives `path`, `offset`, `found`, `expected`, `constraint` |
 
 Each language's README has the details. In C++, `CDDLC_NO_DECODE_ERRORS` leaves the
 path out, for targets without `thread_local` storage. In Go, the error is relative

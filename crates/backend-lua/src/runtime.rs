@@ -16,8 +16,29 @@ local R = {}
 local NULL = setmetatable({}, { __name = "cddl.null", __tostring = function() return "null" end })
 M.null = NULL
 
-local function fail(at, msg) error(at .. ": " .. msg, 0) end
+-- The last decode failure, to say where and why (dgtlrift/cddlc#164): the item
+-- that failed, what was expected there, and whether it broke a constraint.
+local failure
+-- The item each list or table was read from (an array's items, a map's members).
+local whole = setmetatable({}, { __mode = "k" })
+R.whole = whole
+-- The item read last, which a member's constraint checks refer to.
+local last
+
+--- Raises `at: msg`. With `item`, the failure is the item's: `explain` gives
+--- its path.
+local function fail(at, msg, item, expected, constraint)
+  local text = at .. ": " .. msg
+  failure = { msg = text, item = item, expected = expected or msg, constraint = constraint or false }
+  error(text, 0)
+end
 R.fail = fail
+
+--- A member's constraint broken by the item read last.
+function R.violated(at, desc) fail(at, desc, last, desc, true) end
+
+--- A key no member has: the failure is its value's.
+function R.unknown(m, k, at) fail(at, "unknown member " .. k, m[k], "no other members (" .. at .. ")") end
 
 function R.uint(n) return { k = "uint", v = n } end
 function R.int(n) if n < 0 then return { k = "nint", v = n } end return { k = "uint", v = n } end
@@ -40,23 +61,26 @@ local KINDS = {
 
 function R.kind_name(item) return KINDS[item.k] or "an unknown value" end
 
-local function mismatch(at, want, item) fail(at, "expected " .. want .. ", got " .. R.kind_name(item)) end
+local function mismatch(at, want, item) fail(at, "expected " .. want .. ", got " .. R.kind_name(item), item, want) end
 R.mismatch = mismatch
 
 -- ── Items to Lua values, each kind checked ─────────────────────────────────────
 
 function R.as_uint(item, at)
+  last = item
   if item.k ~= "uint" then mismatch(at, "an unsigned integer", item) end
   return item.v
 end
 
 function R.as_int(item, at)
+  last = item
   if item.k == "nint" or (item.k == "uint" and item.v >= 0) then return item.v end
-  if item.k == "uint" then fail(at, "integer out of range") end
+  if item.k == "uint" then fail(at, "integer out of range", item, "an integer") end
   mismatch(at, "an integer", item)
 end
 
 function R.as_float(item, at)
+  last = item
   if item.k == "float" then return item.v end
   if item.k == "nint" then return item.v + 0.0 end
   if item.k == "uint" then
@@ -67,22 +91,26 @@ function R.as_float(item, at)
 end
 
 function R.as_bool(item, at)
+  last = item
   if item.k ~= "bool" then mismatch(at, "a bool", item) end
   return item.v
 end
 
 function R.as_text(item, at)
+  last = item
   if item.k ~= "text" then mismatch(at, "text", item) end
   return item.v
 end
 
 function R.as_null(item, at)
+  last = item
   if item.k ~= "null" then mismatch(at, "null", item) end
   return NULL
 end
 
 function R.as_array(item, at)
   if item.k ~= "array" then mismatch(at, "an array", item) end
+  whole[item.v] = item
   return item.v
 end
 
@@ -108,6 +136,7 @@ function R.named_members(item, at, texts, ints)
       m[key.k == "text" and key.v or string.format("%d", key.v)] = p[2]
     end
   end
+  whole[m] = item
   return m
 end
 
@@ -115,7 +144,7 @@ end
 --- map doesn't have, as in a struct (dgtlrift/cddlc#318).
 function R.other_key(f, value, expected)
   local ok, key = pcall(f)
-  if not ok then fail(expected, "found " .. R.kind_name(value)) end
+  if not ok then fail(expected, "found " .. R.kind_name(value), value, expected) end
   return key
 end
 
@@ -129,16 +158,17 @@ function R.as_map(item, at)
     local kv
     if key.k == "text" then kv = key.v
     elseif key.k == "uint" or key.k == "nint" then kv = string.format("%d", key.v)
-    else fail(at, "map keys must be text or integers") end
-    if m[kv] ~= nil then fail(at, "duplicate key \"" .. kv .. "\"") end
+    else fail(at, "map keys must be text or integers", key, "text or an integer") end
+    if m[kv] ~= nil then fail(at, "duplicate key \"" .. kv .. "\"", item, "no duplicate keys") end
     m[kv] = p[2]
   end
+  whole[m] = item
   return m
 end
 
 function R.required(m, key, at)
   local item = m[key]
-  if item == nil then fail(at, "missing member \"" .. key .. "\"") end
+  if item == nil then fail(at, "missing member \"" .. key .. "\"", whole[m], "member '" .. key .. "' (" .. at .. ")") end
   return item
 end
 
@@ -207,6 +237,136 @@ function R.to_lua(item)
   if k == "null" then return NULL end
   return item
 end
+
+-- ── Decode errors (dgtlrift/cddlc#164) ─────────────────────────────────────────
+
+-- The item a decode read, which a failure's path is found in.
+local root
+function R.set_root(item) root = item; failure = nil end
+
+local function uint_text(n)
+  if n >= 0 then return string.format("%d", n) end
+  local q = (n >> 1) // 5 -- n / 10, unsigned
+  return string.format("%d", q) .. string.format("%d", n - q * 10)
+end
+
+local JSON_ESC = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t", ["\b"] = "\\b", ["\f"] = "\\f" }
+
+local function json_quote(s)
+  return '"' .. s:gsub('[\0-\31"\\]', function(c) return JSON_ESC[c] or string.format("\\u%04x", c:byte()) end) .. '"'
+end
+
+--- A float as Python writes it (`1.5`, `0.0`, `1e+16`), so every language's
+--- report agrees.
+local function float_text(f)
+  if f ~= f then return "nan" end
+  if f == math.huge then return "inf" end
+  if f == -math.huge then return "-inf" end
+  if f == 0 then return (1 / f < 0) and "-0.0" or "0.0" end
+  local a, e = math.abs(f)
+  for p = 0, 16 do
+    e = string.format("%." .. p .. "e", a)
+    if tonumber(e) == a then break end
+  end
+  local mant, exp = e:match("^([%d.]+)e([-+]%d+)$")
+  exp = math.tointeger(tonumber(exp))
+  local digits = mant:gsub("%.", "")
+  local sign = f < 0 and "-" or ""
+  if exp >= -4 and exp < 16 then
+    local point = exp + 1
+    local s
+    if point <= 0 then s = "0." .. string.rep("0", -point) .. digits
+    elseif point >= #digits then s = digits .. string.rep("0", point - #digits) .. ".0"
+    else s = digits:sub(1, point) .. "." .. digits:sub(point + 1) end
+    return sign .. s
+  end
+  local m = #digits == 1 and digits or (digits:sub(1, 1) .. "." .. digits:sub(2))
+  return string.format("%s%se%s%02d", sign, m, exp < 0 and "-" or "+", math.abs(exp))
+end
+R.float_text = float_text
+
+--- An item in short diagnostic notation, as every language's report writes it.
+local function diag(item)
+  local k = item.k
+  if k == "uint" then return uint_text(item.v) end
+  if k == "nint" then return string.format("%d", item.v) end
+  if k == "float" then return float_text(item.v) end
+  if k == "bool" then return tostring(item.v) end
+  if k == "null" then return item.undefined and "undefined" or "null" end
+  if k == "text" then
+    local s, cut = item.v, utf8.offset(item.v, 33)
+    local more = cut ~= nil and cut <= #s
+    if more then s = s:sub(1, cut - 1) end
+    return '"' .. s:gsub('[\\"]', "\\%0") .. (more and '..."' or '"')
+  end
+  if k == "bytes" then
+    local hex = item.v:sub(1, 16):gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    return "h'" .. hex .. (#item.v > 16 and "...'" or "'")
+  end
+  if k == "array" then return "array(" .. #item.v .. ")" end
+  if k == "map" then return "map(" .. #item.v .. ")" end
+  if k == "tag" then return uint_text(item.n) .. "(" .. diag(item.v) .. ")" end
+  return "?"
+end
+R.diag = diag
+
+--- A map key as a step: `.name`, `["a b"]` (a JSON string), or `[1]`.
+local function key_seg(key)
+  if type(key) ~= "table" then key = { k = "text", v = key } end
+  if key.k == "text" then
+    if key.v:match("^[A-Za-z_][A-Za-z0-9_-]*$") then return "." .. key.v end
+    return "[" .. json_quote(key.v) .. "]"
+  end
+  return "[" .. diag(key) .. "]"
+end
+
+-- The path to `target` within `item`, the item at that path (its tags
+-- included), and, for a key, its value.
+local function find(item, target, path, outer)
+  if item == target then return path, outer end
+  if item.k == "tag" then return find(item.v, target, path, outer) end
+  if item.k == "array" then
+    for i, x in ipairs(item.v) do
+      local p, o, v = find(x, target, path .. "[" .. (i - 1) .. "]", x)
+      if p then return p, o, v end
+    end
+  elseif item.k == "map" then
+    for _, e in ipairs(item.v) do
+      if e[1] == target then return path .. key_seg(e[1]), e[2], e[2] end
+      local p, o, v = find(e[2], target, path .. key_seg(e[1]), e[2])
+      if p then return p, o, v end
+    end
+  end
+end
+
+--- Why a decode raised `err`: a table with `path` from the root to the item
+--- that failed (`$.readings[1].value`), its byte `offset` (CBOR), the item
+--- `found` (diagnostic notation), what was `expected`, and whether it broke a
+--- `constraint` (an item of the right type that breaks a control, `.le 9`).
+--- nil when `err` isn't a decode failure.
+function M.decode_error(err)
+  local f = failure
+  if f == nil or f.msg ~= err then
+    local text = tostring(err)
+    if text:find("^cbor: ") or text:find("^json: ") then
+      return { path = "$", found = text, expected = "well-formed " .. (text:find("^cbor") and "CBOR" or "JSON"), constraint = false, message = text }
+    end
+    return nil
+  end
+  local r = { path = "$", expected = f.expected, constraint = f.constraint, message = f.msg }
+  if f.item == nil then return r end
+  local path, outer, value
+  if root then path, outer, value = find(root, f.item, "$", root) end
+  local item = value or f.item
+  -- A wrong tag is the whole item; otherwise what didn't match, a tag's content.
+  if not tostring(f.expected):find("^tag ") then
+    while item.k == "tag" do item = item.v end
+  end
+  r.path = path or "$"
+  r.offset = (outer or f.item).p
+  r.found = diag(item)
+  return r
+end
 "#;
 
 /// CBOR (RFC 8949): definite lengths, maps in the order given, float32 and
@@ -219,11 +379,12 @@ local spack, sunpack, schar = string.pack, string.unpack, string.char
 function R.tag(n, item) return { k = "tag", n = n, v = item } end
 
 function R.untag(item, n, at)
-  if item.k ~= "tag" or item.n ~= n then fail(at, "expected CBOR tag " .. n) end
+  if item.k ~= "tag" or item.n ~= n then fail(at, "expected CBOR tag " .. n, item, "tag " .. n) end
   return item.v
 end
 
 function R.as_bytes(item, at)
+  last = item
   if item.k ~= "bytes" then mismatch(at, "a byte string", item) end
   return item.v
 end
@@ -362,7 +523,7 @@ local function read_string(s, pos, major, ai)
   return s:sub(pos, pos + n - 1), pos + n
 end
 
-dec = function(s, pos, depth)
+local function dec_item(s, pos, depth)
   if depth > 64 then error("cbor: nesting too deep", 0) end
   need(s, pos, 1)
   local ib = s:byte(pos)
@@ -426,11 +587,24 @@ dec = function(s, pos, depth)
   error("cbor: unsupported simple value " .. ai, 0)
 end
 
+-- Each item keeps its byte offset, `p`, its tags included (dgtlrift/cddlc#164).
+dec = function(s, pos, depth)
+  local item, after = dec_item(s, pos, depth)
+  item.p = pos - 1
+  return item, after
+end
+
 --- CBOR bytes as an item.
 function R.decode(s)
   if type(s) ~= "string" then error("cbor: expected a string of bytes", 0) end
+  R.set_root(nil)
   local item, pos = dec(s, 1, 0)
-  if pos <= #s then error("cbor: trailing data after the value", 0) end
+  R.set_root(item)
+  if pos <= #s then
+    -- The rest, at its offset: not in the item, so its path is the root.
+    local ok, rest = pcall(dec, s, pos, 0)
+    R.fail("cbor", "trailing data after the value", ok and rest or { k = "bytes", v = s:sub(pos), p = pos - 1 }, "the end of the input")
+  end
   return item
 end
 "#;
@@ -486,6 +660,7 @@ end
 function R.bytes(s) return { k = "text", v = b64url(s) } end
 
 function R.as_bytes(item, at)
+  last = item
   if item.k ~= "text" then mismatch(at, "base64url text", item) end
   return unb64url(item.v, at)
 end
@@ -681,7 +856,9 @@ end
 --- JSON text as an item.
 function R.decode(s)
   if type(s) ~= "string" then error("json: expected a string", 0) end
+  R.set_root(nil)
   local item, pos = dec(s, 1, 0)
+  R.set_root(item)
   if ws(s, pos) <= #s then jerr("trailing data after the value", pos) end
   return item
 end

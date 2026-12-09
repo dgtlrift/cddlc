@@ -193,6 +193,9 @@ pub fn generate(
     if langs.c && !opts.is_json() {
         files.push(refapp::c_file(module, &dir, opts));
     }
+    if langs.lua && !opts.is_json() {
+        files.push(refapp::lua_file(module, &dir, opts));
+    }
 
     files
 }
