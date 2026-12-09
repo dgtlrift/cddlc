@@ -30,6 +30,7 @@ pub mod error;
 pub mod lower;
 pub mod lower_constraints;
 pub mod prelude;
+pub mod regexp_dfa;
 pub mod subst;
 pub mod types;
 

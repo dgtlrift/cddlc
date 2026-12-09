@@ -143,6 +143,17 @@ fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<String> {
             "_bitsOk({v}, const {})",
             byte_list(&cddlc_codegen::bits_mask_bytes(bits))
         )),
+        // `.regexp` (dgtlrift/cddlc#351): all of the text matches, for each
+        // pattern `cddlc validate`'s engine can table.
+        Constraint::Regexp {
+            pattern,
+            hook: None,
+        } if matches!(p, Primitive::Tstr) => cddlc_codegen::RegexpDfa::new(pattern).map(|_| {
+            format!(
+                "RegExp({}, unicode: true).hasMatch({v})",
+                dart_str(&format!("^(?:{pattern})$"))
+            )
+        }),
         _ => None,
     }
 }
@@ -197,6 +208,7 @@ fn describe(c: &Constraint) -> String {
         } => bounds("value", *min, *max, *inclusive),
         Constraint::Eq(v) => format!("must equal {}", literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", literal_text(v)),
+        Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
         _ => "constraint violated".into(),
     }
 }

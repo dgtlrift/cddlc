@@ -224,7 +224,9 @@ one that doesn't validate (a `.regexp` with a `.size` it can't meet) is still wr
 warning listing why, and a non-zero exit.
 
 `validate` matches a `.regexp` against the whole text, as RFC 8610 §3.8.3 says: `tstr .regexp
-"[a-z]+"` doesn't accept `"a1b"`. The generated code that checks `.regexp` does the same.
+"[a-z]+"` doesn't accept `"a1b"`. The generated code checks `.regexp` the same way, in every
+language: Rust, C and Lua on a table cddlc builds from the pattern with `validate`'s own engine,
+the others with their own regular expressions (dgtlrift/cddlc#351).
 
 ---
 
@@ -450,7 +452,7 @@ readings = [* sensor-reading]
 | `@doc "text"` | String | Documentation comment attached to the generated type, or field (see above) |
 | `@deprecated` | — | Emits a deprecation annotation on the generated type |
 | `@default value` | Literal | Default value for a field |
-| `@regex-hook name` | Identifier | C/Rust function name to call for `.regexp` constraint validation |
+| `@regex-hook name` | Identifier | Function to call for a `.regexp` check instead of the generated one |
 | `@skip-validation` | — | Suppress constraint checks for a field |
 | `@opaque` | — | Treat the type as raw bytes (pass-through, no decode) |
 
@@ -744,10 +746,9 @@ and the test fails when one starts working, so the list stays current.
 ### Per-backend gaps
 
 - **Dart**: missing dCBOR deterministic encoding, constraint validation, and interop harness generation.
-- **Node.js / Python**: constraint validation is partial (`.size`, `.range` checks only; `.regexp` not enforced).
-- **Go**: `.regexp` constraints are not checked; `float16` is written at float32 width.
+- **Go**: `float16` is written at float32 width.
 - **Java**: `float16` is written at float32 width; Jakarta EE `@Size` on text counts UTF-16 chars, not UTF-8 bytes.
-- **Lua**: `float16` is written at float32 width; `.regexp` constraints are not checked; Lua 5.3+ only (no LuaJIT).
+- **Lua**: `float16` is written at float32 width; Lua 5.3+ only (no LuaJIT).
 - **PHP**: `.cbor`, `.cborseq` and the text encodings (`.b64u`, `.json`, ...) aren't
   checked; 64-bit PHP only. A `uint` above `PHP_INT_MAX`
   is held as its 64-bit pattern, a negative `int` (`sprintf('%u', $n)` prints it).

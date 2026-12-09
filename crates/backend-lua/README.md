@@ -90,6 +90,10 @@ It's `nil` for an error that isn't a decode failure (a bug).
   match the other backends.
 - Decoding checks every item's kind and every CDDL constraint, each member's as
   it's read; encoding checks the Lua values' types and the constraints.
+- `.regexp` is matched against the whole text on a table cddlc builds from the
+  pattern with the engine `cddlc validate` uses, as Lua's patterns aren't regular
+  expressions (dgtlrift/cddlc#351). A pattern the engine can't make a table of (a
+  word boundary) isn't checked.
 - Members whose names are Lua keywords or the type's functions get a trailing
   underscore (`end_`, `encode_`).
 
@@ -105,8 +109,6 @@ keys and their order, and `undefined` and tags stay as they were. A choice's
 ## Known gaps
 
 - **`float16`** is written at float32 width.
-- **`.regexp`** constraints are not checked (Lua patterns are not regular
-  expressions).
 - **JSON `bstr` / `tstr` choices**: in JSON a byte string is text, so an enum
   with both a `bstr` and a `tstr` variant decodes such text as the `tstr` one.
 - **LuaJIT / Lua 5.1** are not supported: the code needs 5.3's integer subtype,

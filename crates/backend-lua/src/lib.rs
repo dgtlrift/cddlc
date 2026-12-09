@@ -303,6 +303,7 @@ fn emit_module(cx: &Cx) -> String {
     } else {
         runtime::CBOR
     });
+    s.push_str(&regexps(cx.module));
     let mut w = IndentWriter::new(2);
     w.blank();
     w.line("-- ── Types ─────────────────────────────────────────────────────────────────────");
@@ -601,6 +602,12 @@ fn lua_check(c: &Constraint, p: &Primitive, x: &str) -> Option<String> {
             "({x} & ~{}) == 0",
             lua_int(cddlc_codegen::bits_mask_u64(bits) as i128)
         )),
+        // `.regexp` (dgtlrift/cddlc#351), on the table `regexps` wrote.
+        Constraint::Regexp {
+            pattern,
+            hook: None,
+        } if matches!(p, Primitive::Tstr) => cddlc_codegen::RegexpDfa::new(pattern)
+            .map(|_| format!("_re_ok(_re.{}, {x})", cddlc_codegen::regexp_name(pattern))),
         Constraint::Bits(bits) if matches!(p, Primitive::Bstr) => {
             let m = cddlc_codegen::bits_mask_bytes(bits)
                 .iter()
@@ -651,8 +658,47 @@ fn describe(c: &Constraint) -> String {
         } => bounds_description("value", *min, *max, *inclusive),
         Constraint::Eq(v) => format!("must equal {}", literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", literal_text(v)),
+        Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
         _ => "constraint violated".into(),
     }
+}
+
+/// Each `.regexp` the module checks, as a table, and the function matching
+/// all of a text against one (dgtlrift/cddlc#351): Lua's patterns aren't
+/// regular expressions, so the tables are those `cddlc validate`'s engine
+/// builds, over the text's bytes.
+fn regexps(module: &IrModule) -> String {
+    let res = cddlc_codegen::module_regexps(module);
+    if res.is_empty() {
+        return String::new();
+    }
+    let mut w = IndentWriter::new(2);
+    w.blank();
+    w.line("-- `.regexp`: whether all of the text matches, run on the pattern's table.");
+    w.line("local _re = {}");
+    w.line("local function _re_ok(t, s)");
+    w.indent();
+    w.line("local st, k, cls, tr = 1, t.k, t.cls, t.tr");
+    w.line("for i = 1, #s do");
+    w.indent();
+    w.line("st = tr[st * k + cls[s:byte(i) + 1] + 1]");
+    w.line("if st == 0 then return false end");
+    w.dedent();
+    w.line("end");
+    w.line("return t.acc[st + 1]");
+    w.dedent();
+    w.line("end");
+    for (name, pattern, d) in &res {
+        w.line(&format!("-- {}", pattern.replace(['\n', '\r'], " ")));
+        w.line(&format!(
+            "_re.{name} = {{ k = {}, cls = {{{}}}, tr = {{{}}}, acc = {{{}}} }}",
+            d.classes,
+            d.class_list(),
+            d.trans_list(),
+            d.accept_list("true", "false")
+        ));
+    }
+    w.finish()
 }
 
 fn literal_text(v: &LiteralValue) -> String {
@@ -2206,6 +2252,12 @@ fn lua_value(
             _ => None,
         }) {
             return l;
+        }
+        // Text its `.regexp` takes (dgtlrift/cddlc#351).
+        if matches!(p, Primitive::Tstr) {
+            if let Some(t) = cddlc_codegen::regexp_text_sample(constraints) {
+                return lua_str(&t);
+            }
         }
         for c in constraints {
             match (c, p) {

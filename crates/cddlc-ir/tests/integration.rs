@@ -105,8 +105,8 @@ fn test_regexp_constraint_no_hook() {
             Constraint::Regexp { hook: None, .. }
         ));
     }
-    // Should have emitted a NoRegexHook warning
-    assert!(!result.warnings.is_empty());
+    // Generated code checks it on its table (dgtlrift/cddlc#351): no warning.
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 }
 
 #[test]

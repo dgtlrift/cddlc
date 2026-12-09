@@ -123,7 +123,7 @@ writing.  This produces canonical CBOR output required for COSE signing.
 | `.size (min..max)` | `assert!(s.len() >= min && s.len() <= max)` |
 | `.range (a..b)` | `assert!(v >= a && v <= b)` |
 | `.ge/.le N` | `assert!(v >= N)` etc. |
-| `.regexp "pat"` | Calls user-supplied `@regex-hook` function |
+| `.regexp "pat"` | Matches the whole text on a table built from the pattern (no dependency, `no_std` too), or calls a `@regex-hook` function |
 
 ## Decode errors
 

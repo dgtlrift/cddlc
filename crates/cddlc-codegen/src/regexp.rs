@@ -132,3 +132,13 @@ pub fn constrained_sample(
         _ => None,
     }
 }
+
+/// Text for a test value that meets the `.regexp` among `constraints`
+/// (generated code checks it on decode, dgtlrift/cddlc#351): its
+/// [`regexp_sample`], when it has one.
+pub fn regexp_text_sample(constraints: &[cddlc_ir::Constraint]) -> Option<String> {
+    constraints.iter().find_map(|c| match c {
+        cddlc_ir::Constraint::Regexp { pattern, .. } => regexp_sample(pattern),
+        _ => None,
+    })
+}

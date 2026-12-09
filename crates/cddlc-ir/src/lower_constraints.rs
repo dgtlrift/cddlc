@@ -293,13 +293,15 @@ fn lower_control_op(
                     })
                 }
             };
-            // Warn if no hook provided — validation silently skipped on target
-            if regex_hook.is_none() {
+            // Generated code checks a pattern on its table (dgtlrift/cddlc#351);
+            // warn when there's no table and no hook, as nothing checks it then.
+            if regex_hook.is_none() && crate::regexp_dfa::RegexpDfa::new(&pattern).is_none() {
                 warnings.push(IrWarning {
                     rule: Some(rule_name.to_owned()),
                     message: format!(
-                        "'.regexp' on '{}' has no @regex-hook pragma — \
-                         regex validation will be skipped in generated code",
+                        "'.regexp' on '{}' isn't checked by generated code (cddlc can't \
+                         make a table of the pattern); a @regex-hook pragma names a \
+                         function to check it",
                         rule_name
                     ),
                     kind: IrWarningKind::NoRegexHook,

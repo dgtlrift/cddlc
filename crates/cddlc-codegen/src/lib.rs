@@ -32,6 +32,7 @@ pub use backend::{
 pub use describe::{
     cddl_literal_text, cddl_type_text, cddl_variant_text, constraint_description, path_step,
 };
+pub use cddlc_ir::regexp_dfa::{module_regexps, regexp_name, regexp_rust_check, RegexpDfa};
 pub use emit::{
     bits_mask_bytes, bits_mask_u64, c_reserved_renames, capacity_value, check_rest_keys,
     constraint_to_c_check, constraint_to_cpp_check, constraint_to_rust_check, cpp_ident,
@@ -43,7 +44,7 @@ pub use emit::{
     reserved_renames, rest_keys_are_text, rust_field_ident, rust_reserved_renames, same_map_shape,
     to_pascal_case, to_screaming_snake, to_snake_case, with_source_docs, DocStyle, IndentWriter,
 };
-pub use regexp::{constrained_sample, regexp_sample, SampleValue};
+pub use regexp::{constrained_sample, regexp_sample, regexp_text_sample, SampleValue};
 pub use strings::{java_comment_safe, string_literal, StringSyntax};
 
 /// A generated Rust crate's `rustfmt.toml`: `cargo fmt` leaves the generated

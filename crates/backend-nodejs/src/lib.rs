@@ -3172,6 +3172,20 @@ fn ts_constraint_check(c: &Constraint, expr: &str, json: bool) -> Option<String>
         Constraint::Eq(v) => Some(format!("{expr} === {}", ts_literal(v, json))),
         Constraint::Ne(v) => Some(format!("{expr} !== {}", ts_literal(v, json))),
         Constraint::Regexp { hook: Some(h), .. } => Some(format!("{h}({expr})")),
+        // `.regexp` (dgtlrift/cddlc#351): all of the text matches, for each
+        // pattern `cddlc validate`'s engine can table.
+        Constraint::Regexp {
+            pattern,
+            hook: None,
+        } => cddlc_codegen::RegexpDfa::new(pattern).map(|_| {
+            format!(
+                "new RegExp({}, \"u\").test({expr})",
+                cddlc_codegen::string_literal(
+                    &format!("^(?:{pattern})$"),
+                    cddlc_codegen::StringSyntax::JavaScript
+                )
+            )
+        }),
         Constraint::Bits(bits) => Some(format!(
             "cddlBitsOk({expr}, [{}])",
             cddlc_codegen::bits_mask_bytes(bits)
@@ -3196,6 +3210,7 @@ fn ts_constraint_description(c: &Constraint, json: bool) -> String {
         }
         Constraint::Eq(v) => format!("must equal {}", ts_literal(v, json)),
         Constraint::Ne(v) => format!("must not equal {}", ts_literal(v, json)),
+        Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
         _ => "constraint violated".into(),
     }
 }
@@ -3788,6 +3803,12 @@ fn ts_field_value(
         }
         if let (Some(v), true) = (ts_bits_value(&f.constraints, &f.ty, opts), explicit) {
             return v;
+        }
+        // Text its `.regexp` takes (dgtlrift/cddlc#351).
+        if matches!(f.ty, TypeRef::Primitive(Primitive::Tstr)) {
+            if let Some(t) = cddlc_codegen::regexp_text_sample(&f.constraints) {
+                return cddlc_codegen::string_literal(&t, cddlc_codegen::StringSyntax::JavaScript);
+            }
         }
     }
     bool_literal_value(f, explicit)

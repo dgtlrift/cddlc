@@ -138,8 +138,9 @@ Truncated or malformed bytes give `expected` `well-formed CBOR`, with no offset.
 
 A value that breaks a constraint (`.le`, `.size`, `.bits`, `.eq`, a range) is a
 `DecodeError` too, with `constraint` set and `expected` saying what it broke
-(`value must be <= 9`), at that item's path (dgtlrift/cddlc#342). `.regexp` isn't
-checked.
+(`value must be <= 9`), at that item's path (dgtlrift/cddlc#342). `.regexp` is
+checked with Dart's `RegExp` (`unicode: true`), matching the whole text
+(dgtlrift/cddlc#351).
 
 ## `any`
 
@@ -195,8 +196,7 @@ dependencies:
 
 - **dCBOR deterministic encoding**: the Dart backend does not yet sort CBOR map keys
   before encoding.  This is required for use with COSE or dCBOR protocols.
-- **Constraint validation**: CBOR decoding checks constraints, but `.regexp` isn't
-  checked, nothing checks a value made with a constructor, and JSON decoding checks
+- **Constraint validation**: CBOR decoding checks constraints, but nothing checks a value made with a constructor, and JSON decoding checks
   none.
 - **Interop test harness**: `backend-interop` generates a Dart reference application
   (`docs/interop.md`), which `scripts/refapp-matrix.py` and `scripts/decode-errors.py`
