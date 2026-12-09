@@ -4,7 +4,7 @@ A reference application is a small CLI, generated beside a language's library
 for one schema, with the same interface in every language. Any one can check
 the bytes another writes (dgtlrift/cddlc#163, #164).
 
-Today C++, C#, Python, PHP, Go, Java, Node.js, Rust, C and Lua have one. They're generated with the interop output:
+Today C++, C#, Python, PHP, Go, Java, Node.js, Rust, C, Lua and Dart have one. They're generated with the interop output:
 
 ```bash
 cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
@@ -19,6 +19,7 @@ cddlc generate schema.cddl -l cpp --interop --interop-langs cpp -o out
 # out/<schema>-interop/rust/refapp.rs   (the crate's src/bin/refapp.rs: cargo build --bin refapp)
 # out/<schema>-interop/c/refapp.c       (beside the library's test, linked with it)
 # out/<schema>-interop/lua/refapp.lua   (LUA_PATH="<package>/src/?.lua;;" lua5.4 refapp.lua)
+# out/<schema>-interop/dart/refapp.dart (the package's bin/refapp.dart: dart compile exe bin/refapp.dart)
 ```
 
 ## Interface
@@ -75,7 +76,7 @@ One JSON object, the same in every language
 
 | Field | |
 |---|---|
-| `language` | `cpp`, `csharp`, `python`, `php`, `go`, `java`, `nodejs`, `rust`, `c` or `lua` |
+| `language` | `cpp`, `csharp`, `python`, `php`, `go`, `java`, `nodejs`, `rust`, `c`, `lua` or `dart` |
 | `type`, `command` | as given |
 | `input` | the bytes read, in hex |
 | `outcome` | `ok`, `mismatch` (decoded, but encodes to different bytes), `decode-error`, `constraint-violation` (the item was the right type, but broke a control such as `.le`) or `crash` |
@@ -157,6 +158,7 @@ The apps report what each language's generated library gives (dgtlrift/cddlc#164
 | Rust | `cddlc_runtime::errors::decode::<T>(data)` | returns `Err(DecodeFailure)`: `path`, `offset`, `found`, `expected`, `constraint` |
 | C | `pfx_t_decode(&dec, &v, cb, ctx)` | returns < 0; then `pfx_decode_error(buf, len, &err)` fills `pfx_decode_error_t`: `path`, `offset` (`has_offset`), `found`, `expected`, `constraint` (`pfx_decode_error_reset()` first) |
 | Lua | `M.T.decode(data)` | raises an error; `M.decode_error(err)` gives `path`, `offset`, `found`, `expected`, `constraint` |
+| Dart | `T.decode(bytes)`, `decodeT(bytes)` for a typedef | throws `DecodeError` (an `ArgumentError`): `path`, `offset`, `found`, `expected`, `constraint` |
 
 Each language's README has the details. In C++, `CDDLC_NO_DECODE_ERRORS` leaves the
 path out, for targets without `thread_local` storage. In Go, the error is relative

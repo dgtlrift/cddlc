@@ -245,6 +245,7 @@ dependencies = [
 name = "cddlc-backend-interop"
 version = "1.4.1"
 dependencies = [
+ "cddlc-backend-dart",
  "cddlc-backend-go",
  "cddlc-backend-java",
  "cddlc-backend-lua",

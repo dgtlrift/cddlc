@@ -1768,6 +1768,181 @@ emit(r, opts["--report"])
 os.exit(code)
 "##;
 
+// ── Dart ──────────────────────────────────────────────────────────────────────
+
+/// The Dart application: `<dir>/dart/refapp.dart`, to put in the generated
+/// package as `bin/refapp.dart` (`dart pub get; dart compile exe bin/refapp.dart`)
+/// (dgtlrift/cddlc#164).
+pub fn dart_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/dart/refapp.dart"),
+        content: dart_app(module, opts),
+    }
+}
+
+fn dart_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    // Dart renames a rule whose class would hide a type it uses (#222).
+    let renames = cddlc_codegen::dart_reserved_renames(module);
+    let lib = backend_dart::dart_pkg(&module.name);
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "\n// Reference application (Dart): decodes, re-encodes and reports (docs/interop.md).\n",
+    );
+    s.push_str("// Put it in the generated package as bin/refapp.dart: dart compile exe bin/refapp.dart\n\n");
+    s.push_str("import 'dart:convert';\nimport 'dart:io';\nimport 'dart:typed_data';\n\n");
+    s.push_str(&format!(
+        "import 'package:{lib}_cbor/{lib}.dart' as lib;\n\n"
+    ));
+    s.push_str("/// The types, by CDDL name: decode bytes to a value, and encode it again.\n");
+    s.push_str(
+        "final types = <String, (Object Function(Uint8List), Uint8List Function(Object))>{\n",
+    );
+    for (name, def) in &module.types {
+        let t = renamed(name, &renames);
+        let key = cddlc_codegen::string_literal(name, cddlc_codegen::StringSyntax::JavaScript)
+            .replace('$', "\\$");
+        let codec = match def {
+            cddlc_ir::TypeDef::Array(_)
+            | cddlc_ir::TypeDef::Map(_)
+            | cddlc_ir::TypeDef::Alias(_) => {
+                format!("((b) => lib.decode{t}(b) as Object, (v) => lib.encode{t}(v as lib.{t}))")
+            }
+            _ => format!("((b) => lib.{t}.decode(b), (v) => (v as lib.{t}).encode())"),
+        };
+        s.push_str(&format!("  {key}: {codec},\n"));
+    }
+    s.push_str("};\n\nconst order = <String>[\n");
+    for t in types(module) {
+        let key = cddlc_codegen::string_literal(&t, cddlc_codegen::StringSyntax::JavaScript)
+            .replace('$', "\\$");
+        s.push_str(&format!("  {key},\n"));
+    }
+    s.push_str("];\n");
+    s.push_str(DART_MAIN);
+    s
+}
+
+const DART_MAIN: &str = r##"
+const usage = 'usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE] | batch --type T --in ITEMS.hex [--report FILE]';
+
+String hex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+
+Uint8List? unhex(String h) {
+  if (h.length.isOdd || !RegExp(r'^[0-9a-fA-F]*$').hasMatch(h)) return null;
+  return Uint8List.fromList([for (var i = 0; i < h.length; i += 2) int.parse(h.substring(i, i + 2), radix: 16)]);
+}
+
+bool listEq(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+/// One decode and re-encode: the report, the exit code, and the bytes.
+(Map<String, Object?>, int, Uint8List?) one(String kind, String cmd, Uint8List data, [int? index]) {
+  final c = types[kind]!;
+  final report = <String, Object?>{'language': 'dart', 'type': kind, 'command': cmd, 'input': hex(data)};
+  int code;
+  Uint8List? out;
+  Object value;
+  try {
+    value = c.$1(data);
+  } on lib.DecodeError catch (e) {
+    // Where and why (dgtlrift/cddlc#164).
+    report['outcome'] = e.constraint ? 'constraint-violation' : 'decode-error';
+    report['error'] = {
+      'message': e.toString(),
+      'path': e.path,
+      'expected': e.expected,
+      if (e.found != null) 'found': e.found,
+      if (e.offset != null) 'offset': e.offset,
+    };
+    if (index != null) report['index'] = index;
+    return (report, 1, null);
+  } catch (e) {
+    report['outcome'] = 'crash';
+    report['error'] = {'message': e.toString()};
+    if (index != null) report['index'] = index;
+    return (report, 3, null);
+  }
+  try {
+    out = c.$2(value);
+    final same = listEq(out, data);
+    report['outcome'] = same ? 'ok' : 'mismatch';
+    report['output'] = hex(out);
+    code = !same && cmd == 'roundtrip' ? 1 : 0;
+  } catch (e) {
+    report['outcome'] = 'crash';
+    report['error'] = {'message': 'encode: $e'};
+    code = 3;
+    out = null;
+  }
+  if (index != null) report['index'] = index;
+  return (report, code, out);
+}
+
+void emit(String text, String? report) {
+  if (report != null) {
+    File(report).writeAsStringSync(text);
+  } else {
+    stdout.writeln(text);
+  }
+}
+
+Never fail(String msg) {
+  stderr.writeln(msg);
+  exit(2);
+}
+
+void main(List<String> argv) {
+  final cmd = argv.isEmpty ? '' : argv[0];
+  if (!['types', 'decode', 'roundtrip', 'batch'].contains(cmd)) fail(usage);
+  if (cmd == 'types') {
+    stdout.writeln(order.join('\n'));
+    return;
+  }
+  final rest = argv.sublist(1);
+  if (rest.length.isOdd) fail('refapp: options take a value');
+  final opts = {for (var i = 0; i < rest.length; i += 2) rest[i]: rest[i + 1]};
+  final kind = opts['--type'], path = opts['--in'];
+  if (kind == null || path == null || !types.containsKey(kind)) {
+    fail('refapp: --type <one of `refapp types`> and --in <file> are required');
+  }
+  final Uint8List data;
+  try {
+    data = File(path).readAsBytesSync();
+  } catch (_) {
+    fail("refapp: can't read $path");
+  }
+  if (cmd == 'batch') {
+    // One item per line, in hex; one report per line, with its index
+    // (dgtlrift/cddlc#281). Exit: the worst of the items' codes.
+    final lines = <String>[];
+    var code = 0;
+    var i = 0;
+    for (final line in utf8.decode(data, allowMalformed: true).split(RegExp(r'\s+')).where((l) => l.isNotEmpty)) {
+      final item = unhex(line) ?? fail("refapp: line $i isn't hex");
+      final (r, c, _) = one(kind, 'decode', item, i);
+      lines.add(jsonEncode(r));
+      if (c > code) code = c;
+      i++;
+    }
+    emit(lines.join('\n'), opts['--report']);
+    exit(code);
+  }
+  final (r, code, out) = one(kind, cmd, data);
+  if (opts['--out'] != null && out != null) File(opts['--out']!).writeAsBytesSync(out);
+  emit(jsonEncode(r), opts['--report']);
+  exit(code);
+}
+"##;
+
 // ── Node.js ───────────────────────────────────────────────────────────────────
 
 /// The Node.js application: `<dir>/nodejs/refapp.ts`, to put in the generated

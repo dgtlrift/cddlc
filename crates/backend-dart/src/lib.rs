@@ -99,10 +99,24 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
             w.line("import 'dart:typed_data';");
         }
     } else {
+        // Decode errors aren't all used by every schema (dgtlrift/cddlc#164).
+        w.line("// ignore_for_file: unused_element");
+        w.blank();
+        w.line("import 'dart:convert';");
         w.line("import 'dart:typed_data';");
         w.line("import 'package:cbor/cbor.dart';");
     }
     w.blank();
+    if !opts.is_json() {
+        for l in DECODE_ERRORS.lines() {
+            if l.is_empty() {
+                w.blank()
+            } else {
+                w.line(l)
+            }
+        }
+        w.blank();
+    }
     if !opts.is_json() && (module_uses_tags(module) || module_uses_any(module)) {
         let mut helpers = Vec::new();
         if module_uses_tags(module) {
@@ -133,12 +147,73 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     w.finish()
 }
 
+/// Decode errors that say where and why (dgtlrift/cddlc#164): `DecodeError`,
+/// the checked reads, and the offset of a path in the bytes.
+const DECODE_ERRORS: &str = include_str!("decode_errors.dart.txt");
+
+/// A Dart string literal for `s`.
+fn dart_str(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// `s` as a JSON string, as Dart's `jsonEncode` writes it.
+fn json_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A member's key as a path step: `.name`, `["a b"]`, or `[1]` (as `_seg`).
+fn key_step(key: &FieldKey) -> String {
+    match key {
+        FieldKey::Text(t) => {
+            let mut cs = t.chars();
+            let ident = cs
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if ident {
+                format!(".{t}")
+            } else {
+                format!("[{}]", json_quote(t))
+            }
+        }
+        FieldKey::Int(n) => format!("[{n}]"),
+        FieldKey::Uint(n) => format!("[{n}]"),
+    }
+}
+
 /// Decoding checks a tag with `_untag`; package:cbor keeps tags on the value.
-const UNTAG_HELPER: &str = r#"/// [v], checked to carry CBOR tag [tag]; [at] names it in the error.
+const UNTAG_HELPER: &str = r#"/// [v], checked to carry CBOR tag [tag]: a wrong one is the whole item.
 CborValue _untag(int tag, CborValue v, String at) {
-  if (!v.tags.contains(tag)) {
-    throw FormatException('$at: expected CBOR tag $tag, got ${v.tags}');
-  }
+  if (!v.tags.contains(tag)) throw DecodeError('tag $tag', v);
   return v;
 }"#;
 
@@ -243,6 +318,30 @@ fn emit_type(w: &mut IndentWriter, module: &IrModule, def: &TypeDef, opts: &Code
         TypeDef::Map(m) => emit_map(w, m, opts),
         TypeDef::Alias(a) => emit_alias(w, a, opts),
     }
+    // A typedef has no class to decode with: functions do (dgtlrift/cddlc#164).
+    if !opts.is_json() && matches!(def, TypeDef::Array(_) | TypeDef::Map(_) | TypeDef::Alias(_)) {
+        emit_typedef_codec(w, module, def.name(), opts);
+    }
+}
+
+/// `decodeT(bytes)` and `encodeT(value)` for a typedef `T`.
+fn emit_typedef_codec(w: &mut IndentWriter, module: &IrModule, name: &str, opts: &CodegenOptions) {
+    let t = to_pascal_case(name);
+    let ty = TypeRef::Named(name.into());
+    w.blank();
+    w.line(&format!(
+        "/// Decodes a [{t}] from CBOR; a failure is a [DecodeError], saying where and why."
+    ));
+    w.line(&format!(
+        "{t} decode{t}(Uint8List bytes) => _decodeAs(bytes, (v) => {});",
+        cbor_from_expr(&ty, "v", module, opts)
+    ));
+    w.blank();
+    w.line(&format!("/// Encodes a [{t}] as CBOR."));
+    w.line(&format!(
+        "Uint8List encode{t}({t} value) => Uint8List.fromList(cbor.encode({}));",
+        cbor_to_expr(&ty, "value", module, opts)
+    ));
 }
 
 // ── Struct ────────────────────────────────────────────────────────────────────
@@ -340,14 +439,21 @@ fn emit_dart_repeat_check(
     exc: &str,
 ) {
     let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
+    // `_lengthError`: a decode error whose item is the array (dgtlrift/cddlc#164).
+    let throw = |msg: String| {
+        if exc == "_lengthError" {
+            format!("throw DecodeError({}, a)", dart_str(&msg))
+        } else {
+            format!("throw {exc}('{class_name}.{}: {msg}, got ${n}')", f.name)
+        }
+    };
     if min > 0 {
-        w.line(&format!("if ({n} < {min}) throw {exc}('{class_name}.{}: needs at least {min} items, got ${n}');", f.name));
+        let t = throw(format!("needs at least {min} items"));
+        w.line(&format!("if ({n} < {min}) {t};"));
     }
     if let Some(max) = max {
-        w.line(&format!(
-            "if ({n} > {max}) throw {exc}('{class_name}.{}: has more than {max} items, got ${n}');",
-            f.name
-        ));
+        let t = throw(format!("has more than {max} items"));
+        w.line(&format!("if ({n} > {max}) {t};"));
     }
 }
 
@@ -379,7 +485,7 @@ fn emit_record_codec_repeated(
         ));
         w.line("final a = raw;");
     } else {
-        w.line(&format!("static {class_name} decode(Uint8List bytes) => {class_name}._fromCborList(cbor.decode(bytes) as CborList);"));
+        w.line(&format!("static {class_name} decode(Uint8List bytes) => _decodeAs(bytes, (v) => {class_name}._fromCborList(_list(v)));"));
         w.blank();
         w.line(&format!(
             "factory {class_name}._fromCborList(CborList a) {{"
@@ -390,17 +496,32 @@ fn emit_record_codec_repeated(
         }
     }
     w.line(&format!("if (a.length < {fixed}) {{"));
-    w.line(&format!("  throw FormatException('{class_name}: expected at least {fixed} items, got ${{a.length}}');"));
+    if json {
+        w.line(&format!("  throw FormatException('{class_name}: expected at least {fixed} items, got ${{a.length}}');"));
+    } else {
+        w.line(&format!(
+            "  throw DecodeError('at least {fixed} items', a);"
+        ));
+    }
     w.line("}");
     w.line(&format!("final reps = a.length - {fixed};"));
-    emit_dart_repeat_check(w, class_name, rf, "reps", "FormatException");
+    if json {
+        emit_dart_repeat_check(w, class_name, rf, "reps", "FormatException");
+    } else {
+        emit_dart_repeat_check(w, class_name, rf, "reps", "_lengthError");
+    }
     w.line(&format!("return {class_name}("));
     w.indent();
+    // CBOR: item `i` read with its step (dgtlrift/cddlc#164).
     let from = |f: &cddlc_ir::FieldDef, item: &str| {
         if json {
             json_from_expr(&f.ty, item, module, opts)
         } else {
-            cbor_from_expr(&f.ty, item, module, opts)
+            let i = item.trim_start_matches("a[").trim_end_matches(']');
+            format!(
+                "_at(a, {i}, (x) => {})",
+                cbor_from_expr(&f.ty, "x", module, opts)
+            )
         }
     };
     for (i, f) in s.fields.iter().enumerate() {
@@ -518,7 +639,7 @@ fn emit_record_codec(
         ));
         w.line("final a = raw;");
     } else {
-        w.line(&format!("static {class_name} decode(Uint8List bytes) => {class_name}._fromCborList(cbor.decode(bytes) as CborList);"));
+        w.line(&format!("static {class_name} decode(Uint8List bytes) => _decodeAs(bytes, (v) => {class_name}._fromCborList(_list(v)));"));
         w.blank();
         w.line(&format!(
             "factory {class_name}._fromCborList(CborList a) {{"
@@ -531,9 +652,13 @@ fn emit_record_codec(
     w.line(&format!(
         "if (a.length < {required} || a.length > {total}) {{"
     ));
-    w.line(&format!(
-        "  throw FormatException('{class_name}: expected {want} items, got ${{a.length}}');"
-    ));
+    if json {
+        w.line(&format!(
+            "  throw FormatException('{class_name}: expected {want} items, got ${{a.length}}');"
+        ));
+    } else {
+        w.line(&format!("  throw DecodeError('{want} items', a);"));
+    }
     w.line("}");
     w.line(&format!("return {class_name}("));
     w.indent();
@@ -553,7 +678,14 @@ fn emit_record_codec(
         let conv = if json {
             json_from_expr(&f.ty, &item, module, opts)
         } else {
-            cbor_from_expr(&f.ty, &item, module, opts)
+            let i = item
+                .strip_prefix("a[")
+                .and_then(|x| x.strip_suffix(']'))
+                .unwrap_or(&item);
+            format!(
+                "_at(a, {i}, (x) => {})",
+                cbor_from_expr(&f.ty, "x", module, opts)
+            )
         };
         let present = match &before {
             Some(b) => format!("a.length > {}", required + b[i]),
@@ -761,7 +893,7 @@ fn emit_struct_from_json(
     w.line(");");
     // A member pinned to a literal (`type: "javascript"`) must hold it, so a
     // choice of maps tells its alternatives apart (dgtlrift/cddlc#157).
-    emit_dart_literal_checks(w, s, class_name);
+    emit_dart_literal_checks(w, s, class_name, false);
     w.line("return v;");
     w.dedent();
     w.line("}");
@@ -820,13 +952,10 @@ fn emit_struct_from_cbor(
     class_name: &str,
     opts: &CodegenOptions,
 ) {
-    w.line(&format!("static {class_name} decode(Uint8List bytes) {{"));
-    w.indent();
+    // A failure says where and why (dgtlrift/cddlc#164).
     w.line(&format!(
-        "return {class_name}._fromCborMap(cbor.decode(bytes) as CborMap);"
+        "static {class_name} decode(Uint8List bytes) => _decodeAs(bytes, (v) => {class_name}._fromCborMap(_map(v)));"
     ));
-    w.dedent();
-    w.line("}");
     w.blank();
     w.line(&format!("factory {class_name}._fromCborMap(CborMap m) {{"));
     w.indent();
@@ -836,7 +965,7 @@ fn emit_struct_from_cbor(
     // A map has only the members its schema gives it (dgtlrift/cddlc#102).
     if s.rest.is_none() {
         w.line(&format!(
-            "for (final k in m.keys) {{ if (!{}.contains(k.toString())) throw ArgumentError('{class_name}: unknown member $k'); }}",
+            "for (final k in m.keys) {{ if (!{}.contains(k.toString())) _unknown(m, k, '{class_name}'); }}",
             named_keys(s)
         ));
     }
@@ -850,30 +979,40 @@ fn emit_struct_from_cbor(
         } else if matches!(f.occurrence, Occurrence::Optional) {
             let conv = cbor_from_expr(&f.ty, &format!("m[{cbor_key}]!"), module, opts);
             w.line(&format!(
-                "{fname}: m.containsKey({cbor_key}) ? {conv} : null,"
-            ));
-        } else if f.occurrence.is_repeated() {
-            let item_conv = cbor_from_expr(&f.ty, "e", module, opts);
-            w.line(&format!(
-                "{fname}: (m[{cbor_key}] as CborList).map((e) => {item_conv}).toList(),"
+                "{fname}: m.containsKey({cbor_key}) ? _step({}, () => {conv}) : null,",
+                dart_str(&key_step(&f.key))
             ));
         } else {
-            let conv = cbor_from_expr(&f.ty, &format!("m[{cbor_key}]!"), module, opts);
-            w.line(&format!("{fname}: {conv},"));
+            let conv = if f.occurrence.is_repeated() {
+                format!(
+                    "_listOf(x, (e) => {})",
+                    cbor_from_expr(&f.ty, "e", module, opts)
+                )
+            } else {
+                cbor_from_expr(&f.ty, "x", module, opts)
+            };
+            w.line(&format!(
+                "{fname}: _member(m, {cbor_key}, {}, {}, '{class_name}', (x) => {conv}),",
+                dart_str(&key_step(&f.key)),
+                dart_str(&field_key_str(&f.key))
+            ));
         }
     }
     if let Some(r) = &s.rest {
-        let conv = cbor_from_expr(&r.val_ty, "e.value", module, opts);
+        let conv = format!(
+            "_step(_seg(e.key), () => {})",
+            cbor_from_expr(&r.val_ty, "e.value", module, opts)
+        );
         if cddlc_codegen::rest_keys_are_text(r, module) {
             w.line(&format!(
-                "{}: {{for (final e in m.entries) if (!{}.contains(e.key.toString())) (e.key as CborString).toString(): {conv}}},",
+                "{}: {{for (final e in m.entries) if (!{}.contains(e.key.toString())) _otherKey(e, _text, '{class_name}'): {conv}}},",
                 dart_field(&r.name), named_keys(s)
             ));
         } else {
             // A named member's key by type: `1` isn't `"1"` (dgtlrift/cddlc#181).
-            let key = cbor_from_expr(&r.key_ty, "e.key", module, opts);
+            let key = cbor_from_expr(&r.key_ty, "k", module, opts);
             w.line(&format!(
-                "{}: {{for (final e in m.entries) if (!{}) {key}: {conv}}},",
+                "{}: {{for (final e in m.entries) if (!{}) _otherKey(e, (k) => {key}, '{class_name}'): {conv}}},",
                 dart_field(&r.name),
                 typed_named_test(s, "e.key")
             ));
@@ -883,7 +1022,7 @@ fn emit_struct_from_cbor(
     w.line(");");
     // A member pinned to a literal (`type: "javascript"`) must hold it, so a
     // choice of maps tells its alternatives apart (dgtlrift/cddlc#157).
-    emit_dart_literal_checks(w, s, class_name);
+    emit_dart_literal_checks(w, s, class_name, true);
     w.line("return v;");
     w.dedent();
     w.line("}");
@@ -1292,6 +1431,15 @@ fn emit_enum_cbor(
                 opts,
                 &tags,
             ),
+            // A typedef (an array, a table, an alias) has no _toCborValue.
+            TypeRef::Named(n)
+                if matches!(
+                    module.get(n.as_str()),
+                    Some(TypeDef::Array(_) | TypeDef::Map(_) | TypeDef::Alias(_))
+                ) =>
+            {
+                cbor_to_expr_tagged(&v.ty, "(value as dynamic)", module, opts, &tags)
+            }
             TypeRef::Named(_) => format!("(value as dynamic)._toCborValue({tags})"),
             _ => format!("CborString({kind_str:?}, tags: {tags})"),
         };
@@ -1307,7 +1455,7 @@ fn emit_enum_cbor(
     w.line(&format!("static {class_name} decode(Uint8List bytes) {{"));
     w.indent();
     w.line(&format!(
-        "return {class_name}._fromCborValue(cbor.decode(bytes));"
+        "return _decodeAs(bytes, {class_name}._fromCborValue);"
     ));
     w.dedent();
     w.line("}");
@@ -1359,7 +1507,7 @@ fn emit_enum_cbor(
                 to_pascal_case(&v.name)
             )),
             None => w.line(&format!(
-                "default: throw ArgumentError('Unknown {class_name}: $v');"
+                "default: throw DecodeError('one of the alternatives', v);"
             )),
         }
         w.dedent();
@@ -1389,7 +1537,7 @@ fn emit_enum_cbor(
                 w.line(&format!("case {lit}: return {class_name}.{vname};"));
             }
             w.line(&format!(
-                "default: throw ArgumentError('Unknown {class_name}: $v');"
+                "default: throw DecodeError('one of the alternatives', v);"
             ));
             w.dedent();
             w.line("}");
@@ -1423,9 +1571,7 @@ fn emit_enum_cbor(
             "return {class_name}._({:?}, v);",
             variant_kind_str(v)
         )),
-        None => w.line(&format!(
-            "throw ArgumentError('Cannot decode {class_name}: $v');"
-        )),
+        None => w.line(&format!("throw DecodeError('one of the alternatives', v);")),
     }
     w.dedent();
     w.line("}");
@@ -1873,14 +2019,16 @@ fn json_to_expr(ty: &TypeRef, field: &str, module: &IrModule, opts: &CodegenOpti
 fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOptions) -> String {
     match ty {
         TypeRef::Primitive(p) => match p {
-            Primitive::Bool => format!("({expr} as CborBool).value"),
+            // Checked reads: a failure is a DecodeError (dgtlrift/cddlc#164).
+            Primitive::Bool => format!("_bool({expr})"),
             Primitive::Null => "null".to_owned(),
-            Primitive::Uint | Primitive::Int => format!("({expr} as CborInt).toInt()"),
+            Primitive::Uint => format!("_uint({expr})"),
+            Primitive::Int => format!("_int({expr})"),
             Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float => {
-                format!("({expr} as CborFloat).value")
+                format!("_float({expr})")
             }
-            Primitive::Bstr => format!("Uint8List.fromList(({expr} as CborBytes).bytes)"),
-            Primitive::Tstr => format!("({expr} as CborString).toString()"),
+            Primitive::Bstr => format!("_bytes({expr})"),
+            Primitive::Tstr => format!("_text({expr})"),
             Primitive::Undefined => format!("({expr}).toObject()"),
             // The item's own value (dgtlrift/cddlc#178).
             Primitive::Any => expr.to_owned(),
@@ -1895,20 +2043,16 @@ fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOpt
                 ),
                 None => cbor_from_expr(&a.ty, expr, module, opts),
             },
+            // A repeated group's records: a member's step is its index in
+            // the array (dgtlrift/cddlc#318).
             Some(TypeDef::Array(a)) if flat_width(a, module).is_some() => {
                 let n = flat_width(a, module).unwrap_or(1);
-                let list = format!("({expr} as CborList)");
-                let item = cbor_from_expr(
-                    &a.element,
-                    &format!("CborList({list}.sublist(i, i + {n}))"),
-                    module,
-                    opts,
-                );
-                format!("[for (var i = 0; i < {list}.length; i += {n}) {item}]")
+                let item = cbor_from_expr(&a.element, "g", module, opts);
+                format!("_flatOf({expr}, {n}, (g) => {item})")
             }
             Some(TypeDef::Array(a)) => {
                 let item = cbor_from_expr(&a.element, "e", module, opts);
-                format!("({expr} as CborList).map((e) => {item}).toList()")
+                format!("_listOf({expr}, (e) => {item})")
             }
             Some(TypeDef::Map(m)) => {
                 let raw = match m.tagged {
@@ -1916,11 +2060,12 @@ fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOpt
                     None => expr.to_owned(),
                 };
                 format!(
-                    "({raw} as CborMap).map<{}, {}>((k, v) => MapEntry({}, {}))",
+                    "_mapOf<{}, {}>({raw}, (k) => {}, (v) => {}, {})",
                     typeref_to_dart(&m.key_ty, opts),
                     typeref_to_dart(&m.val_ty, opts),
                     cbor_from_expr(&m.key_ty, "k", module, opts),
-                    cbor_from_expr(&m.val_ty, "v", module, opts)
+                    cbor_from_expr(&m.val_ty, "v", module, opts),
+                    dart_str(&to_pascal_case(n))
                 )
             }
             Some(TypeDef::Enum(_)) => {
@@ -1928,11 +2073,11 @@ fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOpt
                 format!("{cls}._fromCborValue({expr})")
             }
             Some(TypeDef::Struct(st)) if st.encoding == cddlc_ir::StructEncoding::Array => {
-                format!("{}._fromCborList({expr} as CborList)", to_pascal_case(n))
+                format!("{}._fromCborList(_list({expr}))", to_pascal_case(n))
             }
             Some(TypeDef::Struct(_)) | None => {
                 let cls = to_pascal_case(n);
-                format!("{cls}._fromCborMap({expr} as CborMap)")
+                format!("{cls}._fromCborMap(_map({expr}))")
             }
         },
         TypeRef::Tagged(tag, inner) => cbor_from_expr(
@@ -1941,8 +2086,85 @@ fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOpt
             module,
             opts,
         ),
-        TypeRef::Choice(_) => format!("({expr}).toObject()"),
+        // A type or null: the type's own error (dgtlrift/cddlc#318).
+        TypeRef::Choice(cs) if or_null_primitive(cs).is_some() => {
+            let t = or_null_primitive(cs).unwrap_or(ty);
+            format!(
+                "((CborValue v) => v is CborNull ? null : {})({expr})",
+                cbor_from_expr(t, "v", module, opts)
+            )
+        }
+        // A named type or null: the value as before, checked by decoding the
+        // type, so its own error is reported (dgtlrift/cddlc#318).
+        TypeRef::Choice(cs) if or_null_named(cs).is_some() => {
+            let t = or_null_named(cs).unwrap_or(ty);
+            format!(
+                "((CborValue v) {{ if (v is CborNull) return null; {}; return _choice(v, (_) => true); }})({expr})",
+                cbor_from_expr(t, "v", module, opts)
+            )
+        }
+        // An item that fits none of the alternatives is a decode error; a
+        // number stays a number (package:cbor reads tag 1 as a DateTime).
+        TypeRef::Choice(cs) => match choice_fits(cs, "v") {
+            Some(fits) => format!("_choice({expr}, (v) => {fits})"),
+            None => format!("_choice({expr}, (_) => true)"),
+        },
     }
+}
+
+/// In `T / null` with `T` a primitive (under any tags), `T`.
+fn or_null_primitive(cs: &[TypeRef]) -> Option<&TypeRef> {
+    let is_null = |t: &TypeRef| matches!(t, TypeRef::Primitive(Primitive::Null));
+    let t = match cs {
+        [a, b] if is_null(b) && !is_null(a) => a,
+        [a, b] if is_null(a) && !is_null(b) => b,
+        _ => return None,
+    };
+    let mut inner = t;
+    while let TypeRef::Tagged(_, i) = inner {
+        inner = i;
+    }
+    matches!(inner, TypeRef::Primitive(p) if !matches!(p, Primitive::Any | Primitive::Undefined))
+        .then_some(t)
+}
+
+/// In `T / null` with `T` a named type, `T`.
+fn or_null_named(cs: &[TypeRef]) -> Option<&TypeRef> {
+    let is_null = |t: &TypeRef| matches!(t, TypeRef::Primitive(Primitive::Null));
+    match cs {
+        [a @ TypeRef::Named(_), b] if is_null(b) => Some(a),
+        [a, b @ TypeRef::Named(_)] if is_null(a) => Some(b),
+        _ => None,
+    }
+}
+
+/// A Dart test of whether the item `v` fits one of a choice's alternatives,
+/// or `None` when one is a named type (which only decoding tells).
+fn choice_fits(cs: &[TypeRef], v: &str) -> Option<String> {
+    fn fits(t: &TypeRef, v: &str) -> Option<String> {
+        Some(match t {
+            TypeRef::Primitive(p) => match p {
+                Primitive::Uint => format!("({v} is CborInt && !{v}.toBigInt().isNegative)"),
+                Primitive::Int => format!("{v} is CborInt"),
+                Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float => {
+                    format!("{v} is CborFloat")
+                }
+                Primitive::Bool => format!("{v} is CborBool"),
+                Primitive::Tstr => format!("{v} is CborString"),
+                Primitive::Bstr => format!("{v} is CborBytes"),
+                Primitive::Null => format!("{v} is CborNull"),
+                Primitive::Undefined => format!("{v} is CborUndefined"),
+                Primitive::Any => return None,
+            },
+            TypeRef::Tagged(tag, inner) => {
+                format!("({v}.tags.contains({}) && {})", tag.0, fits(inner, v)?)
+            }
+            TypeRef::Choice(cs) => choice_fits(cs, v)?,
+            TypeRef::Named(_) => return None,
+        })
+    }
+    let parts: Option<Vec<String>> = cs.iter().map(|c| fits(c, v)).collect();
+    Some(format!("({})", parts?.join(" || ")))
 }
 
 fn cbor_to_expr(ty: &TypeRef, field: &str, module: &IrModule, opts: &CodegenOptions) -> String {
@@ -2122,7 +2344,8 @@ fn test_default_for(ty: &TypeRef, occ: &Occurrence, opts: &CodegenOptions) -> St
 // ── Name helpers ──────────────────────────────────────────────────────────────
 
 /// Convert a CDDL name to a Dart package name (lowercase_underscores).
-fn dart_pkg(s: &str) -> String {
+/// A Dart package or library name for `s` (`iot_sensor`).
+pub fn dart_pkg(s: &str) -> String {
     to_snake_case(s).to_lowercase()
 }
 
@@ -2222,7 +2445,7 @@ fn dart_literal(f: &cddlc_ir::FieldDef) -> Option<String> {
 
 /// Throws unless each required member pinned to a text or integer literal
 /// holds it (`v` is the decoded value).
-fn emit_dart_literal_checks(w: &mut IndentWriter, s: &StructDef, class_name: &str) {
+fn emit_dart_literal_checks(w: &mut IndentWriter, s: &StructDef, class_name: &str, cbor_map: bool) {
     for f in s
         .fields
         .iter()
@@ -2230,10 +2453,19 @@ fn emit_dart_literal_checks(w: &mut IndentWriter, s: &StructDef, class_name: &st
     {
         if let Some(lit) = dart_literal(f) {
             let fname = dart_field(&f.name);
-            w.line(&format!(
-                "if (v.{fname} != {lit}) throw ArgumentError('{class_name}.{}: must be ' r\"{lit}\");",
-                f.name
-            ));
+            if cbor_map {
+                // The member's item, at its step (dgtlrift/cddlc#164).
+                w.line(&format!(
+                    "if (v.{fname} != {lit}) throw DecodeError('' r\"{lit}\", m[{}])..steps.insert(0, {});",
+                    cbor_map_key(&f.key),
+                    dart_str(&key_step(&f.key))
+                ));
+            } else {
+                w.line(&format!(
+                    "if (v.{fname} != {lit}) throw ArgumentError('{class_name}.{}: must be ' r\"{lit}\");",
+                    f.name
+                ));
+            }
         }
     }
 }

@@ -32,7 +32,8 @@ const SRC: &str = "hdr = { alg: int, ? extra: any }\nvalue = int / any";
 fn cbor_holds_the_cbor_value() {
     let g = generate(SRC, Format::Cbor);
     assert!(g.contains("final CborValue? extra;"), "{g}");
-    assert!(!g.contains(".toObject()"), "{g}");
+    // Only the runtime's inline-choice helper converts to an object.
+    assert_eq!(g.matches(".toObject()").count(), 1, "{g}");
     // The helper a choice's `any` variant writes through, though no tag is used.
     assert!(
         g.contains("CborValue _withTags(List<int> tags, CborValue v) {"),
