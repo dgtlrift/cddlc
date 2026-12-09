@@ -14,6 +14,9 @@ use cddlc_ir::{
     TypeDef, TypeRef,
 };
 
+mod constraints;
+use constraints::checked_from_expr;
+
 pub struct DartBackend;
 
 impl Backend for DartBackend {
@@ -520,7 +523,7 @@ fn emit_record_codec_repeated(
             let i = item.trim_start_matches("a[").trim_end_matches(']');
             format!(
                 "_at(a, {i}, (x) => {})",
-                cbor_from_expr(&f.ty, "x", module, opts)
+                field_from_expr(f, "x", module, opts)
             )
         }
     };
@@ -684,7 +687,7 @@ fn emit_record_codec(
                 .unwrap_or(&item);
             format!(
                 "_at(a, {i}, (x) => {})",
-                cbor_from_expr(&f.ty, "x", module, opts)
+                field_from_expr(f, "x", module, opts)
             )
         };
         let present = match &before {
@@ -977,7 +980,7 @@ fn emit_struct_from_cbor(
         if present_null(&f.ty, &f.occurrence) {
             w.line(&format!("{fname}: m.containsKey({cbor_key}),"));
         } else if matches!(f.occurrence, Occurrence::Optional) {
-            let conv = cbor_from_expr(&f.ty, &format!("m[{cbor_key}]!"), module, opts);
+            let conv = field_from_expr(f, &format!("m[{cbor_key}]!"), module, opts);
             w.line(&format!(
                 "{fname}: m.containsKey({cbor_key}) ? _step({}, () => {conv}) : null,",
                 dart_str(&key_step(&f.key))
@@ -986,10 +989,10 @@ fn emit_struct_from_cbor(
             let conv = if f.occurrence.is_repeated() {
                 format!(
                     "_listOf(x, (e) => {})",
-                    cbor_from_expr(&f.ty, "e", module, opts)
+                    field_from_expr(f, "e", module, opts)
                 )
             } else {
-                cbor_from_expr(&f.ty, "x", module, opts)
+                field_from_expr(f, "x", module, opts)
             };
             w.line(&format!(
                 "{fname}: _member(m, {cbor_key}, {}, {}, '{class_name}', (x) => {conv}),",
@@ -2016,6 +2019,25 @@ fn json_to_expr(ty: &TypeRef, field: &str, module: &IrModule, opts: &CodegenOpti
 
 // ── CBOR helpers ──────────────────────────────────────────────────────────────
 
+/// Reads a member's item `expr`, checking its constraints; a required member
+/// pinned to a literal is checked once the value is made (dgtlrift/cddlc#157).
+fn field_from_expr(
+    f: &cddlc_ir::FieldDef,
+    expr: &str,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) -> String {
+    let pinned = dart_literal(f).is_some() && matches!(f.occurrence, Occurrence::Required);
+    checked_from_expr(
+        &f.ty,
+        &f.constraints,
+        |c| pinned && matches!(c, cddlc_ir::Constraint::Eq(_)),
+        expr,
+        module,
+        opts,
+    )
+}
+
 fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOptions) -> String {
     match ty {
         TypeRef::Primitive(p) => match p {
@@ -2034,14 +2056,17 @@ fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOpt
             Primitive::Any => expr.to_owned(),
         },
         TypeRef::Named(n) => match module.get(n.as_str()) {
+            // The alias's constraints too (dgtlrift/cddlc#342).
             Some(TypeDef::Alias(a)) => match a.tagged {
-                Some(tag) => cbor_from_expr(
+                Some(tag) => checked_from_expr(
                     &a.ty,
+                    &a.constraints,
+                    |_| false,
                     &format!("_untag({}, {expr}, '{}')", tag.0, to_pascal_case(n)),
                     module,
                     opts,
                 ),
-                None => cbor_from_expr(&a.ty, expr, module, opts),
+                None => checked_from_expr(&a.ty, &a.constraints, |_| false, expr, module, opts),
             },
             // A repeated group's records: a member's step is its index in
             // the array (dgtlrift/cddlc#318).

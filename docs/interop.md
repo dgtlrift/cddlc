@@ -143,6 +143,12 @@ A value is broken by giving a leaf or container an item of another type, leaving
 a map member out, or adding an unknown one. Only bytes every application rejects
 are compared.
 
+With `--values`, each leaf also gets other values of its own type: 0 and a large
+number, or empty and long text or bytes. Those that `cddlc validate` rejects
+break a constraint. When some applications reject them and others take them,
+that's a disagreement (dgtlrift/cddlc#342). Values every application takes are
+counted, not reported: they break a constraint no language checks, such as `.abnf`.
+
 ## Decode errors in the generated libraries
 
 The apps report what each language's generated library gives (dgtlrift/cddlc#164):
