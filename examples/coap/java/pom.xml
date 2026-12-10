@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The Java CoAP reference application: Eclipse Californium, with the types and
+  CBOR codec cddlc generates from ../schema/coap-device.cddl.
+
+    mvn package                          # runs cddlc from PATH
+    mvn package -Dcddlc=/path/to/cddlc   # or a given cddlc
+    java -jar target/coap-device.jar loopback
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>example.coap</groupId>
+  <artifactId>coap-device</artifactId>
+  <version>0.1.0</version>
+  <packaging>jar</packaging>
+
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <californium.version>3.14.0</californium.version>
+    <!-- The cddlc to run: on PATH by default. -->
+    <cddlc>cddlc</cddlc>
+    <cddlc.out>${project.build.directory}/generated-sources/cddlc</cddlc.out>
+  </properties>
+
+  <dependencies>
+    <!-- CoAP over UDP, and the client and server API. -->
+    <dependency>
+      <groupId>org.eclipse.californium</groupId>
+      <artifactId>californium-core</artifactId>
+      <version>${californium.version}</version>
+    </dependency>
+    <!-- CoAP over DTLS (coaps://). -->
+    <dependency>
+      <groupId>org.eclipse.californium</groupId>
+      <artifactId>scandium</artifactId>
+      <version>${californium.version}</version>
+    </dependency>
+    <!-- CoAP over TCP and TLS (coap+tcp://, coaps+tcp://, RFC 8323). -->
+    <dependency>
+      <groupId>org.eclipse.californium</groupId>
+      <artifactId>element-connector-tcp-netty</artifactId>
+      <version>${californium.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-simple</artifactId>
+      <version>1.7.36</version>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <finalName>coap-device</finalName>
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
+      <!-- The contract's fixtures, in the jar, so it runs from anywhere. -->
+      <resource>
+        <directory>${project.basedir}/../schema/fixtures</directory>
+        <targetPath>fixtures</targetPath>
+        <includes><include>*.cbor</include></includes>
+      </resource>
+    </resources>
+    <plugins>
+      <!-- 1. cddlc generates the types and codec from the shared schema. -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.5.0</version>
+        <executions>
+          <execution>
+            <id>cddlc-generate</id>
+            <phase>generate-sources</phase>
+            <goals><goal>exec</goal></goals>
+            <configuration>
+              <executable>${cddlc}</executable>
+              <arguments>
+                <argument>generate</argument>
+                <argument>${project.basedir}/../schema/coap-device.cddl</argument>
+                <argument>--lang</argument><argument>java</argument>
+                <argument>--namespace</argument><argument>example.coap.model</argument>
+                <argument>--output</argument><argument>${cddlc.out}</argument>
+              </arguments>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <!-- 2. Its sources compile with this project's. -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>build-helper-maven-plugin</artifactId>
+        <version>3.6.0</version>
+        <executions>
+          <execution>
+            <id>add-generated</id>
+            <phase>generate-sources</phase>
+            <goals><goal>add-source</goal></goals>
+            <configuration>
+              <sources>
+                <source>${cddlc.out}/coap-device-cbor/src/main/java</source>
+              </sources>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+      </plugin>
+      <!-- 3. One runnable jar: java -jar target/coap-device.jar. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <version>3.6.0</version>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals><goal>shade</goal></goals>
+            <configuration>
+              <createDependencyReducedPom>false</createDependencyReducedPom>
+              <transformers>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                  <mainClass>example.coap.Main</mainClass>
+                </transformer>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+              </transformers>
+              <filters>
+                <filter>
+                  <artifact>*:*</artifact>
+                  <excludes>
+                    <exclude>META-INF/*.SF</exclude>
+                    <exclude>META-INF/*.DSA</exclude>
+                    <exclude>META-INF/*.RSA</exclude>
+                    <exclude>META-INF/MANIFEST.MF</exclude>
+                  </excludes>
+                </filter>
+              </filters>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

@@ -1,0 +1,39 @@
+; SenML pack, CBOR representation (RFC 8428 section 6: integer labels)
+senml-pack = [1* senml-record]
+
+senml-record = {
+  ? base-name => tstr,
+  ? base-time => number,
+  ? base-unit => tstr,
+  ? name => tstr,
+  ? unit => tstr,
+  ? time => number,
+  ? senml-value,
+}
+
+senml-value = (
+    value => number //
+    string-value => tstr //
+    bool-value => bool //
+    data-value => bstr
+)
+
+number = int / float
+
+base-name = -2
+base-time = -3
+base-unit = -4
+name = 0
+unit = 1
+value = 2
+string-value = 3
+bool-value = 4
+time = 6
+data-value = 8
+
+device-config = {
+  name: tstr,
+  interval: uint .le 3600,
+  ? threshold: float,
+  mode: "eco" / "normal" / "boost",
+}

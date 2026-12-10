@@ -1,0 +1,182 @@
+# CoAP reference applications
+
+A CoAP device service and client for each language, built on the types and
+CBOR codec cddlc generates. Each app is a blueprint a developer can copy: how
+generated code fits a real CoAP service. Together they show the data
+interchange between implementations: the same CBOR, byte for byte, across
+languages, transports and machines.
+
+| Language | App | CoAP library | Transports |
+|---|---|---|---|
+| Java | [`java/`](java/) | [Eclipse Californium](https://eclipse.dev/californium/) 3.14 (`org.eclipse.californium:californium-core`, `scandium`, `element-connector-tcp-netty`) | udp, tcp, dtls, tls |
+
+The other languages follow (dgtlrift/cddlc#196 to #207); #195 records each
+one's library choice.
+
+## Running them
+
+```bash
+examples/coap/run.sh                 # every scenario, every transport, every app
+examples/coap/run.sh -s loopback     # one scenario
+examples/coap/run.sh -t udp,dtls     # some transports
+CDDLC_TEST_HOSTS="me@pi4 me@mac" examples/coap/run.sh -s remote
+```
+
+It builds each app (running cddlc on the schema), makes the run's
+certificates, and prints a table, one row per server, client and transport:
+
+```
+SCENARIO  SERVER                 CLIENT                 TRANSPORT
+loopback  java                   java                   udp        PASS  7 steps
+local     java                   java                   tls        PASS  7 steps
+remote    java@pi4               java                   dtls       PASS  7 steps
+remote    java                   java@pi4               sctp       SKIP  server: Californium has no SCTP connector
+```
+
+The logs, certificates and `summary.txt` go to `target/coap-run/<time>-<pid>/`
+(`-o DIR` for another). It exits 1 if anything failed; a SKIP, a transport an
+app or host can't do, isn't a failure.
+
+### Scenarios
+
+1. **loopback**: each app's own server and client, in one process
+   (`<app> loopback`).
+2. **local**: each app's server in one process, and each app's client
+   (its own and every other language's) in another, on this machine. Over
+   each secure transport, the client also tries a certificate from another
+   CA, and the server has to turn it away.
+3. **remote**, when `CDDLC_TEST_HOSTS` is set (`user@host`, separated by
+   spaces or commas, as for `scripts/test-all.sh`): each app's server runs on
+   each host, with this machine's clients; then each app's server runs here,
+   with each host's clients. The apps are copied to the host (Java: the jar,
+   so the host needs only `java`), into
+   `${CDDLC_TEST_REMOTE_DIR:-~/cddlc-dist-build}/coap/<run>`, which is
+   removed at the end.
+
+A host needs:
+
+- ssh without a prompt: `ssh -o BatchMode=yes user@host true` must succeed
+  (see "Running the tests on other machines" in the top-level README);
+- each app's runtime (Java 17 or later);
+- the two machines able to reach each other over UDP and TCP: the servers
+  listen on ports the system picks, so a firewall between them has to let
+  those through.
+
+### Transports
+
+| Transport | URI scheme | Security | Standard |
+|---|---|---|---|
+| `udp` | `coap://` | clear text | RFC 7252 |
+| `tcp` | `coap+tcp://` | clear text | RFC 8323 |
+| `sctp` | `coap+sctp://` | clear text | none: this contract's scheme |
+| `dtls` | `coaps://` | mutual DTLS, X.509 | RFC 7252 §9, DTLS 1.2 (RFC 6347) |
+| `tls` | `coaps+tcp://` | mutual TLS, X.509 | RFC 8323 §9 |
+| `dtls-sctp` | `coaps+sctp://` | mutual DTLS over SCTP, with a group key | RFC 6083; to be defined, see below |
+
+An app that can't do a transport says so (`<app> transports`) and the run
+reports SKIP with the reason. No CoAP library chosen so far has SCTP; Linux
+also needs the `sctp` kernel module (`modprobe sctp`) for it.
+
+**`dtls-sctp` is provisional.** CoAP over SCTP has no standard, and DTLS over
+SCTP (RFC 6083) isn't in the common CoAP stacks. What "group key" means here
+(a key shared by a group of nodes, as Group OSCORE has, or a pre-shared DTLS
+key) will be pinned down with the first app that supports SCTP.
+
+### Certificates
+
+The secure transports authenticate both ends: the server asks for the
+client's certificate, and the client checks the server's against the host in
+the URI. Every certificate comes from one CA, made per run by
+[`pki/make-pki.sh`](pki/make-pki.sh):
+
+```bash
+pki/make-pki.sh DIR ca                          # DIR/ca.key, DIR/ca.crt
+pki/make-pki.sh DIR node NAME [SAN...]          # DIR/NAME.key, NAME.crt, NAME.pem (key + cert + CA)
+```
+
+Keys are EC P-256, in PEM (PKCS #8), and each node's certificate is good for
+both server and client authentication, for 7 days. For the remote scenario,
+`run.sh` coordinates them at start-up:
+
+1. This machine makes the CA and keeps its key; it never leaves this machine.
+2. ssh tells each end how the other reaches it (`$SSH_CONNECTION`).
+3. This machine issues the host a certificate for its name and that address,
+   and itself one for the address the host sees it at.
+4. The host gets only its own key, its certificate, and the CA's certificate,
+   alongside the apps; all of it is removed at the end of the run.
+
+## The contract
+
+Every app follows it, so any client works with any server.
+
+### Schema
+
+[`schema/coap-device.cddl`](schema/coap-device.cddl):
+
+- **Readings:** a SenML pack (RFC 8428), CBOR representation with integer
+  labels (§6): `bn` -2, `bt` -3, `bu` -4, `n` 0, `u` 1, `t` 6, and one of
+  `v` 2, `vs` 3, `vb` 4, `vd` 8.
+- **Configuration:** `{ name: tstr, interval: uint .le 3600, ? threshold: float, mode: "eco" / "normal" / "boost" }`.
+
+**Fixtures** in [`schema/fixtures/`](schema/fixtures/), as CBOR and diagnostic
+notation: `readings`, `config-default`, `config-update`, and
+`config-invalid` (`interval: 7200`, which breaks `.le 3600`). Floats are
+float64, and map members are in schema order, the order the generated
+encoders write them; so a value that decodes and encodes again comes back
+byte for byte.
+
+### Resources
+
+| Method | URI | Content-Format | |
+|---|---|---|---|
+| GET | `/.well-known/core` | 40 | the resources (RFC 6690) |
+| GET | `/3303/0` | 112 (`application/senml+cbor`) | the current readings (IPSO Temperature, object 3303, instance 0) |
+| GET + Observe | `/3303/0` | 112 | a notification for each new reading (RFC 7641) |
+| POST | `/3303/0` | 112 | replaces the readings: 2.04 |
+| GET | `/config` | 60 (`application/cbor`) | the configuration |
+| PUT | `/config` | 60 | replaces it: 2.04 |
+
+- A payload that doesn't decode, or breaks a constraint: **4.00**, with the
+  decoder's message as text. The stored value doesn't change.
+- A missing or wrong Content-Format: **4.15**. An Accept the resource can't
+  produce: **4.06**.
+- The server starts with the `config-default` configuration. Its simulated
+  sensor adds a reading every 200 ms, but only while `/3303/0` is observed,
+  so a GET after a POST returns what was posted.
+
+### Command line
+
+```
+<app> server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME]
+<app> client     --uri URI [--pki DIR] [--node NAME] get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
+<app> scenario   --uri URI [--pki DIR] [--node NAME]
+<app> loopback   [--transports LIST] [--pki DIR] [--node NAME]
+<app> transports
+```
+
+- Options go before or after the command.
+- `--port P`: the `coap` schemes on P, the `coaps` ones on P+1 (5683 and 5684
+  by default); `0` lets the system pick.
+- `--pki DIR --node NAME`: `DIR/NAME.pem` and `DIR/ca.crt`. Without it, the
+  secure transports are SKIP.
+- `server` prints `LISTEN <uri>` for each transport it serves, `SKIP <transport>: <why>`
+  for each it can't, then `READY`. It stops when its stdin closes.
+- `transports` prints `udp yes` or `sctp no <why>`, one line each.
+
+### Scenario
+
+What `scenario` and `loopback` run against a server, one line per step,
+`PASS <transport> <step>` or `FAIL <transport> <step>: <what was expected and what came back>`:
+
+1. `discover`: `/.well-known/core` lists `/3303/0` and `/config`.
+2. `put-config default`: PUT `config-default`, then GET: the same bytes.
+3. `put-config update`: the same with `config-update`.
+4. `put-config constraint`: PUT `config-invalid`: 4.00; GET still returns
+   `config-update`.
+5. `put-config content-format`: PUT with Content-Format 0 (text/plain): 4.15;
+   unchanged.
+6. `post-readings`: POST `readings`, then GET: the same bytes.
+7. `observe`: three notifications, each a pack that decodes.
+
+The scenario sets the configuration itself (step 2), so a server can serve
+any number of clients one after another.

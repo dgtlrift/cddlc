@@ -193,3 +193,8 @@ jobs:
       # language (no Dart harness yet).
       if: matrix.lang != 'dart'
       run: scripts/interop.sh ${{ matrix.lang }}
+    - name: CoAP reference application
+      # Its server and client over UDP, TCP, DTLS and TLS (mutual
+      # authentication), in one process and in two (examples/coap/README.md).
+      if: matrix.lang == 'java'
+      run: examples/coap/run.sh -s loopback,local java
