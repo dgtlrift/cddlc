@@ -253,6 +253,7 @@ dependencies = [
  "cddlc-backend-lua",
  "cddlc-backend-php",
  "cddlc-backend-python",
+ "cddlc-backend-swift",
  "cddlc-codegen",
  "cddlc-ir",
  "cddlc-parser",

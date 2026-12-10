@@ -486,7 +486,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--cddl", type=Path, required=True)
     p.add_argument("--include-dir", type=Path, action="append", default=[])
-    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,java-ee,nodejs,rust,c,lua,dart")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,java-ee,nodejs,rust,c,lua,dart,swift")
     p.add_argument("--types", default="")
     p.add_argument("--seed", type=int, default=None, help="first seed (default: a random one, printed)")
     p.add_argument("--count", type=int, default=50, help="values per type")

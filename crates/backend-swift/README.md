@@ -130,8 +130,19 @@ integer, got text`).
     `String_`).
   - Type names are unique in any case, as macOS's file system needs.
 
-## Not yet
+## Interop and the reference application
 
-- The interop harness (`--interop-langs swift`), `scripts/interop.sh swift`,
-  and a Swift reference application for the cross-language matrix.
-- A macOS CI job. The package uses no Apple-only API, so Linux CI covers it.
+`cddlc generate -l swift --interop --interop-langs swift` also writes:
+
+- `<schema>-interop/swift/InteropTests.swift`: XCTest tests that decode the
+  Rust encoder's vectors, check their values, and encode them back to the same
+  bytes. Copy it into `Tests/<Module>Tests/` and run `swift test`;
+  `scripts/interop.sh swift` does that for every reference schema.
+- `<schema>-interop/swift/refapp/main.swift`: the reference application
+  (`docs/interop.md`). Put it in `Sources/refapp/` and add an executable target
+  for it to `Package.swift`. `scripts/refapp-matrix.py`,
+  `scripts/decode-errors.py` and `scripts/schema-fuzz.py` do that. It has
+  `types`, `decode`, `roundtrip` and `batch`, but no `fill` yet.
+
+The package uses no Apple-only API, so CI tests it on Linux; there's no macOS
+job yet (#219).

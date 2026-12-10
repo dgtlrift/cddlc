@@ -153,7 +153,7 @@ steps_of() {
         nodejs)  echo "build nodejs"; echo "build zod"; (( i )) && echo "interop nodejs" ;;
         lua)     echo "build lua"; echo "build lua_json"; (( i )) && echo "interop lua" ;;
         php)     echo "build php"; echo "build php_json" ;;
-        swift)   echo "build swift"; echo "build swift_json" ;;
+        swift)   echo "build swift"; echo "build swift_json"; (( i )) && echo "interop swift" ;;
         dart)    echo "build dart"; echo "build dart_json" ;;
         schema-fuzz)
             echo "scripts"
