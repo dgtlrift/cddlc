@@ -94,6 +94,24 @@ as the other libraries' errors do:
 The message names the type and member (`Reading.id: expected an unsigned
 integer, got text`).
 
+## iOS and macOS
+
+The package uses only the Swift standard library, so it builds for iOS, iPadOS
+and macOS as it is: add it to an Xcode project as a local package, or depend on
+it from another package. [`examples/swift-ios`](../../examples/swift-ios) is a
+SwiftUI app that does, to copy as a starting point: it decodes, re-encodes and
+reports on any of a schema's types, with one file naming them.
+
+Checked with Xcode 27.2 (Swift 6.4.2) on an Apple silicon Mac:
+
+- macOS: `test_build_swift` (28 schemas), `test_build_swift_json` (27) and
+  `scripts/interop.sh swift` (28) pass.
+- iOS simulator (iPhone 17, iOS 26.0): every reference schema's package, with
+  its XCTest tests and, for CBOR, the interop vectors: 55 packages, 893 tests.
+  `xcodebuild test -scheme <package> -destination 'platform=iOS Simulator,name=iPhone 17'`
+  in a generated package runs them.
+- The example app's tests on iOS 26.0 and iOS 18.5.
+
 ## Design decisions (dgtlrift/cddlc#173)
 
 - **Swift 5.9 or later.** The package uses Swift 5 language mode, and every

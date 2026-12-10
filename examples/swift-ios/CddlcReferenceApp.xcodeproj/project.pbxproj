@@ -1,0 +1,388 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C0DD1C000000000000000301 /* CddlSchema in Frameworks */ = {isa = PBXBuildFile; productRef = C0DD1C000000000000000501 /* CddlSchema */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		C0DD1C000000000000000601 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C0DD1C000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C0DD1C000000000000000101;
+			remoteInfo = CddlcReferenceApp;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		C0DD1C000000000000000201 /* CddlcReferenceApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CddlcReferenceApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C0DD1C000000000000000202 /* CddlcReferenceAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = CddlcReferenceAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		C0DD1C000000000000000701 /* CddlcReferenceApp */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = CddlcReferenceApp;
+			sourceTree = "<group>";
+		};
+		C0DD1C000000000000000702 /* CddlcReferenceAppTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = CddlcReferenceAppTests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		C0DD1C000000000000000801 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C0DD1C000000000000000301 /* CddlSchema in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0DD1C000000000000000802 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		C0DD1C000000000000000901 = {
+			isa = PBXGroup;
+			children = (
+				C0DD1C000000000000000701 /* CddlcReferenceApp */,
+				C0DD1C000000000000000702 /* CddlcReferenceAppTests */,
+				C0DD1C000000000000000902 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		C0DD1C000000000000000902 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				C0DD1C000000000000000201 /* CddlcReferenceApp.app */,
+				C0DD1C000000000000000202 /* CddlcReferenceAppTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		C0DD1C000000000000000101 /* CddlcReferenceApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C0DD1C000000000000001102 /* Build configuration list for PBXNativeTarget "CddlcReferenceApp" */;
+			buildPhases = (
+				C0DD1C000000000000001001 /* Sources */,
+				C0DD1C000000000000000801 /* Frameworks */,
+				C0DD1C000000000000001201 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				C0DD1C000000000000000701 /* CddlcReferenceApp */,
+			);
+			name = CddlcReferenceApp;
+			packageProductDependencies = (
+				C0DD1C000000000000000501 /* CddlSchema */,
+			);
+			productName = CddlcReferenceApp;
+			productReference = C0DD1C000000000000000201 /* CddlcReferenceApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+		C0DD1C000000000000000102 /* CddlcReferenceAppTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C0DD1C000000000000001103 /* Build configuration list for PBXNativeTarget "CddlcReferenceAppTests" */;
+			buildPhases = (
+				C0DD1C000000000000001002 /* Sources */,
+				C0DD1C000000000000000802 /* Frameworks */,
+				C0DD1C000000000000001202 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C0DD1C000000000000001301 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				C0DD1C000000000000000702 /* CddlcReferenceAppTests */,
+			);
+			name = CddlcReferenceAppTests;
+			productName = CddlcReferenceAppTests;
+			productReference = C0DD1C000000000000000202 /* CddlcReferenceAppTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		C0DD1C000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					C0DD1C000000000000000101 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					C0DD1C000000000000000102 = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = C0DD1C000000000000000101;
+					};
+				};
+			};
+			buildConfigurationList = C0DD1C000000000000001101 /* Build configuration list for PBXProject "CddlcReferenceApp" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = C0DD1C000000000000000901;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				C0DD1C000000000000000401 /* XCLocalSwiftPackageReference "Generated/CddlSchema" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = C0DD1C000000000000000902 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C0DD1C000000000000000101 /* CddlcReferenceApp */,
+				C0DD1C000000000000000102 /* CddlcReferenceAppTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		C0DD1C000000000000001201 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0DD1C000000000000001202 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C0DD1C000000000000001001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0DD1C000000000000001002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C0DD1C000000000000001301 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C0DD1C000000000000000101 /* CddlcReferenceApp */;
+			targetProxy = C0DD1C000000000000000601 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		C0DD1C000000000000001401 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		C0DD1C000000000000001402 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		C0DD1C000000000000001403 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "CDDL Reference";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.CddlcReferenceApp;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		C0DD1C000000000000001404 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "CDDL Reference";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.CddlcReferenceApp;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C0DD1C000000000000001405 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.CddlcReferenceAppTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CddlcReferenceApp.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CddlcReferenceApp";
+			};
+			name = Debug;
+		};
+		C0DD1C000000000000001406 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.CddlcReferenceAppTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CddlcReferenceApp.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CddlcReferenceApp";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C0DD1C000000000000001101 /* Build configuration list for PBXProject "CddlcReferenceApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C0DD1C000000000000001401 /* Debug */,
+				C0DD1C000000000000001402 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C0DD1C000000000000001102 /* Build configuration list for PBXNativeTarget "CddlcReferenceApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C0DD1C000000000000001403 /* Debug */,
+				C0DD1C000000000000001404 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C0DD1C000000000000001103 /* Build configuration list for PBXNativeTarget "CddlcReferenceAppTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C0DD1C000000000000001405 /* Debug */,
+				C0DD1C000000000000001406 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		C0DD1C000000000000000401 /* XCLocalSwiftPackageReference "Generated/CddlSchema" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Generated/CddlSchema;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		C0DD1C000000000000000501 /* CddlSchema */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C0DD1C000000000000000401 /* XCLocalSwiftPackageReference "Generated/CddlSchema" */;
+			productName = CddlSchema;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = C0DD1C000000000000000001 /* Project object */;
+}
