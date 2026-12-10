@@ -166,6 +166,20 @@ def build(lang, schema, work, cddlc, python, include_dirs=()):
         if r.returncode:
             raise SystemExit(f"php: composer dump-autoload failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
         return ["php", str(pkg / "refapp.php")], None
+    if lang == "swift":
+        # An executable target in the generated package, which imports the
+        # library (dgtlrift/cddlc#173).
+        (pkg / "Sources" / "refapp").mkdir(parents=True, exist_ok=True)
+        shutil.copy(app / "refapp" / "main.swift", pkg / "Sources" / "refapp" / "main.swift")
+        manifest = (pkg / "Package.swift").read_text()
+        library = manifest.split('.library(name: "', 1)[1].split('"', 1)[0]
+        (pkg / "Package.swift").write_text(
+            manifest + f'\npackage.targets.append(.executableTarget(name: "refapp", dependencies: ["{library}"], path: "Sources/refapp"))\n')
+        r = run(["swift", "build", "--product", "refapp"], cwd=pkg)
+        if r.returncode:
+            raise SystemExit(f"swift: swift build failed\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
+        r = run(["swift", "build", "--product", "refapp", "--show-bin-path"], cwd=pkg)
+        return [str(Path(r.stdout.strip()) / "refapp")], None
     if lang == "go":
         # A main package in the generated module, which it imports.
         (pkg / "cmd" / "refapp").mkdir(parents=True, exist_ok=True)
@@ -276,7 +290,7 @@ def classify(report, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,java-ee,nodejs,rust,c,lua,dart")
+    p.add_argument("--langs", default="cpp,csharp,python,php,go,java,java-ee,nodejs,rust,c,lua,dart,swift")
     p.add_argument("--work", type=Path)
     p.add_argument("--cddlc", default=str(ROOT / "target" / "debug" / "cddlc"))
     p.add_argument("--python", default=os.environ.get("CDDLC_PYTHON", sys.executable))

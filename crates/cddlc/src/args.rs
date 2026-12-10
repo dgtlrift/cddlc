@@ -213,10 +213,10 @@ pub struct GenerateArgs {
     pub java_flavor: JavaFlavor,
 
     /// Comma-separated list of languages for interop harnesses (default: all)
-    /// e.g. --interop-langs rust,python,nodejs,go,java,lua
+    /// e.g. --interop-langs rust,python,nodejs,go,java,lua,swift
     #[arg(
         long,
-        default_value = "rust,c,cpp,csharp,nodejs,python,go,java,lua,php"
+        default_value = "rust,c,cpp,csharp,nodejs,python,go,java,lua,php,swift"
     )]
     pub interop_langs: String,
 

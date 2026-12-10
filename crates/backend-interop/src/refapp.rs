@@ -988,6 +988,205 @@ function main(array $argv): int
 exit(main($argv));
 "#;
 
+// ── Swift ─────────────────────────────────────────────────────────────────────
+
+/// The Swift application: `<dir>/swift/refapp/main.swift`, an executable
+/// target to put in the generated package (`Sources/refapp/`), which it
+/// imports (dgtlrift/cddlc#173).
+pub fn swift_file(module: &IrModule, dir: &str, opts: &CodegenOptions) -> GeneratedFile {
+    GeneratedFile {
+        path: format!("{dir}/swift/refapp/main.swift"),
+        content: swift_app(module, opts),
+    }
+}
+
+fn swift_app(module: &IrModule, opts: &CodegenOptions) -> String {
+    let target = backend_swift::swift_module(&module.name, opts.namespace.as_deref());
+    let names = backend_swift::qualified_names(module, &target);
+    let mut s = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str(
+        "\n// Reference application (Swift): decodes, re-encodes and reports (docs/interop.md).\n\n",
+    );
+    s.push_str(&format!("import Foundation\nimport {target}\n\n"));
+    s.push_str("/// The types, by CDDL name.\nlet typeNames: [String] = [\n");
+    let types: Vec<String> = types(module)
+        .into_iter()
+        .filter(|t| names.contains_key(t))
+        .collect();
+    for t in &types {
+        s.push_str(&format!("    {},\n", backend_swift::swift_str(t)));
+    }
+    s.push_str("]\n\n");
+    s.push_str("/// A type's decoder and encoder, by CDDL name.\nfunc codec(_ name: String) -> Codec? {\n    switch name {\n");
+    for t in &types {
+        let (value, codec) = &names[t];
+        s.push_str(&format!(
+            "    case {}: return Codec(decode: {{ try {codec}.decode($0) }}, encode: {{ try {codec}.encode($0 as! {value}) }})\n",
+            backend_swift::swift_str(t)
+        ));
+    }
+    s.push_str("    default: return nil\n    }\n}\n");
+    s.push_str(SWIFT_MAIN);
+    s
+}
+
+const SWIFT_MAIN: &str = r#"
+struct Codec {
+    let decode: ([UInt8]) throws -> Any
+    let encode: (Any) throws -> [UInt8]
+}
+
+let usage = "usage: refapp types | decode|roundtrip --type T --in FILE [--out FILE] [--report FILE]"
+    + " | batch --type T --in ITEMS.hex [--report FILE]"
+
+/// A report's value: text, a number, a list of text, or an object.
+indirect enum J {
+    case s(String)
+    case n(Int)
+    case a([String])
+    case o([(String, J)])
+
+    var text: String {
+        switch self {
+        case let .s(x): return quote(x)
+        case let .n(x): return String(x)
+        case let .a(xs): return "[" + xs.map(quote).joined(separator: ",") + "]"
+        case let .o(kv): return "{" + kv.map { quote($0.0) + ":" + $0.1.text }.joined(separator: ",") + "}"
+        }
+    }
+}
+
+func quote(_ s: String) -> String {
+    var out = "\""
+    for u in s.unicodeScalars {
+        switch u {
+        case "\"": out += "\\\""
+        case "\\": out += "\\\\"
+        case "\n": out += "\\n"
+        case "\r": out += "\\r"
+        case "\t": out += "\\t"
+        default:
+            if u.value < 0x20 {
+                out += String(format: "\\u%04x", u.value)
+            } else {
+                out.unicodeScalars.append(u)
+            }
+        }
+    }
+    return out + "\""
+}
+
+func hex(_ b: [UInt8]) -> String {
+    b.map { String(format: "%02x", $0) }.joined()
+}
+
+func unhex(_ s: Substring) -> [UInt8] {
+    let h = Array(s.utf8).map { $0 <= 57 ? $0 &- 48 : ($0 | 0x20) &- 87 }
+    return stride(from: 0, to: h.count - 1, by: 2).map { h[$0] << 4 | h[$0 + 1] }
+}
+
+/// The report's `error`: the message, and for a decode error where and why.
+func errorOf(_ e: Error, _ prefix: String = "") -> J {
+    guard let e = e as? CddlError else {
+        return .o([("message", .s(prefix + "\(type(of: e)): \(e)"))])
+    }
+    var kv: [(String, J)] = [("message", .s(prefix + "CddlError: " + e.message)), ("path", .s(e.path))]
+    if let o = e.offset { kv.append(("offset", .n(o))) }
+    if let f = e.found { kv.append(("found", .s(f))) }
+    if let x = e.expected { kv.append(("expected", .s(x))) }
+    if !e.attempts.isEmpty { kv.append(("attempts", .a(e.attempts))) }
+    return .o(kv)
+}
+
+/// Decodes one item and encodes it again: the report, the exit code, and the bytes.
+func one(_ kind: String, _ c: Codec, _ cmd: String, _ data: [UInt8]) -> ([(String, J)], Int32, [UInt8]?) {
+    var report: [(String, J)] = [
+        ("language", .s("swift")), ("type", .s(kind)), ("command", .s(cmd)), ("input", .s(hex(data))),
+    ]
+    let value: Any
+    do {
+        value = try c.decode(data)
+    } catch {
+        let constraint = (error as? CddlError)?.constraint ?? false
+        report.append(("outcome", .s(constraint ? "constraint-violation" : "decode-error")))
+        report.append(("error", errorOf(error)))
+        return (report, 1, nil)
+    }
+    let encoded: [UInt8]
+    do {
+        encoded = try c.encode(value)
+    } catch {
+        report.append(("outcome", .s("crash")))
+        report.append(("error", errorOf(error, "encode: ")))
+        return (report, 3, nil)
+    }
+    let outcome = encoded == data ? "ok" : "mismatch"
+    report.append(("output", .s(hex(encoded))))
+    report.append(("outcome", .s(outcome)))
+    return (report, outcome == "mismatch" && cmd == "roundtrip" ? 1 : 0, encoded)
+}
+
+func write(_ text: String, _ path: String?) {
+    if let path = path {
+        FileManager.default.createFile(atPath: path, contents: Data(text.utf8))
+    } else {
+        print(text)
+    }
+}
+
+func fail(_ msg: String) -> Never {
+    FileHandle.standardError.write(Data((msg + "\n").utf8))
+    exit(2)
+}
+
+func run() -> Int32 {
+    let argv = CommandLine.arguments
+    let commands = ["types", "decode", "roundtrip", "batch"]
+    guard argv.count >= 2, commands.contains(argv[1]) else { fail(usage) }
+    let cmd = argv[1]
+    if cmd == "types" {
+        print(typeNames.joined(separator: "\n"))
+        return 0
+    }
+    let rest = Array(argv.dropFirst(2))
+    guard rest.count % 2 == 0 else { fail("refapp: options take a value") }
+    var args: [String: String] = [:]
+    for i in stride(from: 0, to: rest.count, by: 2) {
+        args[rest[i]] = rest[i + 1]
+    }
+    guard let kind = args["--type"], let c = codec(kind), let path = args["--in"] else {
+        fail("refapp: --type <one of `refapp types`> and --in <file> are required")
+    }
+    guard let data = FileManager.default.contents(atPath: path) else { fail("refapp: can't read " + path) }
+    if cmd == "batch" {
+        // One item per line, in hex; one report per line, with its index.
+        // Exit: the worst of the items' codes.
+        var lines: [String] = []
+        var code: Int32 = 0
+        let items = String(decoding: data, as: UTF8.self).split(whereSeparator: { $0.isWhitespace })
+        for (index, line) in items.enumerated() {
+            let r = one(kind, c, "decode", unhex(line))
+            lines.append(J.o(r.0 + [("index", .n(index))]).text)
+            code = max(code, r.1)
+        }
+        write(lines.joined(separator: "\n"), args["--report"])
+        return code
+    }
+    let (report, code, encoded) = one(kind, c, cmd, [UInt8](data))
+    if let out = args["--out"], let encoded = encoded {
+        FileManager.default.createFile(atPath: out, contents: Data(encoded))
+    }
+    write(J.o(report).text, args["--report"])
+    return code
+}
+
+exit(run())
+"#;
+
 // ── Go ────────────────────────────────────────────────────────────────────────
 
 /// The Go application: `<dir>/go/refapp/main.go`, a `main` package to put in

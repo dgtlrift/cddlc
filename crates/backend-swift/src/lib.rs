@@ -548,8 +548,9 @@ pub fn case_names(e: &EnumDef) -> Vec<String> {
         .collect()
 }
 
-/// Each member's property, unique within the struct (and its other entries').
-fn prop_names(s: &StructDef) -> (Vec<String>, Option<String>) {
+/// Each member's property, unique within the struct, and its other entries'
+/// property, if it has them.
+pub fn prop_names(s: &StructDef) -> (Vec<String>, Option<String>) {
     let mut used = HashSet::new();
     let mut uniq = |base: String| {
         let mut c = base.clone();
@@ -616,12 +617,48 @@ pub fn swift_float(f: f64) -> String {
     }
 }
 
-fn swift_int(n: i128) -> String {
+pub fn swift_int(n: i128) -> String {
     if n == i64::MIN as i128 {
         "Int64.min".into()
     } else {
         n.to_string()
     }
+}
+
+/// The Swift type a value of `ty` has, through aliases and tags, when it's a
+/// primitive's (`UInt64`, `String`, ...): what a test can compare it with a
+/// literal as. `None` for any other type.
+pub fn primitive_value_type(module: &IrModule, ty: &TypeRef) -> Option<&'static str> {
+    let mut ty = ty;
+    for _ in 0..16 {
+        match ty {
+            TypeRef::Primitive(p) => return Some(primitive_type(p)),
+            TypeRef::Tagged(_, inner) => ty = inner,
+            TypeRef::Named(n) => match module.get(n) {
+                Some(TypeDef::Alias(a)) => ty = &a.ty,
+                _ => return None,
+            },
+            TypeRef::Choice(_) => return None,
+        }
+    }
+    None
+}
+
+/// How code outside the package names each type, by CDDL name: its value
+/// type and the type holding its functions (`TCodec` for an alias), both
+/// qualified by the module (`Iot.Reading`).
+pub fn qualified_names(module: &IrModule, target: &str) -> HashMap<String, (String, String)> {
+    type_names(module, target)
+        .into_iter()
+        .map(|(cddl, t)| {
+            let codec = if matches!(module.get(&cddl), Some(TypeDef::Alias(_))) {
+                format!("{target}.{t}Codec")
+            } else {
+                format!("{target}.{t}")
+            };
+            (cddl, (format!("{target}.{t}"), codec))
+        })
+        .collect()
 }
 
 // ── Files ─────────────────────────────────────────────────────────────────────

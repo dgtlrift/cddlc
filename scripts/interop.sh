@@ -5,7 +5,7 @@
 # decodes them, checks the values, and re-encodes them byte for byte.
 #
 # Usage: scripts/interop.sh <lang> [cddlc binary]   (default: target/debug/cddlc)
-#   lang: rust c cpp csharp nodejs python go java lua php
+#   lang: rust c cpp csharp nodejs python go java lua php swift
 # Requires the language's toolchain, as its build tests do
 # (crates/backend-buildtest); Python needs cbor2>=6.0 and pytest, Lua busted,
 # PHP Composer (for PHPUnit).
@@ -93,6 +93,9 @@ run_one() {
         php)
             cp "$harness/InteropTest.php" "$pkg/tests/"
             (cd "$pkg" && composer install --no-interaction --no-progress -q && php vendor/bin/phpunit) ;;
+        swift)
+            cp "$harness/InteropTests.swift" "$pkg"/Tests/*Tests/
+            (cd "$pkg" && swift test) ;;
         *)
             echo "unknown language: $lang" >&2
             exit 2 ;;

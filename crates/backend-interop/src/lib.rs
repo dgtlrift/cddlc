@@ -17,6 +17,7 @@
 ///     nodejs/interop.test.ts
 ///     python/test_interop.py
 ///     php/InteropTest.php
+///     swift/InteropTests.swift
 use cddlc_codegen::{to_pascal_case, to_snake_case, CodegenOptions, GeneratedFile, IndentWriter};
 use cddlc_ir::{
     AliasDef, ArrayDef, Constraint, EnumDef, EnumVariant, FieldDef, IrModule, LiteralValue,
@@ -42,6 +43,7 @@ pub struct InteropLangs {
     pub java: bool,
     pub lua: bool,
     pub php: bool,
+    pub swift: bool,
     /// Dart has a reference application, but no harness (dgtlrift/cddlc#164).
     pub dart: bool,
 }
@@ -60,6 +62,7 @@ impl InteropLangs {
             java: true,
             lua: true,
             php: true,
+            swift: true,
             dart: true,
         }
     }
@@ -169,6 +172,12 @@ pub fn generate(
             content: emit_php_harness(&vectors, module, opts),
         });
     }
+    if langs.swift {
+        files.push(GeneratedFile {
+            path: format!("{dir}/swift/InteropTests.swift"),
+            content: emit_swift_harness(&vectors, module, opts),
+        });
+    }
     // The reference applications (dgtlrift/cddlc#163, #164).
     files.extend(refapp::files(
         module,
@@ -180,6 +189,9 @@ pub fn generate(
     ));
     if langs.php {
         files.push(refapp::php_file(module, &dir, opts));
+    }
+    if langs.swift {
+        files.push(refapp::swift_file(module, &dir, opts));
     }
     if langs.go {
         files.push(refapp::go_file(module, &dir, opts));
@@ -2124,6 +2136,145 @@ fn emit_php_harness(vectors: &[TestVector], module: &IrModule, opts: &CodegenOpt
         w.line("public function testNoVectors(): void");
         w.line("{");
         w.line("    $this->addToAssertionCount(1);");
+        w.line("}");
+    }
+    w.dedent();
+    w.line("}");
+    out.push_str(&w.finish());
+    out
+}
+
+/// The Swift harness (dgtlrift/cddlc#173): XCTest tests to put in the
+/// package's `Tests/<Module>Tests/`, each decoding a vector, checking its
+/// values and encoding it back to the same bytes.
+fn emit_swift_harness(vectors: &[TestVector], module: &IrModule, opts: &CodegenOptions) -> String {
+    use backend_swift::{
+        case_names, has_raw_values, primitive_value_type, prop_names, qualified_names, swift_bytes,
+        swift_float, swift_int, swift_module, swift_str,
+    };
+    let schema = module.name.as_str();
+    let target = swift_module(schema, opts.namespace.as_deref());
+    let names = qualified_names(module, &target);
+    let mut w = IndentWriter::new(4);
+    let mut out = String::new();
+    for l in cddlc_codegen::header_comment(opts, cddlc_codegen::CommentStyle::Slash) {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "// interop test harness (Swift)\n// Copy into the generated package (`{schema}-cbor/Tests/{target}Tests/`) and run swift test.\n\nimport XCTest\nimport {target}\n\n"
+    ));
+    w.line("final class InteropTests: XCTestCase {");
+    w.indent();
+    w.line("private func bytes(_ hex: String) -> [UInt8] {");
+    w.line("    let h = Array(hex.utf8).map { $0 <= 57 ? $0 - 48 : $0 - 87 }");
+    w.line("    return stride(from: 0, to: h.count, by: 2).map { h[$0] << 4 | h[$0 + 1] }");
+    w.line("}");
+    w.blank();
+    w.line("private func hex(_ b: [UInt8]) -> String {");
+    w.line("    let d = Array(\"0123456789abcdef\".utf8)");
+    w.line("    return String(decoding: b.flatMap { [d[Int($0 >> 4)], d[Int($0 & 15)]] }, as: UTF8.self)");
+    w.line("}");
+    let mut used = std::collections::HashSet::new();
+    for v in vectors {
+        let Some((_, codec)) = names.get(&v.cddl_name) else {
+            continue;
+        };
+        let base: String = format!("test {} {}", v.type_name, v.description)
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .enumerate()
+            .map(|(i, p)| {
+                if i == 0 {
+                    p.to_owned()
+                } else {
+                    to_pascal_case(p)
+                }
+            })
+            .collect();
+        let mut name = base.clone();
+        let mut i = 2;
+        while !used.insert(name.clone()) {
+            name = format!("{base}{i}");
+            i += 1;
+        }
+        let hex = v.cbor_hex();
+        w.blank();
+        w.line(&format!("func {name}() throws {{"));
+        w.indent();
+        w.line(&format!("let got = try {codec}.decode(bytes(\"{hex}\"))"));
+        let def = module.get(&v.cddl_name);
+        for f in &v.fields {
+            // The member's Swift property and type: only a primitive's value
+            // is compared with a literal.
+            let (target, ty, optional) = match (v.shape, def) {
+                (VectorShape::Alias, Some(TypeDef::Alias(a))) => {
+                    ("got".to_owned(), primitive_value_type(module, &a.ty), false)
+                }
+                (VectorShape::Struct, Some(TypeDef::Struct(st))) => {
+                    let (props, _) = prop_names(st);
+                    match st.fields.iter().position(|x| x.name == f.name) {
+                        Some(i) if !st.fields[i].occurrence.is_repeated() => (
+                            format!("got.{}", props[i]),
+                            primitive_value_type(module, &st.fields[i].ty),
+                            !st.fields[i].occurrence.is_required(),
+                        ),
+                        _ => continue,
+                    }
+                }
+                (VectorShape::Enum, _) => (String::new(), None, false),
+                _ => continue,
+            };
+            let eq = |lit: String| format!("XCTAssertEqual({target}, {lit})");
+            match (&f.value, ty) {
+                (FieldVal::Enum { kind, .. }, _) if v.shape == VectorShape::Enum => {
+                    let Some(TypeDef::Enum(e)) = def else {
+                        continue;
+                    };
+                    let cases = case_names(e);
+                    let Some(i) = e
+                        .variants
+                        .iter()
+                        .position(|x| to_pascal_case(&x.name) == *kind)
+                    else {
+                        continue;
+                    };
+                    if has_raw_values(e) {
+                        w.line(&format!(
+                            "XCTAssertEqual(got, {}.{})",
+                            names[&v.cddl_name].0, cases[i]
+                        ));
+                    } else {
+                        w.line(&format!(
+                            "if case .{} = got {{}} else {{ XCTFail(\"expected .{}, got \\(got)\") }}",
+                            cases[i], cases[i]
+                        ));
+                    }
+                }
+                (FieldVal::Uint(n), Some("UInt64")) => w.line(&eq(n.to_string())),
+                (FieldVal::Uint(n), Some("Int64")) => w.line(&eq(n.to_string())),
+                (FieldVal::Int(n), Some("Int64")) => w.line(&eq(swift_int(*n as i128))),
+                (FieldVal::Bool(b), Some("Bool")) => w.line(&eq(b.to_string())),
+                (FieldVal::Text(t), Some("String")) => w.line(&eq(swift_str(t))),
+                (FieldVal::Bytes(b), Some("[UInt8]")) => w.line(&eq(swift_bytes(b))),
+                (FieldVal::Float { value, .. }, Some("Double")) => {
+                    let x = if optional {
+                        format!("try XCTUnwrap({target})")
+                    } else {
+                        target.clone()
+                    };
+                    w.line(&format!(
+                        "XCTAssertEqual({x}, {}, accuracy: 1e-4)",
+                        swift_float(*value)
+                    ))
+                }
+                _ => {}
+            }
+        }
+        w.line(&format!(
+            "XCTAssertEqual(hex(try {codec}.encode(got)), \"{hex}\")"
+        ));
+        w.dedent();
         w.line("}");
     }
     w.dedent();

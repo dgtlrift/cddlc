@@ -102,7 +102,7 @@ def value_breakages(node, path=()):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("schema", type=Path)
-    p.add_argument("--langs", default="python,go,cpp,csharp,php,nodejs,java,java-ee,rust,c,lua,dart")
+    p.add_argument("--langs", default="python,go,cpp,csharp,php,nodejs,java,java-ee,rust,c,lua,dart,swift")
     p.add_argument("--seeds", type=int, default=3)
     p.add_argument("--values", action="store_true", help="also break leaves' values within their type")
     p.add_argument("--work", type=Path)

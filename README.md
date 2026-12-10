@@ -289,7 +289,7 @@ Options:
       --include-dir <DIR>         Additional search path for @import (repeatable)
       --interop                   Generate cross-language interop test vectors
       --interop-langs <LIST>      Comma-separated list of interop harness languages
-                                  [default: rust,c,cpp,csharp,nodejs,python,go,java,lua,php]
+                                  [default: rust,c,cpp,csharp,nodejs,python,go,java,lua,php,swift]
       --dry-run                   Parse and analyse only; do not write files
       --no-source-comments        Leave each item's CDDL source line out of its docs
       --debug-parse               Print rich parse diagnostics (also: CDDLC_TRACE=1)
@@ -541,7 +541,7 @@ how). A choice's `any` alternative takes any item the others don't.
 | Inline constraint validation | ✓ | ✓ | ✓ | ✓ | partial | partial | — | ✓ | ✓ | ✓ | ✓ | ✓ |
 | dCBOR deterministic encoding | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `#![no_std]` support | ✓ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
-| Interop test harness | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | — |
+| Interop test harness | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 In CBOR, Rust, Python, Go, C, C++ and C# tables take integer or text keys. JSON objects
 have text keys, and the TypeScript, Java and Lua value models read a map's keys as text, so
@@ -614,7 +614,7 @@ failure with its likely cause: the schema, the generated code or a runtime
 library. `CDDLC_EXTERNAL_SCHEMAS` adds this to `scripts/test-all.sh` (see
 [`docs/interop.md`](docs/interop.md#fuzzing-any-schema-including-one-kept-outside-the-repository)).
 
-For C++, C#, Python, PHP, Go, Java and Node.js, the interop output also has a
+For C++, C#, Python, PHP, Swift, Go, Java and Node.js, the interop output also has a
 reference application: a small CLI that decodes a value of any type, encodes it again
 and reports the outcome as JSON. When decoding fails, the report gives the path, the
 byte offset, the item found and what was expected (Java gives the decoder's message
@@ -757,7 +757,7 @@ and the test fails when one starts working, so the list stays current.
   checked; 64-bit PHP only. A `uint` above `PHP_INT_MAX`
   is held as its 64-bit pattern, a negative `int` (`sprintf('%u', $n)` prints it).
 - **Swift**: `.cbor`, `.cborseq` and the text encodings (`.b64u`, `.json`, ...) aren't
-  checked. No interop harness or reference application yet.
+  checked. The reference application has no `fill` yet.
 - **Rust**: `ciborium` and `cbor4ii` runtime options are listed in the CLI but the backend only fully implements `minicbor`.
   A recursive type (`tree = { ? left: tree }`) holds a `Box` where it would contain itself, so with `--no-std`
   such a schema needs `alloc`. The runtime's own types live in modules of their own,
