@@ -97,6 +97,7 @@ dependencies = [
  "cddlc-backend-python",
  "cddlc-backend-rust",
  "cddlc-backend-schema",
+ "cddlc-backend-swift",
  "cddlc-codegen",
  "cddlc-ir",
  "cddlc-parser",
@@ -177,6 +178,7 @@ dependencies = [
  "cddlc-backend-python",
  "cddlc-backend-rust",
  "cddlc-backend-schema",
+ "cddlc-backend-swift",
  "cddlc-codegen",
  "cddlc-ir",
  "cddlc-parser",
@@ -330,6 +332,15 @@ dependencies = [
  "cddlc-validate",
  "jsonschema",
  "serde_json",
+]
+
+[[package]]
+name = "cddlc-backend-swift"
+version = "1.4.1"
+dependencies = [
+ "cddlc-codegen",
+ "cddlc-ir",
+ "cddlc-parser",
 ]
 
 [[package]]

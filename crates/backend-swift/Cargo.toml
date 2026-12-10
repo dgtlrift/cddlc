@@ -1,0 +1,21 @@
+[package]
+name        = "cddlc-backend-swift"
+version     = { workspace = true }
+edition     = { workspace = true }
+description = "Swift 5.9+ code-generation backend for cddlc (self-contained CBOR/JSON codec, no Foundation)"
+license     = { workspace = true }
+repository  = { workspace = true }
+readme      = "README.md"
+keywords    = ["cddl", "cbor", "codegen", "rfc8610"]
+categories  = ["encoding", "development-tools::build-utils"]
+
+[lib]
+name = "backend_swift"
+path = "src/lib.rs"
+
+[dependencies]
+cddlc-ir      = { workspace = true }
+cddlc-codegen = { workspace = true }
+
+[dev-dependencies]
+cddlc-parser  = { path = "../cddlc-parser" }

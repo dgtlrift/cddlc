@@ -44,6 +44,7 @@ changelog_include = [
     "cddlc-backend-java",
     "cddlc-backend-lua",
     "cddlc-backend-php",
+    "cddlc-backend-swift",
     "cddlc-backend-schema",
     "cddlc-backend-interop",
     "backend-buildtest",

@@ -105,6 +105,8 @@ jobs:
           tests: test_build_dart test_build_dart_json
         - lang: php
           tests: test_build_php test_build_php_json
+        - lang: swift
+          tests: test_build_swift test_build_swift_json
 
     env:
       # A schema whose toolchain is missing fails instead of being skipped.
@@ -178,6 +180,9 @@ jobs:
         php-version: '8.1'
         extensions: mbstring, dom, xml, xmlwriter, tokenizer
         tools: composer
+    # The runner image has Swift; its version goes in the log.
+    - if: matrix.lang == 'swift'
+      run: swift --version
 
     - name: Build
       run: cargo build
@@ -185,6 +190,6 @@ jobs:
       run: cargo test -p backend-buildtest --test build_validation -- --ignored --exact --nocapture ${{ matrix.tests }}
     - name: Interop vectors
       # The Rust-encoded vectors, decoded and re-encoded byte for byte by each
-      # language (no Dart harness yet).
-      if: matrix.lang != 'dart'
+      # language (no Dart or Swift harness yet).
+      if: matrix.lang != 'dart' && matrix.lang != 'swift'
       run: scripts/interop.sh ${{ matrix.lang }}

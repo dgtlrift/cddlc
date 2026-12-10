@@ -12,7 +12,7 @@
 ///   cargo test -p backend-buildtest --test build_validation test_build_rust -- --ignored --nocapture
 use backend_buildtest::{
     assert_all_ok, build_c, build_cpp, build_csharp, build_dart, build_go, build_java, build_lua,
-    build_nodejs, build_php, build_python, build_rust, build_rust_no_std, build_zod,
+    build_nodejs, build_php, build_python, build_rust, build_rust_no_std, build_swift, build_zod,
     run_build_tests, BuildOutcome, SCHEMAS,
 };
 use backend_c::CBackend;
@@ -27,6 +27,7 @@ use backend_php::PhpBackend;
 use backend_python::PythonBackend;
 use backend_rust::RustBackend;
 use backend_schema::ZodBackend;
+use backend_swift::SwiftBackend;
 use cddlc_codegen::CodegenOptions;
 
 fn work_dir(lang: &str) -> tempfile::TempDir {
@@ -992,6 +993,50 @@ fn test_build_php_json() {
     assert_all_ok(&outcomes);
 }
 
+/// Build and test all schemas using the Swift backend (CBOR): swift build, swift test.
+/// Requires: Swift 5.9+ with XCTest.
+/// Run: cargo test -p backend-buildtest --test build_validation test_build_swift -- --ignored --nocapture
+#[test]
+#[ignore]
+fn test_build_swift() {
+    let tmp = work_dir("swift");
+    let opts = CodegenOptions {
+        format: cddlc_codegen::Format::Cbor,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Swift build test ===");
+    let outcomes = run_build_tests(
+        &SwiftBackend,
+        |d, f, n| build_swift(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("Swift", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// Build and test all schemas using the Swift backend (JSON): swift build, swift test.
+/// Requires: Swift 5.9+ with XCTest.
+/// Run: cargo test -p backend-buildtest --test build_validation test_build_swift_json -- --ignored --nocapture
+#[test]
+#[ignore]
+fn test_build_swift_json() {
+    let tmp = work_dir("swift-json");
+    let opts = CodegenOptions {
+        format: cddlc_codegen::Format::Json,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Swift JSON build test ===");
+    let outcomes = run_build_tests(
+        &SwiftBackend,
+        |d, f, n| build_swift(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("Swift JSON", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
 /// Run all language build tests in sequence with a final summary table.
 /// Run: cargo test -p backend-buildtest --test build_validation test_build_all -- --ignored --nocapture
 #[test]
@@ -1041,6 +1086,12 @@ fn test_build_all() {
     run_lang!("Lua", LuaBackend, |d, f, n| build_lua(d, f, n), "lua");
     run_lang!("Dart", DartBackend, |d, f, n| build_dart(d, f, n), "dart");
     run_lang!("PHP", PhpBackend, |d, f, n| build_php(d, f, n), "php");
+    run_lang!(
+        "Swift",
+        SwiftBackend,
+        |d, f, n| build_swift(d, f, n),
+        "swift"
+    );
 
     eprintln!("\n╔════════════╦═══════╦═══════╦═══════╗");
     eprintln!("║ Language   ║  OK   ║ SKIP  ║ FAIL  ║");

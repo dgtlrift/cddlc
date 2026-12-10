@@ -82,7 +82,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
 const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[(
     "other-keys",
     &[
-        "rs", "h", "hpp", "cs", "py", "go", "java", "ts", "php", "lua", "dart",
+        "rs", "h", "hpp", "cs", "py", "go", "java", "ts", "php", "lua", "dart", "swift",
     ],
     true,
 )];
@@ -767,6 +767,45 @@ pub fn build_php(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) ->
     let out = run_cmd(
         Command::new("php")
             .arg("vendor/bin/phpunit")
+            .current_dir(&pkg_dir),
+    );
+    let ms = t0.elapsed().as_millis() as u64;
+    build_result(schema_name, out, files.len(), ms)
+}
+
+/// Build and test a generated Swift package: `swift build --build-tests`
+/// with warnings as errors (the generated code has none), then `swift test`.
+pub fn build_swift(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -> BuildOutcome {
+    if let Err(reason) = toolchain::check(Lang::Swift) {
+        return BuildOutcome::Skipped { reason };
+    }
+
+    write_files(work_dir, files).expect("write files");
+
+    let pkg_dir = files
+        .iter()
+        .find(|f| f.path.ends_with("Package.swift"))
+        .map(|f| work_dir.join(Path::new(&f.path).parent().unwrap_or(Path::new("."))))
+        .unwrap_or_else(|| work_dir.to_path_buf());
+
+    let t0 = std::time::Instant::now();
+    let build = run_cmd(
+        Command::new("swift")
+            .args(["build", "--build-tests", "-Xswiftc", "-warnings-as-errors"])
+            .current_dir(&pkg_dir),
+    );
+    if !build.status.success() {
+        let (stdout, stderr) = format_output(&build);
+        return BuildOutcome::Failed {
+            schema: schema_name.into(),
+            stdout: format!("[swift build]\n{stdout}"),
+            stderr,
+            exit_code: build.status.code(),
+        };
+    }
+    let out = run_cmd(
+        Command::new("swift")
+            .args(["test", "--skip-build"])
             .current_dir(&pkg_dir),
     );
     let ms = t0.elapsed().as_millis() as u64;

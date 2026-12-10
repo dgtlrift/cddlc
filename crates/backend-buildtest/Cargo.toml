@@ -28,6 +28,7 @@ backend-go     = { workspace = true }
 backend-java   = { workspace = true }
 backend-lua    = { workspace = true }
 backend-php    = { workspace = true }
+backend-swift  = { workspace = true }
 backend-dart   = { workspace = true }
 backend-rust   = { workspace = true }
 backend-schema = { workspace = true }

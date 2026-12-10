@@ -282,6 +282,7 @@ pub enum Lang {
     Java,
     Lua,
     Php,
+    Swift,
     Zod,
     JsonSchema,
 }
@@ -322,6 +323,7 @@ impl From<Lang> for cddlc_codegen::Language {
             Lang::Java => cddlc_codegen::Language::Java,
             Lang::Lua => cddlc_codegen::Language::Lua,
             Lang::Php => cddlc_codegen::Language::Php,
+            Lang::Swift => cddlc_codegen::Language::Swift,
             Lang::Zod => cddlc_codegen::Language::Zod,
             Lang::JsonSchema => cddlc_codegen::Language::JsonSchema,
         }

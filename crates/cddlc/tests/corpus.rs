@@ -24,7 +24,7 @@ enum Expect {
 /// The languages whose CBOR output holds a map's other entries with integer
 /// keys (dgtlrift/cddlc#136, #181).
 const INT_KEYED_OTHERS: &[&str] = &[
-    "rust", "c", "cpp", "csharp", "nodejs", "python", "dart", "go", "java", "lua", "php",
+    "rust", "c", "cpp", "csharp", "nodejs", "python", "dart", "go", "java", "lua", "php", "swift",
 ];
 
 /// A schema: its files (rules it uses from another RFC come first), and what
@@ -227,6 +227,7 @@ const LANGS: &[&str] = &[
     "java",
     "lua",
     "php",
+    "swift",
     "zod",
     "json-schema",
 ];

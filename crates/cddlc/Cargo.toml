@@ -2,7 +2,7 @@
 name        = "cddlc"
 version     = { workspace = true }
 edition     = { workspace = true }
-description = "CDDL (RFC 8610) compiler: typed CBOR and JSON codecs for Rust, C, C++, C#, TypeScript, Python, Dart, Go, Java, Lua and PHP, plus JSON Schema and Zod, as a CLI and a library for build.rs"
+description = "CDDL (RFC 8610) compiler: typed CBOR and JSON codecs for Rust, C, C++, C#, TypeScript, Python, Dart, Go, Java, Lua, PHP and Swift, plus JSON Schema and Zod, as a CLI and a library for build.rs"
 license     = { workspace = true }
 repository  = { workspace = true }
 readme      = "README.md"
@@ -28,6 +28,7 @@ backend-go     = { workspace = true }
 backend-java   = { workspace = true }
 backend-lua    = { workspace = true }
 backend-php    = { workspace = true }
+backend-swift  = { workspace = true }
 backend-schema = { workspace = true }
 backend-interop = { workspace = true }
 cddlc-validate  = { workspace = true }

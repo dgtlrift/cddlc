@@ -26,10 +26,11 @@ pub enum Lang {
     Lua,
     Dart,
     Php,
+    Swift,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 11] = [
+    pub const ALL: [Lang; 12] = [
         Lang::Rust,
         Lang::C,
         Lang::Cpp,
@@ -41,6 +42,7 @@ impl Lang {
         Lang::Lua,
         Lang::Dart,
         Lang::Php,
+        Lang::Swift,
     ];
 
     /// The name `scripts/interop.sh` and `cddlc generate -l` use.
@@ -57,6 +59,7 @@ impl Lang {
             Lang::Lua => "lua",
             Lang::Dart => "dart",
             Lang::Php => "php",
+            Lang::Swift => "swift",
         }
     }
 
@@ -77,6 +80,7 @@ impl Lang {
             Lang::Lua => "Lua",
             Lang::Dart => "Dart",
             Lang::Php => "PHP",
+            Lang::Swift => "Swift",
         }
     }
 }
@@ -198,6 +202,7 @@ pub enum Need {
     Dart,
     Php,
     Composer,
+    Swift,
 }
 
 impl Need {
@@ -223,6 +228,7 @@ impl Need {
                 "PHP 8.1 or later (php), with mbstring and the XML extensions PHPUnit uses"
             }
             Need::Composer => "Composer (composer), PHP's package manager",
+            Need::Swift => "Swift 5.9 or later (swift), with XCTest",
         }
     }
 }
@@ -338,6 +344,19 @@ fn install(need: Need, host: Host) -> Install {
         (Need::Composer, Zypper) => P(&["php-composer2"]),
         (Need::Composer, Unknown) => Cmd("install Composer: https://getcomposer.org/download/"),
         (Need::Composer, _) => P(&["composer"]),
+
+        // Few distributions package Swift: swiftly, swift.org's installer,
+        // works on any glibc Linux, without root.
+        (Need::Swift, Dnf) => P(&["swiftlang"]),
+        (Need::Swift, Apt | Zypper | Unknown) => Cmd(
+            "curl -O https://download.swift.org/swiftly/linux/swiftly-$(uname -m).tar.gz\n\
+             tar zxf swiftly-$(uname -m).tar.gz && ./swiftly init --quiet-shell-followup\n\
+             . ~/.local/share/swiftly/env.sh   (or see https://www.swift.org/install/linux/)",
+        ),
+        (Need::Swift, Pacman) => Cmd("swift is in the AUR: yay -S swift-bin (or https://www.swift.org/install/linux/)"),
+        (Need::Swift, Apk) => Cmd("Swift needs glibc; Alpine isn't supported as a host: https://www.swift.org/install/"),
+        (Need::Swift, Brew) => Cmd("xcode-select --install   (or swiftly: https://www.swift.org/install/macos/)"),
+        (Need::Swift, Choco) => Cmd("winget install --id Swift.Toolchain -e   (see https://www.swift.org/install/windows/)"),
     }
 }
 
@@ -637,6 +656,30 @@ pub fn probe(lang: Lang) -> Result<(), Missing> {
                 need(Need::Composer, missing(Need::Composer))
             }
         }
+        Lang::Swift => match find("swift") {
+            None => need(Need::Swift, missing(Need::Swift)),
+            Some(swift) => {
+                // `Swift version 6.0.3` (Linux), `Apple Swift version 5.10` (macOS).
+                let out = version_output(&swift, &["--version"]).unwrap_or_default();
+                let rest = out.find("Swift version ").map(|i| &out[i + 14..]);
+                let version: Vec<u32> = rest
+                    .unwrap_or("")
+                    .split(|c: char| !c.is_ascii_digit())
+                    .take(2)
+                    .filter_map(|n| n.parse().ok())
+                    .collect();
+                if version.len() < 2 || (version[0], version[1]) < (5, 9) {
+                    need(
+                        Need::Swift,
+                        format!(
+                            "{}: found {}",
+                            Need::Swift.describe(),
+                            out.lines().next().unwrap_or("an unknown version").trim()
+                        ),
+                    )
+                }
+            }
+        },
     }
     if needs.is_empty() {
         Ok(())
@@ -791,6 +834,7 @@ mod tests {
             Need::Dart,
             Need::Php,
             Need::Composer,
+            Need::Swift,
         ];
         for host in [
             Host::Apt,
