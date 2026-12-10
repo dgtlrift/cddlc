@@ -3515,6 +3515,21 @@ fn cs_constraint_check(c: &Constraint, expr: &str, ty: &TypeRef) -> Option<Strin
             }
             join(parts)
         }
+        // A byte string is compared by its bytes: `==` on a `byte[]`
+        // compares references (dgtlrift/cddlc#352).
+        Constraint::Eq(LiteralValue::Bytes(b)) | Constraint::Ne(LiteralValue::Bytes(b))
+            if matches!(p, Some(Primitive::Bstr)) =>
+        {
+            let same = format!(
+                "System.Linq.Enumerable.SequenceEqual({expr}, {})",
+                cs_bytes(b)
+            );
+            Some(if matches!(c, Constraint::Eq(_)) {
+                same
+            } else {
+                format!("!{same}")
+            })
+        }
         Constraint::Eq(v) | Constraint::Ne(v) => {
             let l = match (v, p) {
                 (LiteralValue::Bool(_), Some(Primitive::Bool))
@@ -3586,8 +3601,22 @@ fn cs_literal(v: &LiteralValue) -> String {
         LiteralValue::Int(n) => format!("{n}L"),
         LiteralValue::Float(f) => format!("{f:?}"),
         LiteralValue::Text(s) => format!("{s_lit}", s_lit = q_lit(&s)),
-        LiteralValue::Bytes(_) => "null /* bytes */".into(),
+        LiteralValue::Bytes(b) => cs_bytes(b),
     }
+}
+
+/// A `byte[]` expression holding these bytes.
+fn cs_bytes(b: &[u8]) -> String {
+    if b.is_empty() {
+        return "System.Array.Empty<byte>()".into();
+    }
+    format!(
+        "new byte[] {{ {} }}",
+        b.iter()
+            .map(|x| format!("{x:#04x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 // ── C# type helpers ───────────────────────────────────────────────────────────
@@ -4045,7 +4074,7 @@ fn cs_valid_constrained_value(
         _ => return cs_type_default(ty, opts),
     };
     if let Some(lit) = constraints.iter().find_map(|c| match c {
-        Constraint::Eq(LiteralValue::Bytes(_)) => None,
+        Constraint::Eq(LiteralValue::Bytes(_)) if !matches!(p, Primitive::Bstr) => None,
         Constraint::Eq(LiteralValue::Uint(n)) if matches!(p, Primitive::Int) => {
             Some(format!("{n}L"))
         }

@@ -103,7 +103,7 @@ integer key in a map or an index in an array:
 ```
 
 Every app gives every field (dgtlrift/cddlc#164),
-and for the same input they agree on the path, offset and item found:
+and for the same input they agree on the outcome, path, offset and item found:
 `scripts/decode-errors.py` checks it (below). A quoted key in a path is a JSON string:
 `"`, `\` and control characters escaped, every other character as itself
 (`$["a b"]`, `$["\n日"]`). Truncated bytes are an exception: C#, Python, PHP and
@@ -131,7 +131,8 @@ each language's own.
 
 `scripts/decode-errors.py` breaks valid values of each type of a schema (from
 `cddlc sample`) a few ways, gives each to every application, and compares their
-reports' `path`, `offset` and `found`:
+reports' `outcome` (`decode-error` or `constraint-violation`, dgtlrift/cddlc#356),
+`path`, `offset` and `found`:
 
 ```bash
 scripts/decode-errors.py crates/backend-buildtest/schemas/iot_sensor.cddl \
