@@ -1,0 +1,7 @@
+# The generated package: ./generate.sh writes it from schema.cddl.
+Generated/
+
+# Xcode
+DerivedData/
+xcuserdata/
+*.xcresult

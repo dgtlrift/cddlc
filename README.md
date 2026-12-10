@@ -150,6 +150,9 @@ Python's module is the schema's name in snake_case (`my_schema.py`). When that's
 standard module or a package the code imports (`re.cddl`, `json.cddl`, `cbor2.cddl`), it's
 `re_cddl.py` instead, so it doesn't hide that module.
 
+[`examples/swift-ios`](examples/swift-ios) is an iOS app built on the Swift package, to start
+your own from.
+
 ### JSON Schema and Zod
 
 `--lang json-schema` and `--lang zod` describe a schema's JSON form, for the tools that work with
@@ -865,6 +868,8 @@ cddlc/
 │   ├── backend-schema/        JSON Schema and Zod
 │   ├── backend-interop/       Cross-language interop vectors
 │   └── backend-buildtest/     Build validation harness
+├── examples/
+│   └── swift-ios/             SwiftUI app using a generated Swift package (iOS)
 ├── docs/
 │   ├── interop-testing.md     Interop vectors and harnesses, per language
 │   ├── interop.md             Reference applications, decode errors, the matrix
