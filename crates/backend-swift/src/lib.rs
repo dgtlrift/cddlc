@@ -200,9 +200,12 @@ impl Cx<'_> {
             return false;
         }
         match ty {
-            TypeRef::Primitive(p) => matches!(p, Primitive::Null | Primitive::Undefined),
+            // A `CddlItem` (`any`, an inline choice of types) holds null itself.
+            TypeRef::Primitive(p) => {
+                matches!(p, Primitive::Null | Primitive::Undefined | Primitive::Any)
+            }
             TypeRef::Tagged(_, inner) => self.may_be_null_at(inner, depth + 1),
-            TypeRef::Choice(cs) => or_null(cs).is_some(),
+            TypeRef::Choice(_) => true,
             TypeRef::Named(n) => match self.module.get(n) {
                 Some(TypeDef::Alias(a)) => self.may_be_null_at(&a.ty, depth + 1),
                 Some(TypeDef::Enum(e)) => e.variants.iter().any(is_nil),

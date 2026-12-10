@@ -279,3 +279,15 @@ fn a_null_member_uses_its_value() {
         "{s}"
     );
 }
+
+#[test]
+fn an_optional_item_keeps_a_null_that_is_there() {
+    // A `CddlItem` member (`any`, an inline choice of types) holds null
+    // itself, so a null that's there isn't read as absent (RFC 9526's
+    // `? dm_acl: hna-acl / [+ hna-acl]`).
+    let f = files("conf = { ? acl: acl / [+ acl], ? x: any, ? n: tstr }\nacl = { a: uint }");
+    let c = get(&f, "iot-cbor/Sources/Iot/Conf.swift");
+    assert!(c.contains("Cddl.present(m, \"acl\", true)"), "{c}");
+    assert!(c.contains("Cddl.present(m, \"x\", true)"), "{c}");
+    assert!(c.contains("Cddl.present(m, \"n\") ?"), "{c}");
+}
