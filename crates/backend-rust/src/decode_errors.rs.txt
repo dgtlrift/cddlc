@@ -54,6 +54,14 @@ pub mod errors {
             let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
             msg = format!("{}{}", &msg[..i], rest[digits..].trim_start_matches(':'));
         }
+        // A message reads `decode error at position N: <message>`: what was
+        // expected is the message, and `constraint: ` starts a control's
+        // (dgtlrift/cddlc#356).
+        if e.is_message() {
+            if let Some((_, m)) = e.to_string().split_once(": ") {
+                msg = m.to_string();
+            }
+        }
         if e.is_end_of_input() || (e.position().is_none() && !e.is_message()) {
             return DecodeFailure {
                 path: "$".into(),

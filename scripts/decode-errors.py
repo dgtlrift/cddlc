@@ -3,12 +3,13 @@
 (dgtlrift/cddlc#164): for each type of a schema, valid values from `cddlc
 sample`, each broken a few ways (a value of the wrong type, a member left out,
 an unknown member added), go to every application, whose reports must give the
-same error path, byte offset and item found.
+same outcome (`decode-error` or `constraint-violation`), error path, byte
+offset and item found.
 
 With --values, each leaf is also given other values of its own type (0 and a
 large number, empty and long text or bytes). Those `cddlc validate` rejects
 break a constraint, and every application must reject them, with the same
-path, offset and item found (dgtlrift/cddlc#342).
+outcome, path, offset and item found (dgtlrift/cddlc#342, #356).
 
     scripts/decode-errors.py SCHEMA.cddl [--langs python,go,cpp,csharp,php,nodejs] [--seeds 3] [--values] [--work DIR]
 
@@ -158,7 +159,10 @@ def main():
                     continue
                 checked += 1
                 by_values += by_value
-                diffs = [k for k in ("path", "offset", "found")
+                # The outcome too: a control broken is a constraint violation
+                # in every language (dgtlrift/cddlc#356).
+                errs = {l: dict(e, outcome=outcomes[l]) for l, e in errs.items()}
+                diffs = [k for k in ("outcome", "path", "offset", "found")
                          if len({json.dumps(e.get(k)) for e in errs.values()}) > 1]
                 if diffs:
                     problems.append((kind, desc, data.hex(), {l: {k: errs[l].get(k) for k in diffs} for l in langs}))

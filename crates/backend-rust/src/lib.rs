@@ -3302,6 +3302,35 @@ fn emit_alias_roundtrip(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOption
     w.dedent();
     w.line("}");
 
+    // Another text or byte string than its literal: a constraint violation,
+    // as every language reports it (dgtlrift/cddlc#356).
+    let other = match (&a.ty, a.constraints.as_slice()) {
+        (TypeRef::Primitive(Primitive::Tstr), [Constraint::Eq(LiteralValue::Text(t))])
+            if !t.is_empty() =>
+        {
+            Some("0x60")
+        }
+        (TypeRef::Primitive(Primitive::Bstr), [Constraint::Eq(LiteralValue::Bytes(b))])
+            if !b.is_empty() =>
+        {
+            Some("0x40")
+        }
+        _ => None,
+    };
+    if let (Some(empty), None, false) = (other, a.tagged, opts.no_std) {
+        w.blank();
+        w.line("#[test]");
+        w.line(&format!("fn {test_name}_other_value_is_a_constraint() {{"));
+        w.indent();
+        w.line(&format!(
+            "let e = cddlc_runtime::errors::decode::<{type_name}>(&[{empty}]).unwrap_err();"
+        ));
+        w.line("assert!(e.constraint, \"{e:?}\");");
+        w.line("assert!(e.expected.starts_with(\"must equal \"), \"{e:?}\");");
+        w.dedent();
+        w.line("}");
+    }
+
     // Tag verification test
     if let Some(tag) = a.tagged {
         w.blank();
