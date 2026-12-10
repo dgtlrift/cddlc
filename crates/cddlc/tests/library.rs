@@ -70,6 +70,7 @@ fn generate_every_language() {
         Language::Java,
         Language::Lua,
         Language::Php,
+        Language::Swift,
         Language::Zod,
         Language::JsonSchema,
     ] {

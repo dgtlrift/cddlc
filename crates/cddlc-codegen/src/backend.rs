@@ -212,6 +212,7 @@ pub enum Language {
     Java,
     Lua,
     Php,
+    Swift,
     Zod,
     JsonSchema,
 }

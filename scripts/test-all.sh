@@ -7,7 +7,7 @@
 #   -o DIR        where this run's logs go (default: target/test-all/<time>-<pid>)
 #   --no-interop  build tests only
 #   lang ...      only these groups: rust nodejs java dart cpp csharp c
-#                 workspace python go lua php schema-fuzz (default: all, longest
+#                 workspace python go lua php swift schema-fuzz (default: all, longest
 #                 first; schema-fuzz only when CDDLC_EXTERNAL_SCHEMAS is set)
 #
 # Each group runs its steps in order; groups run in parallel. Nothing two
@@ -96,7 +96,7 @@ done
 
 # Longest first, so the long groups don't start last (a full run on 8 CPUs:
 # Rust ~20 min of steps, Node ~17, Java ~16, Dart ~11, C++ ~8, C# ~8).
-all=(rust nodejs java dart cpp csharp c workspace python go lua php)
+all=(rust nodejs java dart cpp csharp c workspace python go lua php swift)
 # Fuzzing external schemas: part of a full run only when there are some.
 [[ -n "${CDDLC_EXTERNAL_SCHEMAS:-}" ]] && all+=(schema-fuzz)
 (( ${#want[@]} )) || want=("${all[@]}")
@@ -153,6 +153,7 @@ steps_of() {
         nodejs)  echo "build nodejs"; echo "build zod"; (( i )) && echo "interop nodejs" ;;
         lua)     echo "build lua"; echo "build lua_json"; (( i )) && echo "interop lua" ;;
         php)     echo "build php"; echo "build php_json" ;;
+        swift)   echo "build swift"; echo "build swift_json" ;;
         dart)    echo "build dart"; echo "build dart_json" ;;
         schema-fuzz)
             echo "scripts"

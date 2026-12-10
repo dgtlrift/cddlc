@@ -221,6 +221,7 @@ pub fn generate(module: &IrModule, opts: &CodegenOptions) -> Result<Vec<Generate
         Language::Java => backend_java::JavaBackend.generate(module, opts),
         Language::Lua => backend_lua::LuaBackend.generate(module, opts),
         Language::Php => backend_php::PhpBackend.generate(module, opts),
+        Language::Swift => backend_swift::SwiftBackend.generate(module, opts),
         Language::Zod => backend_schema::ZodBackend.generate(module, opts),
         Language::JsonSchema => backend_schema::JsonSchemaBackend.generate(module, opts),
     };

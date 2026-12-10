@@ -3,7 +3,7 @@
 `cddlc` parses [RFC 8610 CDDL](https://www.rfc-editor.org/rfc/rfc8610) schema files and generates
 serialization/deserialization code for multiple target languages.  A single `.cddl` schema
 produces a ready-to-build library — with types, encode/decode logic, and roundtrip tests — for
-Rust, C, C++, C#, Node.js/TypeScript, Python, Dart, Go, Java (SE or Jakarta EE), Lua and PHP.
+Rust, C, C++, C#, Node.js/TypeScript, Python, Dart, Go, Java (SE or Jakarta EE), Lua, PHP and Swift.
 
 ## Why cddlc?
 
@@ -35,6 +35,7 @@ flowchart TD
     E10["backend-java\npom.xml + .java + JUnit tests\n(Java SE or Jakarta EE)"]
     E11["backend-lua\nrockspec + .lua + busted specs"]
     E12["backend-php\ncomposer.json + .php + PHPUnit tests"]
+    E13["backend-swift\nPackage.swift + .swift + XCTest tests"]
     E8["backend-interop\nvectors.json + per-language\ninterop harnesses"]
     F["cddlc\nCLI and library (build.rs)\nImport resolution\nCycle detection\n→ drives the pipeline"]
     G["backend-buildtest\nReference schemas\nBuild validation harness"]
@@ -43,7 +44,7 @@ flowchart TD
     F --> B
     B --> C
     C --> D
-    D --> E1 & E2 & E3 & E4 & E5 & E6 & E7 & E9 & E10 & E11 & E12 & E8
+    D --> E1 & E2 & E3 & E4 & E5 & E6 & E7 & E9 & E10 & E11 & E12 & E13 & E8
     E1 & E2 & E3 & E4 & E5 & E6 & E7 & E9 & E10 & E11 --> G
 ```
 
@@ -68,6 +69,7 @@ Every crate is in this repository under `crates/`. Until 1.1.0 each was a submod
 | [`backend-java`](crates/backend-java) | Java 17 records; CBOR with no library, JSON with Jackson; Jakarta EE adds Bean Validation, and JSON-P / JSON-B for JSON |
 | [`backend-lua`](crates/backend-lua) | Lua 5.3+ with an embedded pure-Lua CBOR / JSON codec (no dependencies) |
 | [`backend-php`](crates/backend-php) | PHP 8.1+ Composer package with its own CBOR / JSON codec (no dependencies) and PHPUnit tests |
+| [`backend-swift`](crates/backend-swift) | Swift 5.9+ SwiftPM package with its own CBOR / JSON codec (no dependencies, no Foundation) and XCTest tests |
 | [`backend-schema`](crates/backend-schema) | The JSON side of a schema as a JSON Schema (draft 2020-12) file, or as Zod schemas for TypeScript |
 | [`backend-interop`](crates/backend-interop) | Canonical CBOR test vectors + per-language decode/roundtrip harnesses |
 | [`backend-buildtest`](crates/backend-buildtest) | Reference schemas; build validation tests (invoke real toolchains) |
@@ -139,6 +141,7 @@ cddlc generate my_schema.cddl --lang java     --output generated/
 cddlc generate my_schema.cddl --lang java --java-flavor ee --output generated/   # Jakarta EE
 cddlc generate my_schema.cddl --lang lua      --output generated/
 cddlc generate my_schema.cddl --lang php      --output generated/
+cddlc generate my_schema.cddl --lang swift    --output generated/
 cddlc generate my_schema.cddl --lang zod          --output generated/   # Zod schemas (TypeScript)
 cddlc generate my_schema.cddl --lang json-schema  --output generated/   # JSON Schema, draft 2020-12
 ```
@@ -267,7 +270,7 @@ Arguments:
 
 Options:
   -l, --lang <LANG>               Target language [default: rust]
-                                  [values: rust, c, cpp, csharp, nodejs, python, dart, go, java, lua, php, zod, json-schema]
+                                  [values: rust, c, cpp, csharp, nodejs, python, dart, go, java, lua, php, swift, zod, json-schema]
   -o, --output <DIR>              Output directory [default: ./generated]
       --format <FMT>              Serialization format [default: cbor]
                                   [values: cbor, json]
@@ -365,7 +368,7 @@ reading = {
 
 **The schema's boilerplate is carried over.** The comment block at the top of a `.cddl` file (a copyright or license notice, say) is repeated below the header in every generated file, with the `;` replaced by the target's comment syntax:
 
-| CDDL | C | C++, C#, Go, Java, Rust, TypeScript, Dart, PHP | Python, CMake, TOML, YAML | Lua | XML (`pom.xml`, `.csproj`, `phpunit.xml.dist`) |
+| CDDL | C | C++, C#, Go, Java, Rust, TypeScript, Dart, PHP, Swift | Python, CMake, TOML, YAML | Lua | XML (`pom.xml`, `.csproj`, `phpunit.xml.dist`) |
 |---|---|---|---|---|---|
 | `; Copyright (c) 2026 Acme` | ` * Copyright (c) 2026 Acme` inside `/* … */` | `// Copyright (c) 2026 Acme` | `# Copyright (c) 2026 Acme` | `-- Copyright (c) 2026 Acme` | `  Copyright (c) 2026 Acme` inside `<!-- … -->` |
 
@@ -510,6 +513,7 @@ encoding writes back unchanged; the others hold their CBOR or JSON library's val
 | Node | the value cborg decodes it to (`unknown`) | the value `JSON.parse` gives (`unknown`) |
 | Lua | the runtime's item, written back byte for byte | the runtime's item |
 | PHP | the runtime's `Item`, written back byte for byte | the runtime's `Item` |
+| Swift | `CddlItem`, written back byte for byte | `CddlItem` |
 | Dart | package:cbor's `CborValue` | the value `jsonDecode` gives (`dynamic`) |
 
 A library's value comes back as the same value, though not always the same bytes: cbor2, Java and
@@ -518,26 +522,26 @@ how). A choice's `any` alternative takes any item the others don't.
 
 ## Backend Capability Matrix
 
-| Feature | Rust | C | C++ | C# | Node.js | Python | Dart | Go | Java | Lua | PHP |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| CBOR encode/decode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| JSON encode/decode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Structs | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Enums (string/int/mixed) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Arrays / typed lists | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Record arrays (`[a: uint, b: tstr]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Records with a repeated member (`[a: uint, * b: tstr, c: bstr]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Repeated groups in arrays (`[* (a: uint, b: tstr)]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Tables (`{ * tstr => V }`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Maps with other entries (`{ id: uint, * tstr => V }`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Type aliases | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| CBOR tags | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Optional fields | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Roundtrip tests | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Inline constraint validation | ✓ | ✓ | ✓ | ✓ | partial | partial | — | ✓ | ✓ | ✓ | ✓ |
-| dCBOR deterministic encoding | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ |
-| `#![no_std]` support | ✓ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
-| Interop test harness | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ |
+| Feature | Rust | C | C++ | C# | Node.js | Python | Dart | Go | Java | Lua | PHP | Swift |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| CBOR encode/decode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| JSON encode/decode | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Structs | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Enums (string/int/mixed) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Arrays / typed lists | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Record arrays (`[a: uint, b: tstr]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Records with a repeated member (`[a: uint, * b: tstr, c: bstr]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Repeated groups in arrays (`[* (a: uint, b: tstr)]`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Tables (`{ * tstr => V }`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Maps with other entries (`{ id: uint, * tstr => V }`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Type aliases | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| CBOR tags | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Optional fields | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Roundtrip tests | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Inline constraint validation | ✓ | ✓ | ✓ | ✓ | partial | partial | — | ✓ | ✓ | ✓ | ✓ | ✓ |
+| dCBOR deterministic encoding | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `#![no_std]` support | ✓ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
+| Interop test harness | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | — |
 
 In CBOR, Rust, Python, Go, C, C++ and C# tables take integer or text keys. JSON objects
 have text keys, and the TypeScript, Java and Lua value models read a map's keys as text, so
@@ -553,7 +557,7 @@ A map with named members and other entries gets one more member, `extra` (or `ex
 when a member is already called `extra`), holding the other entries: a map from text key to
 value. Decoding puts every key that no named member has there; encoding writes them after the
 named members. Their keys must differ from the named members' keys: the Python, TypeScript,
-Go, Java, Lua, PHP and C# encoders (and C++ JSON) reject one that doesn't; the others write it
+Go, Java, Lua, PHP, Swift and C# encoders (and C++ JSON) reject one that doesn't; the others write it
 as is.
 
 The other entries' keys can also be integers, or a choice of integers and text, as in COSE's
@@ -565,6 +569,7 @@ is told apart from an other entry's by type, so `1` and `"1"` can both be keys:
 - **Rust, C, C++, C#, Python, Go, Java and Dart:** a map keyed by the key type (`Map<Label, Values>` in Java and Dart).
 - **TypeScript:** a `ReadonlyMap` keyed by the key type. An enum key (`{ kind, value }`) is an object, which a `Map` compares by identity.
 - **PHP and Lua:** a list of `[key, value]` pairs, as PHP arrays and Lua tables can't key by such a value.
+- **Swift:** a list of `CddlPair(key, value)`, in order, as its tables are.
 
 ---
 
@@ -740,7 +745,6 @@ and the test fails when one starts working, so the list stays current.
 | Language | Priority | Notes |
 |---|---|---|
 | Kotlin | High | Very common for Android; Kotlin can use the Java backend's output today |
-| Swift | High | Required for Apple ecosystem / CoreBluetooth |
 | Zig | Low | Attractive for embedded / no-std targets |
 
 ### Per-backend gaps
@@ -752,6 +756,8 @@ and the test fails when one starts working, so the list stays current.
 - **PHP**: `.cbor`, `.cborseq` and the text encodings (`.b64u`, `.json`, ...) aren't
   checked; 64-bit PHP only. A `uint` above `PHP_INT_MAX`
   is held as its 64-bit pattern, a negative `int` (`sprintf('%u', $n)` prints it).
+- **Swift**: `.cbor`, `.cborseq` and the text encodings (`.b64u`, `.json`, ...) aren't
+  checked. No interop harness or reference application yet.
 - **Rust**: `ciborium` and `cbor4ii` runtime options are listed in the CLI but the backend only fully implements `minicbor`.
   A recursive type (`tree = { ? left: tree }`) holds a `Box` where it would contain itself, so with `--no-std`
   such a schema needs `alloc`. The runtime's own types live in modules of their own,
@@ -855,6 +861,7 @@ cddlc/
 │   ├── backend-java/
 │   ├── backend-lua/
 │   ├── backend-php/
+│   ├── backend-swift/
 │   ├── backend-schema/        JSON Schema and Zod
 │   ├── backend-interop/       Cross-language interop vectors
 │   └── backend-buildtest/     Build validation harness

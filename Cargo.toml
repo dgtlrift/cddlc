@@ -15,6 +15,7 @@ members  = [
     "crates/backend-java",
     "crates/backend-lua",
     "crates/backend-php",
+    "crates/backend-swift",
     "crates/backend-schema",
     "crates/backend-interop",
     "crates/backend-buildtest",
@@ -36,6 +37,7 @@ default-members = [
     "crates/backend-java",
     "crates/backend-lua",
     "crates/backend-php",
+    "crates/backend-swift",
     "crates/backend-schema",
     "crates/backend-interop",
     "crates/backend-buildtest",
@@ -68,6 +70,7 @@ backend-java   = { path = "crates/backend-java", version = "1.4.1", package = "c
 backend-lua    = { path = "crates/backend-lua", version = "1.4.1", package = "cddlc-backend-lua" }
 backend-nodejs = { path = "crates/backend-nodejs", version = "1.4.1", package = "cddlc-backend-nodejs" }
 backend-php    = { path = "crates/backend-php", version = "1.4.1", package = "cddlc-backend-php" }
+backend-swift  = { path = "crates/backend-swift", version = "1.4.1", package = "cddlc-backend-swift" }
 backend-python = { path = "crates/backend-python", version = "1.4.1", package = "cddlc-backend-python" }
 backend-rust   = { path = "crates/backend-rust", version = "1.4.1", package = "cddlc-backend-rust" }
 backend-schema = { path = "crates/backend-schema", version = "1.4.1", package = "cddlc-backend-schema" }

@@ -3,7 +3,7 @@
 A compiler for [CDDL](https://www.rfc-editor.org/rfc/rfc8610) (RFC 8610), the schema
 language of CBOR protocols such as COSE, CWT, SUIT and WebDriver BiDi. From one schema it
 generates typed encoders, decoders and validators, with round-trip tests, for Rust, C, C++,
-C#, TypeScript, Python, Dart, Go, Java, Lua and PHP, in CBOR or JSON, plus JSON Schema and
+C#, TypeScript, Python, Dart, Go, Java, Lua, PHP and Swift, in CBOR or JSON, plus JSON Schema and
 Zod for a schema's JSON form.
 
 This crate is both the `cddlc` command and a library for using it from a program or a
