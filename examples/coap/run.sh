@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+# Runs the CoAP reference applications against each other, over every transport.
+#
+#   examples/coap/run.sh [options] [LANG...]
+#
+# Scenarios (-s, comma-separated; default all three):
+#   loopback  each app's server and client in one process (`<app> loopback`)
+#   local     each app's server, and each app's client in another process, on this machine
+#   remote    with CDDLC_TEST_HOSTS set: each app's server on each host, with this
+#             machine's clients; and each app's server here, with each host's clients
+#
+# Transports (-t, comma-separated; default all):
+#   clear text:  udp (coap://), tcp (coap+tcp://), sctp (coap+sctp://)
+#   cipher text: dtls (coaps://), tls (coaps+tcp://), dtls-sctp (coaps+sctp://)
+# The secure ones authenticate both ends with certificates from one test CA
+# (pki/make-pki.sh): mutual DTLS and mutual TLS. An app that can't do a
+# transport says so, and the run reports it as SKIP.
+#
+# Options:
+#   -s LIST       scenarios
+#   -t LIST       transports
+#   -o DIR        where the run's logs, certificates and results go
+#                 (default target/coap-run/<time>-<pid>)
+#   --no-build    use the apps as already built
+#   LANG...       the apps to run (default: every app this script knows: java)
+#
+# Environment:
+#   CDDLC                  the cddlc the builds run (default: target/debug/cddlc,
+#                          built if missing, else cddlc on PATH)
+#   CDDLC_TEST_HOSTS       hosts for the remote scenario, as user@hostname, separated
+#                          by spaces or commas; unset or empty skips it
+#   CDDLC_TEST_REMOTE_DIR  where each host keeps a run's files (default ~/cddlc-dist-build);
+#                          a run uses <dir>/coap/<run> and removes it when done
+#   CDDLC_COAP_SSH         the ssh command (default ssh), e.g. to add -i KEY
+#
+# A host needs ssh without a password prompt (ssh -o BatchMode=yes user@host true),
+# each app's runtime (Java: java 17 or later), and the ports reachable both ways:
+# the servers listen on ports the system picks, so a firewall between the
+# machines must let UDP and TCP through between them.
+#
+# Certificates for the remote scenario: this machine makes the run's CA and
+# keeps its key. Each host gets its own key and certificate, for the name and
+# address this machine reaches it at, and the CA's certificate; this machine's
+# certificate names the address each host sees it at. Nothing else is shared,
+# and everything is removed from the host at the end of the run.
+#
+# Exit status: 0 when nothing failed (a SKIP isn't a failure), 1 otherwise.
+set -uo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+all_langs=(java)
+
+scenarios="loopback,local,remote"
+transports="udp,tcp,sctp,dtls,tls,dtls-sctp"
+out=""
+build=1
+langs=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -s) scenarios="$2"; shift 2 ;;
+        -t) transports="$2"; shift 2 ;;
+        -o) out="$2"; shift 2 ;;
+        --no-build) build=0; shift ;;
+        -h|--help) sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -*) echo "run.sh: unknown option $1" >&2; exit 2 ;;
+        *) langs+=("$1"); shift ;;
+    esac
+done
+[[ ${#langs[@]} -gt 0 ]] || langs=("${all_langs[@]}")
+run="$(date +%Y%m%d-%H%M%S)-$$"
+out="${out:-$repo/target/coap-run/$run}"
+mkdir -p "$out/logs"
+results="$out/results.tsv"
+: >"$results"
+ssh_cmd=(${CDDLC_COAP_SSH:-ssh} -o BatchMode=yes -o ConnectTimeout=10)
+has() { [[ ",$1," == *",$2,"* ]]; }
+say() { echo "coap: $*"; }
+
+# ── The apps ──────────────────────────────────────────────────────────────────
+# Each app has: needs_<lang> (prints what's missing), build_<lang>, app_<lang>
+# (sets APP to the command that runs it here), bundle_<lang> (the files a host
+# needs) and remote_<lang> (the command that runs the bundle there, from the
+# bundle's directory).
+
+needs_java() {
+    command -v java >/dev/null || echo "java (a JDK 17 or later)"
+    command -v mvn >/dev/null || echo "mvn (Maven)"
+}
+build_java() { (cd "$here/java" && mvn -q -B package -Dcddlc="$CDDLC"); }
+app_java() { APP=(java -jar "$here/java/target/coap-device.jar"); }
+bundle_java() { echo "$here/java/target/coap-device.jar"; }
+remote_java() { echo "java -jar coap-device.jar"; }
+remote_needs_java() { echo "command -v java >/dev/null || echo 'java (17 or later)'"; }
+
+# ── Results ───────────────────────────────────────────────────────────────────
+# results.tsv: scenario, server, client, transport, PASS/FAIL/SKIP, detail.
+
+# Reads an app's PASS/FAIL/SKIP lines on stdin; one row per transport.
+record() {
+    local scenario="$1" server="$2" client="$3" log="$4"
+    awk -v sc="$scenario" -v sv="$server" -v cl="$client" '
+        /^(PASS|FAIL) / {
+            split($0, w, " "); t = w[2]
+            if (!(t in st)) { order[++n] = t; st[t] = "PASS"; steps[t] = 0 }
+            steps[t]++
+            if (w[1] == "FAIL" && st[t] == "PASS") { st[t] = "FAIL"; sub(/^FAIL [^ ]+ /, ""); why[t] = $0 }
+        }
+        /^SKIP / {
+            t = $2; sub(/:$/, "", t)
+            if (!(t in st)) order[++n] = t
+            st[t] = "SKIP"; why[t] = $0; sub(/^SKIP [^ ]+ /, "", why[t])
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                t = order[i]
+                d = st[t] == "PASS" ? steps[t] " steps" : why[t]
+                printf "%s\t%s\t%s\t%s\t%s\t%s\n", sc, sv, cl, t, st[t], d
+            }
+        }' "$log" >>"$results"
+}
+
+# A row for something that didn't run at all.
+row() { printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >>"$results"; }
+
+# ── Servers ───────────────────────────────────────────────────────────────────
+# A server runs with its stdin on a FIFO: closing it stops the server, here or
+# on a host through ssh. It prints LISTEN <uri> lines, then READY.
+
+declare -A srv_pid srv_fd
+start_server() { # id log cmd...
+    local id="$1" log="$2"; shift 2
+    local fifo="$out/$id.stdin"
+    rm -f "$fifo"; mkfifo "$fifo"
+    "$@" <"$fifo" >"$log" 2>&1 &
+    srv_pid[$id]=$!
+    exec {fd}>"$fifo"
+    srv_fd[$id]=$fd
+    local i
+    for ((i = 0; i < 600; i++)); do
+        grep -q '^READY' "$log" 2>/dev/null && return 0
+        kill -0 "${srv_pid[$id]}" 2>/dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
+
+stop_server() { # id
+    local id="$1" fd="${srv_fd[$1]:-}" pid="${srv_pid[$1]:-}" i
+    [[ -n "$fd" ]] && exec {fd}>&-
+    if [[ -n "$pid" ]]; then
+        for ((i = 0; i < 100; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    fi
+    rm -f "$out/$id.stdin"
+    unset 'srv_pid[$1]' 'srv_fd[$1]'
+}
+
+cleanup() {
+    local id
+    for id in "${!srv_pid[@]}"; do stop_server "$id"; done
+}
+trap cleanup EXIT
+
+# Runs a client's scenario against each LISTEN uri in a server's log.
+clients_against() { # scenario server-label server-log client-label client-cmd...
+    local scenario="$1" sv="$2" slog="$3" cl="$4"; shift 4
+    local uri t log
+    while read -r _ uri; do
+        t="$(transport_of "$uri")"
+        log="$out/logs/$scenario-$sv-$cl-$t.log"
+        timeout 300 "$@" scenario --uri "$uri" >"$log" 2>&1
+        if ! grep -qE '^(PASS|FAIL|SKIP) ' "$log"; then
+            row "$scenario" "$sv" "$cl" "$t" FAIL "no result (see $log)"
+        else
+            record "$scenario" "$sv" "$cl" "$log"
+        fi
+    done < <(grep '^LISTEN ' "$slog")
+    # The transports the server skipped.
+    while read -r _ t why; do
+        row "$scenario" "$sv" "$cl" "${t%:}" SKIP "server: $why"
+    done < <(grep '^SKIP ' "$slog")
+}
+
+# Mutual authentication: a client whose certificate the server's CA didn't
+# issue gets no answer over each secure transport.
+untrusted_against() { # scenario server-label server-log client-label client-cmd...
+    local scenario="$1" sv="$2" slog="$3" cl="$4"; shift 4
+    local uri t log
+    while read -r _ uri; do
+        t="$(transport_of "$uri")"
+        [[ "$uri" == coaps* ]] || continue
+        log="$out/logs/$scenario-$sv-$cl-$t-untrusted.log"
+        timeout 120 "$@" client --uri "$uri" --timeout-ms 5000 get-config >"$log" 2>&1
+        if grep -q '^2\.05' "$log"; then
+            row "$scenario" "$sv" "$cl" "$t" FAIL "accepted a client certificate from another CA (see $log)"
+        else
+            row "$scenario" "$sv" "$cl" "$t" PASS "rejected a client certificate from another CA"
+        fi
+    done < <(grep '^LISTEN ' "$slog")
+}
+
+transport_of() {
+    case "${1%%://*}" in
+        coap) echo udp ;; coap+tcp) echo tcp ;; coap+sctp) echo sctp ;;
+        coaps) echo dtls ;; coaps+tcp) echo tls ;; coaps+sctp) echo dtls-sctp ;;
+        *) echo "${1%%://*}" ;;
+    esac
+}
+
+# ── Build ─────────────────────────────────────────────────────────────────────
+
+if [[ -z "${CDDLC:-}" ]]; then
+    if [[ -x "$repo/target/debug/cddlc" ]]; then
+        CDDLC="$repo/target/debug/cddlc"
+    elif command -v cddlc >/dev/null; then
+        CDDLC="$(command -v cddlc)"
+    else
+        say "building cddlc"
+        (cd "$repo" && cargo build -q -p cddlc) || { say "can't build cddlc"; exit 1; }
+        CDDLC="$repo/target/debug/cddlc"
+    fi
+fi
+export CDDLC
+
+ready=()
+for l in "${langs[@]}"; do
+    if ! declare -F "build_$l" >/dev/null; then
+        say "$l: no CoAP app (have: ${all_langs[*]})"
+        exit 2
+    fi
+    missing="$("needs_$l")"
+    if [[ -n "$missing" ]]; then
+        say "$l: skipped, missing: $(echo "$missing" | paste -sd, -)"
+        row all "$l" "$l" all SKIP "missing $(echo "$missing" | paste -sd, -)"
+        continue
+    fi
+    if [[ $build == 1 ]]; then
+        say "$l: building"
+        if ! "build_$l" >"$out/logs/build-$l.log" 2>&1; then
+            say "$l: build failed (see $out/logs/build-$l.log)"
+            row all "$l" "$l" all FAIL "build failed (see $out/logs/build-$l.log)"
+            continue
+        fi
+    fi
+    ready+=("$l")
+done
+
+# ── Certificates ──────────────────────────────────────────────────────────────
+
+pki="$out/pki"
+"$here/pki/make-pki.sh" "$pki" ca || { say "can't make the CA (openssl?)"; exit 1; }
+"$here/pki/make-pki.sh" "$pki" node localhost 127.0.0.1 ::1
+# A client the servers must turn away: it trusts the run's CA, but its own
+# certificate comes from another one.
+"$here/pki/make-pki.sh" "$out/pki-rogue" ca
+"$here/pki/make-pki.sh" "$out/pki-rogue" node localhost 127.0.0.1 ::1
+mkdir -p "$out/pki-untrusted"
+cp "$pki/ca.crt" "$out/pki-untrusted/"
+cp "$out/pki-rogue/localhost.pem" "$out/pki-untrusted/"
+
+# ── Scenario 1: loopback ──────────────────────────────────────────────────────
+
+if has "$scenarios" loopback; then
+    for l in "${ready[@]}"; do
+        say "loopback: $l"
+        log="$out/logs/loopback-$l.log"
+        "app_$l"
+        timeout 600 "${APP[@]}" loopback --transports "$transports" --pki "$pki" --node localhost >"$log" 2>&1
+        if grep -qE '^(PASS|FAIL|SKIP) ' "$log"; then
+            record loopback "$l" "$l" "$log"
+        else
+            row loopback "$l" "$l" all FAIL "no result (see $log)"
+        fi
+    done
+fi
+
+# ── Scenario 2: another process on this machine ───────────────────────────────
+
+if has "$scenarios" local; then
+    for s in "${ready[@]}"; do
+        id="local-$s"
+        slog="$out/logs/$id-server.log"
+        "app_$s"
+        if ! start_server "$id" "$slog" "${APP[@]}" server --port 0 --transports "$transports" --pki "$pki" --node localhost; then
+            say "local: $s's server didn't start (see $slog)"
+            row local "$s" - all FAIL "server didn't start (see $slog)"
+            stop_server "$id"
+            continue
+        fi
+        for c in "${ready[@]}"; do
+            say "local: $s server, $c client"
+            "app_$c"
+            clients_against local "$s" "$slog" "$c" "${APP[@]}" --pki "$pki" --node localhost
+            untrusted_against local "$s" "$slog" "$c" "${APP[@]}" --pki "$out/pki-untrusted" --node localhost
+        done
+        stop_server "$id"
+    done
+fi
+
+# ── Scenario 3: other machines ────────────────────────────────────────────────
+
+read -r -a hosts <<<"$(echo "${CDDLC_TEST_HOSTS:-}" | tr ',' ' ')"
+if has "$scenarios" remote && [[ ${#hosts[@]} -eq 0 ]]; then
+    say "remote: skipped (CDDLC_TEST_HOSTS isn't set)"
+elif has "$scenarios" remote; then
+    remote_root="${CDDLC_TEST_REMOTE_DIR:-~/cddlc-dist-build}"
+    # The host's shell expands a leading ~.
+    rdir="$remote_root/coap/$run"
+    for h in "${hosts[@]}"; do
+        hid="$(echo "$h" | tr -c 'A-Za-z0-9._-' '_')"
+        hlog="$out/logs/remote-$hid.log"
+        say "remote: $h"
+        # Who each end is to the other: SSH_CONNECTION is "client-ip port server-ip port".
+        if ! conn="$("${ssh_cmd[@]}" "$h" 'echo $SSH_CONNECTION' 2>>"$hlog")" || [[ -z "$conn" ]]; then
+            say "remote: $h: can't log in without a password (ssh -o BatchMode=yes $h true; see $hlog)"
+            row remote "@$h" - all SKIP "can't log in with ssh BatchMode"
+            continue
+        fi
+        read -r here_ip _ there_ip _ <<<"$conn"
+        hostname_part="${h#*@}"
+        here_name="here-$hid" there_name="host-$hid"
+        "$here/pki/make-pki.sh" "$pki" node "$here_name" localhost 127.0.0.1 "$here_ip" "$(hostname)"
+        "$here/pki/make-pki.sh" "$pki" node "$there_name" "$hostname_part" "$there_ip"
+
+        # What the host gets: each app's bundle, its own key and certificate, and the CA's certificate.
+        stage="$out/stage-$hid"
+        mkdir -p "$stage/pki"
+        cp "$pki/ca.crt" "$pki/$there_name.key" "$pki/$there_name.crt" "$pki/$there_name.pem" "$stage/pki/"
+        remote_ready=()
+        for l in "${ready[@]}"; do
+            mkdir -p "$stage/$l"
+            cp $("bundle_$l") "$stage/$l/"
+            missing="$("${ssh_cmd[@]}" "$h" "$(remote_needs_$l)" 2>>"$hlog")"
+            if [[ -n "$missing" ]]; then
+                say "remote: $h: $l skipped, missing $missing"
+                row remote "$l@${h#*@}" "$l" all SKIP "host is missing $missing"
+            else
+                remote_ready+=("$l")
+            fi
+        done
+        if ! tar -C "$stage" -cf - . | "${ssh_cmd[@]}" "$h" "mkdir -p $rdir && tar -C $rdir -xf -" >>"$hlog" 2>&1; then
+            say "remote: $h: can't copy the apps (see $hlog)"
+            row remote "@$h" - all FAIL "can't copy the apps (see $hlog)"
+            continue
+        fi
+
+        for l in "${remote_ready[@]}"; do
+            # The host's server, with this machine's clients.
+            id="remote-$hid-$l"
+            slog="$out/logs/$id-server.log"
+            if start_server "$id" "$slog" "${ssh_cmd[@]}" "$h" \
+                "cd $rdir/$l && exec $(remote_$l) server --host $there_ip --port 0 --transports $transports --pki ../pki --node $there_name"; then
+                for c in "${ready[@]}"; do
+                    say "remote: $l server on $h, $c client here"
+                    "app_$c"
+                    clients_against remote "$l@${h#*@}" "$slog" "$c" "${APP[@]}" --pki "$pki" --node "$here_name"
+                done
+            else
+                say "remote: $h: $l's server didn't start (see $slog)"
+                row remote "$l@${h#*@}" - all FAIL "server didn't start (see $slog)"
+            fi
+            stop_server "$id"
+        done
+
+        for s in "${ready[@]}"; do
+            # This machine's server, with the host's clients.
+            id="remote-here-$hid-$s"
+            slog="$out/logs/$id-server.log"
+            "app_$s"
+            if ! start_server "$id" "$slog" "${APP[@]}" server --host "$here_ip" --port 0 \
+                --transports "$transports" --pki "$pki" --node "$here_name"; then
+                say "remote: $s's server here didn't start (see $slog)"
+                row remote "$s" - all FAIL "server didn't start (see $slog)"
+                stop_server "$id"
+                continue
+            fi
+            for c in "${remote_ready[@]}"; do
+                say "remote: $s server here, $c client on $h"
+                clients_against remote "$s" "$slog" "$c@${h#*@}" "${ssh_cmd[@]}" "$h" \
+                    "cd $rdir/$c && exec $(remote_$c) --pki ../pki --node $there_name"
+            done
+            stop_server "$id"
+        done
+
+        # Only this run's directory, which this run made.
+        "${ssh_cmd[@]}" "$h" "case $rdir in */coap/$run) rm -rf $rdir ;; esac" >>"$hlog" 2>&1
+    done
+fi
+
+# ── Report ────────────────────────────────────────────────────────────────────
+
+{
+    printf '%-9s %-22s %-22s %-10s %-5s %s\n' SCENARIO SERVER CLIENT TRANSPORT "" DETAIL
+    while IFS=$'\t' read -r sc sv cl t st d; do
+        printf '%-9s %-22s %-22s %-10s %-5s %s\n' "$sc" "$sv" "$cl" "$t" "$st" "$d"
+    done <"$results"
+    echo
+    for st in PASS FAIL SKIP; do
+        printf '%s %d  ' "$st" "$(awk -F'\t' -v s="$st" '$5 == s' "$results" | wc -l)"
+    done
+    echo
+} | tee "$out/summary.txt"
+say "results: $out/summary.txt"
+! awk -F'\t' '$5 == "FAIL" { f = 1 } END { exit !f }' "$results"

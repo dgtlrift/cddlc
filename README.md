@@ -153,6 +153,11 @@ standard module or a package the code imports (`re.cddl`, `json.cddl`, `cbor2.cd
 [`examples/swift-ios`](examples/swift-ios) is an iOS app built on the Swift package, to start
 your own from.
 
+[`examples/coap`](examples/coap) has CoAP reference applications: a device service and client
+per language (Java first) exchanging SenML and a configuration map over UDP, TCP, DTLS and TLS,
+with mutual authentication. `examples/coap/run.sh` runs them in one process, between processes,
+and with other machines (`CDDLC_TEST_HOSTS`).
+
 ### JSON Schema and Zod
 
 `--lang json-schema` and `--lang zod` describe a schema's JSON form, for the tools that work with
@@ -869,6 +874,7 @@ cddlc/
 │   ├── backend-interop/       Cross-language interop vectors
 │   └── backend-buildtest/     Build validation harness
 ├── examples/
+│   ├── coap/                  CoAP reference applications, per language, and their runner
 │   └── swift-ios/             SwiftUI app using a generated Swift package (iOS)
 ├── docs/
 │   ├── interop-testing.md     Interop vectors and harnesses, per language

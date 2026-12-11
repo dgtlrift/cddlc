@@ -1,0 +1,129 @@
+package example.coap;
+
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.util.Locale;
+
+import javax.net.ssl.SSLContext;
+
+import org.eclipse.californium.core.network.CoapEndpoint;
+import org.eclipse.californium.elements.Connector;
+import org.eclipse.californium.elements.UDPConnector;
+import org.eclipse.californium.elements.config.CertificateAuthenticationMode;
+import org.eclipse.californium.elements.config.Configuration;
+import org.eclipse.californium.elements.config.TcpConfig;
+import org.eclipse.californium.elements.tcp.netty.TcpClientConnector;
+import org.eclipse.californium.elements.tcp.netty.TcpServerConnector;
+import org.eclipse.californium.elements.tcp.netty.TlsClientConnector;
+import org.eclipse.californium.elements.tcp.netty.TlsServerConnector;
+import org.eclipse.californium.scandium.DTLSConnector;
+import org.eclipse.californium.scandium.config.DtlsConfig;
+import org.eclipse.californium.scandium.config.DtlsConfig.DtlsRole;
+import org.eclipse.californium.scandium.config.DtlsConnectorConfig;
+import org.eclipse.californium.scandium.dtls.CertificateType;
+import org.eclipse.californium.scandium.dtls.x509.SingleCertificateProvider;
+import org.eclipse.californium.scandium.dtls.x509.StaticNewAdvancedCertificateVerifier;
+
+/**
+ * The contract's transports, each with its URI scheme, and how Californium
+ * makes a server or client endpoint for it.
+ *
+ * <p>The secure transports authenticate both ends with X.509 certificates from
+ * one CA (mutual TLS / DTLS): the server asks for the client's certificate and
+ * the client checks the server's against the host in the URI.
+ */
+public enum Transport {
+    UDP("udp", "coap", false, 0, null),
+    TCP("tcp", "coap+tcp", false, 0, null),
+    SCTP("sctp", "coap+sctp", false, 0, "Californium has no SCTP connector"),
+    DTLS("dtls", "coaps", true, 1, null),
+    TLS("tls", "coaps+tcp", true, 1, null),
+    DTLS_SCTP("dtls-sctp", "coaps+sctp", true, 1,
+            "Californium has no SCTP connector, so no DTLS over SCTP (RFC 6083)");
+
+    /** The name on the command line and in reports. */
+    public final String id;
+    /** The URI scheme (RFC 7252, RFC 8323; the SCTP ones are this contract's). */
+    public final String scheme;
+    /** Needs certificates. */
+    public final boolean secure;
+    /** Added to the base port: 5683 for coap, 5684 for coaps. */
+    public final int portOffset;
+    /** Why this build can't do it, or null when it can. */
+    public final String unsupported;
+
+    Transport(String id, String scheme, boolean secure, int portOffset, String unsupported) {
+        this.id = id;
+        this.scheme = scheme;
+        this.secure = secure;
+        this.portOffset = portOffset;
+        this.unsupported = unsupported;
+    }
+
+    public static Transport byId(String id) {
+        for (Transport t : values()) {
+            if (t.id.equals(id.toLowerCase(Locale.ROOT))) return t;
+        }
+        throw new IllegalArgumentException("unknown transport '" + id + "' (udp, tcp, sctp, dtls, tls, dtls-sctp)");
+    }
+
+    public static Transport byScheme(URI uri) {
+        for (Transport t : values()) {
+            if (t.scheme.equals(uri.getScheme())) return t;
+        }
+        throw new IllegalArgumentException("unknown URI scheme in " + uri
+                + " (coap, coap+tcp, coap+sctp, coaps, coaps+tcp, coaps+sctp)");
+    }
+
+    /** A server endpoint listening on {@code address}. */
+    public CoapEndpoint serverEndpoint(InetSocketAddress address, Pki pki) throws Exception {
+        Configuration config = Configs.standard();
+        Connector connector = switch (this) {
+            case UDP -> new UDPConnector(address, config);
+            case TCP -> new TcpServerConnector(address, config);
+            case DTLS -> {
+                config.set(DtlsConfig.DTLS_ROLE, DtlsRole.SERVER_ONLY);
+                config.set(DtlsConfig.DTLS_CLIENT_AUTHENTICATION_MODE, CertificateAuthenticationMode.NEEDED);
+                yield dtls(config, address, Pki.require(pki, this));
+            }
+            case TLS -> {
+                config.set(TcpConfig.TLS_CLIENT_AUTHENTICATION_MODE, CertificateAuthenticationMode.NEEDED);
+                yield new TlsServerConnector(Pki.require(pki, this).sslContext(), address, config);
+            }
+            default -> throw new UnsupportedOperationException(unsupported);
+        };
+        return CoapEndpoint.builder().setConnector(connector).setConfiguration(config).build();
+    }
+
+    /** A client endpoint, on an ephemeral port. */
+    public CoapEndpoint clientEndpoint(Pki pki) throws Exception {
+        Configuration config = Configs.standard();
+        InetSocketAddress any = new InetSocketAddress(0);
+        Connector connector = switch (this) {
+            case UDP -> new UDPConnector(any, config);
+            case TCP -> new TcpClientConnector(config);
+            case DTLS -> {
+                config.set(DtlsConfig.DTLS_ROLE, DtlsRole.CLIENT_ONLY);
+                yield dtls(config, any, Pki.require(pki, this));
+            }
+            case TLS -> {
+                SSLContext ssl = Pki.require(pki, this).sslContext();
+                yield new TlsClientConnector(ssl, config);
+            }
+            default -> throw new UnsupportedOperationException(unsupported);
+        };
+        return CoapEndpoint.builder().setConnector(connector).setConfiguration(config).build();
+    }
+
+    private static DTLSConnector dtls(Configuration config, InetSocketAddress address, Pki pki) {
+        config.set(DtlsConfig.DTLS_CERTIFICATE_TYPES, java.util.List.of(CertificateType.X_509));
+        DtlsConnectorConfig dtls = DtlsConnectorConfig.builder(config)
+                .setAddress(address)
+                .setCertificateIdentityProvider(
+                        new SingleCertificateProvider(pki.privateKey(), pki.chain(), CertificateType.X_509))
+                .setAdvancedCertificateVerifier(
+                        StaticNewAdvancedCertificateVerifier.builder().setTrustedCertificates(pki.trusted()).build())
+                .build();
+        return new DTLSConnector(dtls);
+    }
+}

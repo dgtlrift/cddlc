@@ -1,0 +1,102 @@
+# CoAP reference application: Java
+
+A CoAP device service and client on [Eclipse Californium](https://eclipse.dev/californium/)
+3.14, with the types and CBOR codec cddlc generates from
+[`../schema/coap-device.cddl`](../schema/coap-device.cddl). It follows the
+[shared contract](../README.md): any other language's client works with its
+server, and its client with theirs.
+
+## Build and run
+
+Java 17 or later, Maven, and cddlc:
+
+```bash
+cd examples/coap/java
+mvn package                                  # cddlc on PATH
+mvn package -Dcddlc=../../../target/debug/cddlc
+
+java -jar target/coap-device.jar transports  # udp yes, tcp yes, sctp no ..., dtls yes, tls yes, dtls-sctp no ...
+
+../pki/make-pki.sh /tmp/pki ca
+../pki/make-pki.sh /tmp/pki node localhost 127.0.0.1
+java -jar target/coap-device.jar loopback --pki /tmp/pki
+
+java -jar target/coap-device.jar server --pki /tmp/pki          # coap :5683, coap+tcp :5683, coaps :5684, coaps+tcp :5684
+java -jar target/coap-device.jar client --uri coaps+tcp://localhost:5684 --pki /tmp/pki get-config
+java -jar target/coap-device.jar scenario --uri coap://other-host:5683
+```
+
+`target/coap-device.jar` holds everything, the fixtures included, so it runs
+on any machine with Java.
+
+## How the generated code comes in
+
+[`pom.xml`](pom.xml) runs cddlc in `generate-sources`, and adds what it writes
+as a source root:
+
+```bash
+cddlc generate ../schema/coap-device.cddl --lang java --namespace example.coap.model \
+    --output target/generated-sources/cddlc
+```
+
+That's package `example.coap.model`: `SenmlPack`, `SenmlRecord`,
+`DeviceConfig`, `DeviceConfigMode`, and `Cddl` (the codec). Nothing generated
+is checked in; change the schema and rebuild. The CBOR codec needs no
+library.
+
+Two things about the generated types (see [`Senml.java`](src/main/java/example/coap/Senml.java)):
+
+- **Integer labels** name the member after the number: `field0` is `n` (0),
+  `fieldMinus2` is `bn` (-2), `field2` is `v` (2).
+- **`senml-record`'s optional value choice** becomes one record type per
+  alternative: `SenmlRecord.Alt1` (no value) to `Alt5` (`vd`).
+  `Senml.temperature(name, celsius, time)` shows building one.
+
+## Handlers: CoAP to the codec
+
+[`DeviceServer.java`](src/main/java/example/coap/DeviceServer.java):
+
+| Request | Handling |
+|---|---|
+| GET | `acceptable()` checks Accept (4.06), then `config.encode()` / `pack.encode()` with Content-Format 60 / 112 |
+| PUT / POST | `supported()` checks Content-Format (4.15), then `DeviceConfig.decode(payload)` / `SenmlPack.decode(payload)` |
+| A decode error | `decode()` throws `IllegalArgumentException` (a `Cddl.DecodeError` saying where and why) for bytes that don't decode *and* for a value that breaks a constraint (`interval .le 3600`); `badRequest()` answers 4.00 with its message |
+
+The server stores the decoded value, not the bytes, and encodes it again for
+each GET: what a client reads back went through the generated codec both
+ways.
+
+**Observe:** `/3303/0` is observable (`setObservable(true)`), and each change
+calls `changed()`, which Californium turns into a notification for every
+observer. `Readings.tick()` is the simulated sensor: a real device reads its
+sensor there, or wherever a new value arrives, stores it with `replace()` and
+calls `changed()`.
+
+## Transports
+
+[`Transport.java`](src/main/java/example/coap/Transport.java) makes a
+Californium endpoint for each:
+
+| Transport | Server | Client |
+|---|---|---|
+| `udp` (`coap://`) | `UDPConnector` | `UDPConnector` on port 0 |
+| `tcp` (`coap+tcp://`) | `TcpServerConnector` | `TcpClientConnector` |
+| `dtls` (`coaps://`) | Scandium `DTLSConnector`, `DTLS_CLIENT_AUTHENTICATION_MODE = NEEDED` | `DTLSConnector`, `CLIENT_ONLY` |
+| `tls` (`coaps+tcp://`) | `TlsServerConnector`, `TLS_CLIENT_AUTHENTICATION_MODE = NEEDED` | `TlsClientConnector` |
+| `sctp`, `dtls-sctp` | Californium has no SCTP connector: SKIP | |
+
+Both ends present an X.509 certificate from `--pki DIR`
+([`Pki.java`](src/main/java/example/coap/Pki.java) reads the PEM files with
+Californium's `SslContextUtil`), and both check the other's against the CA.
+The client also checks the server's certificate names the host in the URI.
+
+## Talking to another language
+
+```bash
+java -jar target/coap-device.jar server --host 192.0.2.10 --pki DIR --node myhost
+<other-app> scenario --uri coaps://192.0.2.10:5684 --pki DIR --node theirhost
+```
+
+`--host` is the address to listen on, and the certificate `myhost.pem` has to
+name the address or name the client uses. Or let [`../run.sh`](../run.sh) run
+every pair, certificates included.
