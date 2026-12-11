@@ -208,4 +208,4 @@ jobs:
         cache: false
     - name: CoAP reference applications
       if: matrix.lang == 'java'
-      run: examples/coap/run.sh -s loopback,local java python go c
+      run: examples/coap/run.sh -s loopback,local java python go c rust

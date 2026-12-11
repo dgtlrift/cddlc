@@ -1,0 +1,286 @@
+//! The Rust CoAP reference application. See README.md, and the contract in
+//! ../README.md.
+
+mod client;
+mod model;
+mod scenario;
+mod server;
+mod transports;
+
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
+
+use client::{Client, Reply};
+use scenario::Scenario;
+use transports::{Pki, Transport, TRANSPORTS};
+
+const USAGE: &str = "usage:
+  coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]
+  coap-device client     --uri URI [--pki DIR] [--node NAME] COMMAND
+      get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
+  coap-device scenario   --uri URI [--pki DIR] [--node NAME]
+  coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
+  coap-device transports
+
+LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
+(default: all). URI schemes: coap (UDP), coap+tcp, coap+sctp, coaps (DTLS),
+coaps+tcp (TLS), coaps+sctp, coaps+sctp-group.
+--pki DIR holds DIR/NAME.key, DIR/NAME.crt and DIR/ca.crt (pki/make-pki.sh);
+NAME defaults to localhost. --port P: coap on P, coaps on P+1 (default 5683;
+0 picks free ports).
+";
+
+/// The options every command takes, before or after the command.
+struct Args {
+    command: Option<String>,
+    host: String,
+    port: u16,
+    transports: String,
+    pki: Option<Pki>,
+    uri: Option<String>,
+    count: usize,
+    tick_ms: u64,
+    timeout: Duration,
+    detach: bool,
+    rest: Vec<String>,
+}
+
+fn parse(argv: Vec<String>) -> Result<Args, String> {
+    let mut a = Args {
+        command: None,
+        host: "127.0.0.1".into(),
+        port: 5683,
+        transports: TRANSPORTS
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>()
+            .join(","),
+        pki: None,
+        uri: None,
+        count: 3,
+        tick_ms: 0,
+        timeout: Duration::from_secs(10),
+        detach: false,
+        rest: vec![],
+    };
+    let (mut pki_dir, mut node) = (None, "localhost".to_string());
+    let mut it = argv.into_iter();
+    while let Some(s) = it.next() {
+        let mut val = || it.next().ok_or_else(|| format!("{s} needs a value"));
+        let num = |v: String| v.parse::<u64>().map_err(|e| format!("{v}: {e}"));
+        match s.as_str() {
+            "--host" => a.host = val()?,
+            "--port" => a.port = num(val()?)? as u16,
+            "--transports" => a.transports = val()?,
+            "--pki" => pki_dir = Some(val()?),
+            "--node" => node = val()?,
+            "--uri" => a.uri = Some(val()?),
+            "--count" => a.count = num(val()?)? as usize,
+            "--tick-ms" => a.tick_ms = num(val()?)?,
+            "--timeout-ms" => a.timeout = Duration::from_millis(num(val()?)?),
+            "--detach" => a.detach = true,
+            _ if a.command.is_none() => a.command = Some(s),
+            _ => a.rest.push(s),
+        }
+    }
+    a.pki = Pki::load(pki_dir.as_deref(), &node)?;
+    Ok(a)
+}
+
+fn usage(why: &str) -> ExitCode {
+    if !why.is_empty() {
+        eprintln!("coap-device: {why}");
+    }
+    eprint!("{USAGE}");
+    ExitCode::from(2)
+}
+
+fn skip_reason(t: &Transport, pki: Option<&Pki>) -> Option<&'static str> {
+    t.unsupported.or(if t.secure && pki.is_none() {
+        Some("no certificates (--pki DIR)")
+    } else {
+        None
+    })
+}
+
+fn transport_list(a: &Args) -> Result<Vec<Transport>, String> {
+    a.transports
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| transports::by_id(s.trim()))
+        .collect()
+}
+
+/// Prints LISTEN <uri> for each transport, then READY, and serves until stdin
+/// closes or the process is stopped.
+async fn server(a: &Args) -> Result<ExitCode, String> {
+    let mut serve = vec![];
+    for t in transport_list(a)? {
+        match skip_reason(&t, a.pki.as_ref()) {
+            Some(why) => println!("SKIP {}: {why}", t.id),
+            None => serve.push(t),
+        }
+    }
+    let device = Arc::new(Mutex::new(server::Device::new()));
+    for u in server::start(device, &a.host, a.port, &serve, a.pki.as_ref(), a.tick_ms).await? {
+        println!("LISTEN {u}");
+    }
+    println!("READY");
+    let stdin = async {
+        let mut sink = vec![0u8; 256];
+        let mut input = tokio::io::stdin();
+        while matches!(input.read(&mut sink).await, Ok(n) if n > 0) {}
+    };
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| e.to_string())?;
+    if a.detach {
+        tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+    } else {
+        tokio::select! { _ = stdin => {}, _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A response's code, then its payload decoded with the generated types.
+fn show(r: &Reply) {
+    println!("{}", r.code);
+    if r.payload.is_empty() {
+        return;
+    }
+    match r.format {
+        Some(server::SENML_CBOR) => match model::decode::<model::SenmlPack>(&r.payload) {
+            Ok(p) => println!("{p:?}"),
+            Err(e) => println!("{e}"),
+        },
+        Some(server::CBOR) => match model::decode::<model::DeviceConfig>(&r.payload) {
+            Ok(c) => println!("{c:?}"),
+            Err(e) => println!("{e}"),
+        },
+        _ => println!("{}", r.text()),
+    }
+}
+
+async fn client(a: &Args) -> Result<ExitCode, String> {
+    let (Some(uri), Some(cmd)) = (&a.uri, a.rest.first()) else {
+        return Ok(usage("client needs --uri and a command"));
+    };
+    let c = Client::open(uri, a.pki.as_ref(), a.timeout).await?;
+    let r = match cmd.as_str() {
+        "discover" => {
+            for l in c.discover().await {
+                println!("{l}");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        "observe" => {
+            for n in c
+                .observe("/3303/0", a.count, a.timeout * a.count as u32, || async {})
+                .await
+            {
+                show(&n);
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        "get-readings" => c.get("/3303/0", Some(server::SENML_CBOR)).await,
+        "get-config" => c.get("/config", Some(server::CBOR)).await,
+        "post-readings" => {
+            c.post("/3303/0", model::fixture("readings"), server::SENML_CBOR)
+                .await
+        }
+        "put-config" => {
+            let name = a.rest.get(1).map(String::as_str).unwrap_or("config-update");
+            c.put("/config", model::fixture(name), server::CBOR).await
+        }
+        _ => return Ok(usage(&format!("unknown client command '{cmd}'"))),
+    };
+    show(&r);
+    Ok(if r.code.starts_with("2.") {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+async fn scenario(a: &Args) -> Result<ExitCode, String> {
+    let Some(uri) = &a.uri else {
+        return Ok(usage("scenario needs --uri"));
+    };
+    let t = transports::by_scheme(uri)?;
+    if let Some(why) = skip_reason(&t, a.pki.as_ref()) {
+        println!("SKIP {}: {why}", t.id);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let c = match Client::open(uri, a.pki.as_ref(), a.timeout).await {
+        Ok(c) => c,
+        Err(why) => {
+            println!("FAIL {} discover: {why}", t.id);
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    Ok(if Scenario::new(&c, t.id).run().await {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Its own server, on free ports, and its own client, over each transport.
+async fn loopback(a: &Args) -> Result<ExitCode, String> {
+    let mut ok = true;
+    for t in transport_list(a)? {
+        if let Some(why) = skip_reason(&t, a.pki.as_ref()) {
+            println!("SKIP {}: {why}", t.id);
+            continue;
+        }
+        let device = Arc::new(Mutex::new(server::Device::new()));
+        let uris = server::start(device, "127.0.0.1", 0, &[t], a.pki.as_ref(), 0).await?;
+        match Client::open(&uris[0], a.pki.as_ref(), a.timeout).await {
+            Ok(c) => ok &= Scenario::new(&c, t.id).run().await,
+            Err(why) => {
+                println!("FAIL {} discover: {why}", t.id);
+                ok = false;
+            }
+        }
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        return usage("");
+    }
+    let a = match parse(argv) {
+        Ok(a) => a,
+        Err(e) => return usage(&e),
+    };
+    let r = match a.command.as_deref() {
+        Some("transports") => {
+            for t in TRANSPORTS {
+                match t.unsupported {
+                    None => println!("{} yes", t.id),
+                    Some(why) => println!("{} no {why}", t.id),
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("server") => server(&a).await,
+        Some("client") => client(&a).await,
+        Some("scenario") => scenario(&a).await,
+        Some("loopback") => loopback(&a).await,
+        Some(other) => return usage(&format!("unknown command '{other}'")),
+        None => return usage("no command"),
+    };
+    r.unwrap_or_else(|e| {
+        eprintln!("coap-device: {e}");
+        ExitCode::FAILURE
+    })
+}

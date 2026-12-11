@@ -1,0 +1,33 @@
+# The Rust CoAP reference application: coap-rs for the client, a small server
+# on coap-lite (coap-rs's message layer) and webrtc-dtls, and the types and
+# codec cddlc generates from ../schema/coap-device.cddl, in build.rs.
+[package]
+name = "coap-device"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: an example, not a member of cddlc's.
+[workspace]
+
+[features]
+# The generated module puts its decode errors, and Vec-based types, behind an
+# `alloc` feature (it also builds for no_std); the crate that includes it
+# declares one.
+default = ["alloc"]
+alloc = []
+
+[build-dependencies]
+# Outside this repository: cddlc = "1"
+cddlc = { path = "../../../crates/cddlc" }
+
+[dependencies]
+minicbor = { version = "2.3", features = ["derive", "alloc"] }
+coap = { version = "0.29", default-features = false, features = ["dtls"] }
+coap-lite = "0.13"
+tokio = { version = "1", features = ["full"] }
+webrtc-dtls = "0.8"
+webrtc-util = "0.8"
+rustls = { version = "0.21", features = ["dangerous_configuration"] }
+rustls-pemfile = "2"
+rcgen = "0.11"

@@ -1,0 +1,121 @@
+# CoAP reference application: Rust
+
+A CoAP device service and client, with the types and CBOR codec cddlc
+generates from [`../schema/coap-device.cddl`](../schema/coap-device.cddl) in
+`build.rs`. It follows the [shared contract](../README.md): any other
+language's client works with its server, and its client with theirs.
+
+- **Client:** [coap-rs](https://github.com/Covertness/coap-rs) 0.29 (`coap`).
+- **Server:** a small server on [coap-lite](https://github.com/martinjohndyer/coap-lite)
+  0.13, coap-rs's message layer. The README says why below.
+- **DTLS:** [webrtc-dtls](https://github.com/webrtc-rs/webrtc) 0.8.
+
+## Build and run
+
+You need Rust (cargo).
+
+```bash
+cd examples/coap/rust
+cargo build
+
+./target/debug/coap-device transports   # udp yes, tcp no ..., dtls yes, tls no ..., ...
+
+../pki/make-pki.sh /tmp/pki ca
+../pki/make-pki.sh /tmp/pki node localhost 127.0.0.1
+./target/debug/coap-device loopback --pki /tmp/pki
+
+./target/debug/coap-device server --pki /tmp/pki     # coap :5683, coaps :5684
+./target/debug/coap-device client --uri coaps://localhost:5684 --pki /tmp/pki get-config
+./target/debug/coap-device scenario --uri coap://other-host:5683
+```
+
+The fixtures are read from `../schema/fixtures`; set `COAP_FIXTURES=DIR` to
+read them from another directory.
+
+## How the generated code comes in
+
+[`build.rs`](build.rs) generates the module into `OUT_DIR` on each build, and
+again whenever the schema changes:
+
+```rust
+cddlc::Build::new().file("../schema/coap-device.cddl").generate().expect("cddlc");
+```
+
+[`src/model.rs`](src/model.rs) includes it:
+`include!(concat!(env!("OUT_DIR"), "/coap_device.rs"))`.
+
+- **Dependencies.** In this repository, [`Cargo.toml`](Cargo.toml) takes
+  `cddlc` by path, so the app uses this checkout's generator. Elsewhere, use
+  `cddlc = "1"`. The generated code needs `minicbor` with `derive` and
+  `alloc`.
+- **The `alloc` feature.** The generated module builds for `no_std` too. It
+  puts its decode errors and its `Vec`-based types behind
+  `#[cfg(feature = "alloc")]`, so the crate that includes it declares an
+  `alloc` feature and turns it on by default. Without that feature, `SenmlPack`
+  would be a `heapless::Vec` and the decode errors wouldn't exist.
+
+`model::decode::<T>(bytes)` decodes all of a payload. Its error is the
+decoder's message: where, what was expected, and what was found.
+`model::encode(&v)` encodes with minicbor.
+
+- **Member names.** Members are named after the labels' rules in the schema:
+  `base_name` is `bn` (-2), `name` is `n` (0), `value` is `v` (2).
+- **The value choice.** `senml-record`'s optional value choice becomes one
+  struct per alternative, and `SenmlRecord` says which: `SenmlRecord::Alt2`
+  has a numeric `value`.
+- **Numbers.** A `number` member gets an enum of its own:
+  `SenmlRecordAlt2Value::Float(23.5)`.
+
+## The server
+
+coap-rs has a server, but its Observe support doesn't fit the contract. It
+answers an observation itself, from the payload of the last PUT to that path,
+and puts no Content-Format on it. The contract changes the readings with a
+POST, and every response carries a Content-Format.
+
+So [`src/server.rs`](src/server.rs) is a small server on coap-lite, coap-rs's
+message layer.
+
+- **Requests.** `Device::handle` answers one request: a piggybacked ACK for a
+  confirmable request, a non-confirmable response for a non-confirmable one.
+  UDP and DTLS only carry the packets.
+- **Errors.** It returns 4.06 for an Accept it can't produce and 4.15 for a
+  wrong Content-Format. A payload that doesn't decode, or a value that breaks
+  a constraint (`interval .le 3600`), gets 4.00 with the decoder's message.
+- **Observe.**
+  - A GET with Observe 0 registers the observer's address and token, and a GET
+    with Observe 1 removes them. So does a Reset (RFC 7641 §3.6), or the end
+    of a DTLS connection.
+  - A POST sends each observer a non-confirmable notification with the next
+    sequence number.
+  - `Device::tick` is the simulated sensor (`--tick-ms N`, off by default).
+- **Stored state.** The server keeps the last payload each resource accepted.
+  Each GET decodes it into the generated types and encodes them again.
+
+The client is coap-rs's: `CoAPClient::send`, and `observe_with` for Observe.
+
+## Transports
+
+| Transport | |
+|---|---|
+| `udp` (`coap://`) | coap-rs's UDP client; a tokio `UdpSocket` for the server |
+| `dtls` (`coaps://`) | webrtc-dtls: coap-rs's DTLS client, and `webrtc_dtls::listener` for the server |
+| `tcp`, `tls` | SKIP: coap-rs has no CoAP over TCP (RFC 8323) |
+| `sctp`, `dtls-sctp`, `dtls-group-sctp` | SKIP: no SCTP transport |
+
+**Mutual DTLS:**
+- **Server:** it requires the client's certificate
+  (`ClientAuthType::RequireAndVerifyClientCert`, `client_cas` from `--pki`).
+  A client whose handshake fails, such as one with a certificate from another
+  CA, ends only its own connection: the listener keeps accepting.
+- **Client name check:** webrtc-dtls checks a server's certificate only
+  against a DNS name, and `coaps://127.0.0.1` has none, so its own check is
+  off. rustls's `WebPkiVerifier` does the check instead, from
+  `verify_peer_certificate`. It checks the chain against the CA, and the name
+  or IP address in subjectAltName.
+
+## On another machine
+
+`../run.sh` copies the binary built here to a remote host of the same OS and
+architecture. Building on the host would need cddlc's source, which
+`build.rs` uses by path.

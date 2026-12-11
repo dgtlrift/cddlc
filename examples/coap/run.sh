@@ -24,7 +24,7 @@
 #   -o DIR        where the run's logs, certificates and results go
 #                 (default target/coap-run/<time>-<pid>)
 #   --no-build    use the apps as already built
-#   LANG...       the apps to run (default: every app this script knows: java python go c)
+#   LANG...       the apps to run (default: every app this script knows: java python go c rust)
 #
 # Environment:
 #   CDDLC                  the cddlc the builds run (default: target/debug/cddlc,
@@ -51,7 +51,7 @@ set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-all_langs=(java python go c)
+all_langs=(java python go c rust)
 
 scenarios="loopback,local,remote"
 transports="udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"
@@ -144,6 +144,26 @@ stage_c() {
 remote_needs_c() { echo "$c_tools"; }
 remote_setup_c() { echo "./build.sh app"; }
 remote_c() { echo "env COAP_FIXTURES=fixtures build/coap-device"; }
+
+# Rust: coap-rs and webrtc-dtls; cddlc generates the types in build.rs. A host
+# gets the binary built here when it's the same platform (building there
+# would need cddlc's source, which build.rs uses).
+needs_rust() { command -v cargo >/dev/null || echo "cargo (Rust)"; }
+build_rust() { (cd "$here/rust" && cargo build -q); }
+app_rust() { APP=("$here/rust/target/debug/coap-device"); }
+stage_rust() {
+    local here_os here_arch
+    read -r here_os here_arch <<<"$(uname -s -m)"
+    if [[ "$(echo "$here_os" | tr 'A-Z' 'a-z')" != "$host_goos" || "$here_arch" != "$host_arch" ]]; then
+        echo "the Rust app is built for $here_os $here_arch; the host is $host_os $host_arch"
+        return 1
+    fi
+    cp "$here/rust/target/debug/coap-device" "$1/"
+    mkdir -p "$1/fixtures"
+    cp "$here"/schema/fixtures/*.cbor "$1/fixtures/"
+}
+remote_needs_rust() { echo "true"; }
+remote_rust() { echo "env COAP_FIXTURES=fixtures ./coap-device"; }
 
 # ── Results ───────────────────────────────────────────────────────────────────
 # results.tsv: scenario, server, client, transport, PASS/FAIL/SKIP, detail.
