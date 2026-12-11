@@ -12,6 +12,7 @@ languages, transports and machines.
 | Python | [`python/`](python/) | [aiocoap](https://aiocoap.readthedocs.io/) 0.4.17 (`pip install aiocoap`) | udp, tcp, tls |
 | Go | [`go/`](go/) | [go-coap](https://github.com/plgd-dev/go-coap) 3.9 and [pion/dtls](https://github.com/pion/dtls) 3.1 (`github.com/plgd-dev/go-coap/v3`) | udp, tcp, dtls, tls |
 | C | [`c/`](c/) | [libcoap](https://libcoap.net/) 4.3.5b with OpenSSL (built by `build.sh`; apt `libcoap3-dev`) | udp, tcp, dtls, tls |
+| Rust | [`rust/`](rust/) | [coap-rs](https://github.com/Covertness/coap-rs) 0.29 client, a coap-lite server, webrtc-dtls 0.8 | udp, dtls |
 
 The other languages follow (dgtlrift/cddlc#196 to #207); #195 records each
 one's library choice.
@@ -19,12 +20,13 @@ one's library choice.
 Every pair of these apps passes the scenario over every transport both
 support, on one machine and across two:
 
-| Server ↓ / client → | Java | Python | Go | C |
-|---|---|---|---|---|
-| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls |
-| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls |
-| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls |
-| **C** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls |
+| Server ↓ / client → | Java | Python | Go | C | Rust |
+|---|---|---|---|---|---|
+| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
+| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp |
+| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
+| **C** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
+| **Rust** | udp, dtls | udp | udp, dtls | udp, dtls | udp, dtls |
 
 ## Running them
 
@@ -167,6 +169,14 @@ Running different stacks against each other shows where they differ:
   fills in the certificate it gives the name-check callback inside an
   `assert()`. In a Release build that's compiled out, and every DTLS and TLS
   handshake failed. The C app builds libcoap without `-DNDEBUG`.
+- **Two DTLS stacks check names only as DNS names.** webrtc-dtls (Rust)
+  checks a server's certificate only against a DNS name, so `coaps://127.0.0.1`
+  failed there before any certificate was looked at. libcoap doesn't check the
+  name at all. The Rust and C apps check the subjectAltName themselves, as the
+  Java, Python and Go stacks do.
+- **A failed handshake can stop a listener.** webrtc-dtls's `accept()`
+  returns the error of a client whose handshake failed, such as the
+  other-CA check's client. A loop that stopped on it stopped serving everyone.
 - **Map member order.** The generated encoders write members in schema order,
   in every language, so the fixtures are in that order, and a value comes back
   byte for byte from any server.
