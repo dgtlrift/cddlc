@@ -19,7 +19,7 @@
 /* ── Bytes ────────────────────────────────────────────────────────────────── */
 
 typedef struct {
-    uint8_t data[1024];
+    uint8_t data[8192]; /* a ~4 KB pack comes block-wise (RFC 7959), whole */
     size_t len;
 } bytes_t;
 

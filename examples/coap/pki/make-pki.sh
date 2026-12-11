@@ -2,6 +2,9 @@
 # Test certificates for CoAP over DTLS and TLS with mutual authentication.
 #
 #   make-pki.sh DIR ca                    a CA: DIR/ca.key, DIR/ca.crt
+#   make-pki.sh DIR oscore                an OSCORE (RFC 8613) context for the load test:
+#                                         DIR/oscore.conf, a master secret and salt, the
+#                                         server's Sender ID (00) and clients 1 to 64
 #   make-pki.sh DIR node NAME [SAN...]    a node's key and certificate, signed by DIR's CA:
 #                                         DIR/NAME.key  its private key (PKCS #8, PEM)
 #                                         DIR/NAME.crt  its certificate (PEM)
@@ -17,7 +20,7 @@
 # Test use only: the certificates last 7 days and the keys aren't protected.
 set -euo pipefail
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [[ $# -ge 2 ]] || usage
 dir="$1" cmd="$2"; shift 2
 mkdir -p "$dir"
@@ -33,6 +36,18 @@ ca)
         -addext "keyUsage=critical,keyCertSign,cRLSign" \
         -out "$dir/ca.crt"
     chmod 600 "$dir/ca.key"
+    ;;
+oscore)
+    [[ -s "$dir/oscore.conf" ]] && exit 0
+    {
+        echo "# OSCORE (RFC 8613) test context: AES-CCM-16-64-128, HKDF-SHA-256."
+        echo "# Client i (1 to clients) has Sender ID i; the server has server_id."
+        echo "master_secret=$(openssl rand -hex 16)"
+        echo "master_salt=$(openssl rand -hex 8)"
+        echo "server_id=00"
+        echo "clients=64"
+    } >"$dir/oscore.conf"
+    chmod 600 "$dir/oscore.conf"
     ;;
 node)
     [[ $# -ge 1 ]] || usage

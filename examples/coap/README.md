@@ -189,6 +189,19 @@ Running different stacks against each other shows where they differ:
 - **A failed handshake can stop a listener.** webrtc-dtls's `accept()`
   returns the error of a client whose handshake failed, such as the
   other-CA check's client. A loop that stopped on it stopped serving everyone.
+- **libcoap rejects a smaller block size part-way through a transfer.**
+  Californium's messages are 1,024 bytes, so it can't take a 1,024-byte
+  block with its header, and asks for 512-byte blocks for the rest. RFC 7959
+  §2.4 allows that, but libcoap 4.3.5b answers 4.00 "Changing blocksize during
+  request invalid". The C app offers 512-byte blocks from the start
+  (`coap_context_set_max_block_size`).
+- **A duplicate is answered once or twice.** When a duplicate CON arrives
+  while the first copy is still being processed, Californium answers only the
+  first. Answering both is also allowed (RFC 7252 §4.5). Either way the POST
+  is processed once, which is what the `dedup` phase checks.
+- **libcoap's TCP and TLS hold back small writes.** Under observe load, the C
+  server over TCP and TLS showed a p99 of about 44 ms, against 5 to 10 ms for
+  the others. That's the pattern of Nagle's algorithm meeting delayed ACKs.
 - **Map member order.** The generated encoders write members in schema order,
   in every language, so the fixtures are in that order, and a value comes back
   byte for byte from any server.
@@ -242,6 +255,7 @@ byte for byte.
 <app> loopback   [--transports LIST] [--pki DIR] [--node NAME]
 <app> load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R] [--max-errors PCT]
 <app> transports
+<app> capabilities
 ```
 
 - Options go before or after the command.
@@ -275,31 +289,79 @@ any number of clients one after another.
 
 ### Load test
 
-`load` puts a server under load with CBOR traffic and measures it.
+`load` puts a server under load with CBOR traffic and measures it, in phases.
+
 - **Clients.** It starts `--clients` clients (default 8). Each has its own
   endpoint, so its own DTLS or TLS session. Each client connects and sends one
   untimed GET before the clock starts.
-- **Requests.** For `--seconds` (default 10), each client goes round the mix:
-  - GET `/config`: 2.05, and the payload decodes as a `device-config`.
-  - PUT `/config` with `config-update`: 2.04.
-  - POST `/3303/0` with `readings`: 2.04.
-  - GET `/3303/0`: 2.05, and the payload decodes as a `senml-pack`.
-- **Pace.** Each client sends its next request when the last one is answered
-  (a closed loop). With `--rate R`, they send at a fixed pace instead, adding
-  up to R requests per second (an open loop).
-- **Errors.** Every response is checked with the generated codec. A wrong
-  code, or a payload that doesn't decode, is an error; no answer within
+- **Phases.** Each phase runs for `--seconds` (default 10). A client sends its
+  next request when the last one is answered, or, with `--rate R`, at a fixed
+  pace that adds up to R requests per second across all clients.
+- **Checks.** Every response is checked with the generated codec. A wrong code,
+  or a payload that doesn't decode, is an error; no answer within
   `--timeout-ms` is a timeout. Latency counts only the requests that passed.
 
-It prints one line:
+| Phase (`<transport>/…`) | Feature | What it does | Passes when |
+|---|---|---|---|
+| `<transport>` | `con` | the mix: GET and PUT `/config`, POST and GET `/3303/0`; confirmable over UDP and DTLS | errors ≤ `--max-errors` |
+| `/non` | `non` | the mix, non-confirmable (UDP, DTLS; TCP has no message types) | the same |
+| `/observe` | `observe` | the mix, with every client also observing `/3303/0`; the POSTs make the notifications | the same, every notification decodes, and every observer got one |
+| `/block` | `block` | POST and GET of `readings-large` (3,784 bytes, more than a message holds): Block1 up, Block2 down (RFC 7959) | the same, and each GET returns the pack byte for byte |
+| `/dedup` | `dedup` | confirmable POSTs, each datagram sent twice with one Message ID (UDP) | `/stats` counts each POST once, and each is answered |
+| `/multicast` | `multicast` | non-confirmable GET `/config` to a group, 50 a second, then the 5 s leisure (UDP) | each is answered, by a response that decodes |
+| `/oscore` | `oscore` | a client with a wrong key, then the mix, OSCORE-protected (RFC 8613), client `i` with Sender ID `i` (UDP) | the wrong key gets a 4.xx, and the mix passes |
+
+Each phase prints one line, with `result=PASS` or `result=FAIL`, or a `SKIP`
+line saying why it doesn't apply (`tcp/non`: TCP has no message types):
 
 ```
-LOAD udp clients=8 seconds=10.0 requests=75880 ok=75880 errors=0 timeouts=0 rps=7587.9 p50_ms=0.83 p90_ms=1.54 p99_ms=3.76 max_ms=31.75
+LOAD udp clients=8 seconds=10.0 requests=75880 ok=75880 errors=0 timeouts=0 rps=7587.9 p50_ms=0.83 p90_ms=1.54 p99_ms=3.76 max_ms=31.75 result=PASS
+LOAD udp/observe clients=8 seconds=10.0 … notifications=23043 nps=7681.0 result=PASS
+LOAD udp/dedup duplicates=200 processed=200 answered=200 answered_twice=0 identical=0 errors=0 seconds=20.1 result=PASS
 ```
 
-It exits 0, and `run.sh` reports PASS, when errors and timeouts together are
-at most `--max-errors` percent of the requests (default 0.1). The numbers
-describe the client as much as the server: both run on the same machines, so
-compare servers with the same load test, client count and hardware.
+`load` exits 0 when every phase passes. The numbers describe the client as
+much as the server: both run on the same machines, so compare servers with
+the same load test, client count and hardware.
+
+**Capabilities.** A phase runs only when both the app driving the load and
+the server under test support it. Each app says what it supports:
+
+```
+$ <app> capabilities
+server con yes
+server dedup no no /stats resource yet
+client oscore no no load test yet
+```
+
+`run.sh -s load` asks both apps, passes the features they share to `load
+--features`, and reports each feature either one lacks as a SKIP row, saying
+which side lacks it and why.
+
+- **`dedup` needs `/stats`.** The server has to report what it processed. GET
+  `/stats` returns a `device-stats` map (`{posts, puts}`): the POSTs to
+  `/3303/0` and PUTs to `/config` it processed, not the datagrams it received.
+- **`multicast` is opt-in.** It needs an interface: `--mcast-if IFACE`, or
+  `CDDLC_COAP_MCAST_IF`. Without one, the phase is SKIP. Multicast reaches
+  every host on the link, so the load test:
+  - sends to an administratively scoped group (239.255.56.83), not
+    All-CoAP-Nodes, so devices on the network don't answer;
+  - uses a port picked for the run;
+  - holds to 50 requests a second.
+
+  A server that can serves the group with `--mcast GROUP:PORT --mcast-if
+  IFACE`, and answers from its unicast address. For now the multicast phase
+  runs only between apps on this machine.
+- **`oscore` uses a context per run.** `pki/make-pki.sh DIR oscore` writes
+  `DIR/oscore.conf`: a master secret and salt, the server's Sender ID, and
+  clients 1 to 64. A server with `--pki DIR` takes OSCORE-protected requests
+  from those clients as well as plain ones. Each client starts its sequence
+  numbers from the clock, so a second load test against the same server isn't
+  taken for a replay.
+
+| | Java (Californium) | Python (aiocoap) | Go (go-coap) | C (libcoap) | Rust |
+|---|---|---|---|---|---|
+| **Load test (client)** | all seven | — | — | — | — |
+| **Server** | all seven | con, non, observe, block | con, non, observe, block | con, non, observe, block | con, non, observe |
 
 Load tests so far: Java (Californium).

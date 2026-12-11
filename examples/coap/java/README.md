@@ -102,22 +102,43 @@ The client also checks the server's certificate names the host in the URI.
 ## Load test
 
 ```bash
-java -jar target/coap-device.jar load --uri coaps://localhost:5684 --pki /tmp/pki --clients 32 --seconds 30
+java -jar target/coap-device.jar load --uri coap://localhost:5683 --pki /tmp/pki --clients 32 --seconds 30
+java -jar target/coap-device.jar load --uri coap://localhost:5683 --features con,block,dedup
+java -jar target/coap-device.jar server --pki /tmp/pki --mcast 239.255.56.83:56830 --mcast-if eth0
 ```
 
-[`LoadTest.java`](src/main/java/example/coap/LoadTest.java) runs the
-contract's load test against any server, not just this one. `../run.sh -s
-load` runs it against every language's server.
+[`LoadTest.java`](src/main/java/example/coap/LoadTest.java) runs every phase
+of the contract's load test, against any server. The Java server supports
+every phase too (`capabilities`).
 
-- **Clients:** each is a thread with its own `DeviceClient`, so its own
-  Californium endpoint and its own DTLS or TLS session. Each keeps one
-  `CoapClient` per path.
-- **Checks:** every response's code is checked, and its payload is decoded
-  with the generated `DeviceConfig` / `SenmlPack`.
-- **Latency:** recorded per client in nanoseconds; the percentiles come from
-  all of them, sorted.
-- **Pace:** `--rate R` gives each client a fixed schedule, offset so that the
-  clients together send R requests per second.
+- **Clients.** Each is a thread with its own `DeviceClient`, so its own
+  Californium endpoint and DTLS or TLS session. Each keeps one `CoapClient`
+  per path. Latency is recorded per client in nanoseconds, and the
+  percentiles come from all of them, sorted.
+- **non.** `Request.setConfirmable(false)`.
+- **observe.** `DeviceClient.observeAll` keeps a `CoapObserveRelation` per
+  client for the whole phase, then cancels it with `proactiveCancel()`.
+- **block.** Californium splits the 3,784-byte pack into blocks and puts it
+  back together itself. The server keeps whole bodies up to its
+  `MAX_RESOURCE_BODY_SIZE`.
+- **dedup.** The duplicates bypass Californium's client: a request is
+  serialized with `UdpDataSerializer` and sent twice from a plain
+  `DatagramSocket`, and the responses are read with `UdpDataParser`. Before
+  and after, it reads `/stats` (`DeviceServer.Stats`, from atomic counters in
+  the POST and PUT handlers). Californium's deduplicator keeps the second copy
+  from reaching the handler.
+- **multicast.**
+  - The server adds a `UdpMulticastConnector` (`--mcast`, `--mcast-if`) as a
+    receiver of its unicast `UDPConnector`, which sends the answers.
+  - Californium 3.14's client has no handler for several responses to one
+    request, so the load test sends from a `MulticastSocket` (TTL 1) and
+    reads the responses with `UdpDataParser`.
+- **oscore.** `cf-oscore`: [`Oscore.java`](src/main/java/example/coap/Oscore.java)
+  reads `oscore.conf`.
+  - The server's UDP endpoint uses `OSCoreCoapStackFactory`, with a
+    `HashMapCtxDB` holding a context per client ID.
+  - Each client has its own context, with sequence numbers starting from the
+    clock, and sets the OSCORE option on every request.
 
 On one 8-CPU machine, with the load test and the server on it together, 8
 clients and no `--rate`, the Java server answered about 7,600 requests a

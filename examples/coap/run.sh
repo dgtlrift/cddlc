@@ -28,9 +28,15 @@
 #                 (default target/coap-run/<time>-<pid>)
 #   --no-build    use the apps as already built
 #   --load-clients N, --load-seconds S, --load-rate R, --max-errors PCT
-#                 the load test's concurrent clients (8), length (10 s), total
-#                 requests per second (none: each client sends when answered),
-#                 and the error rate in percent that still passes (0.1)
+#                 the load test's concurrent clients (8), length of each phase
+#                 (10 s), total requests per second (none: each client sends
+#                 when answered), and the error rate in percent that still
+#                 passes (0.1)
+#   --mcast-if IFACE
+#                 the interface for the load test's multicast phase (also
+#                 CDDLC_COAP_MCAST_IF); without one, that phase is SKIP.
+#                 Multicast reaches every host on the link: 50 requests a
+#                 second, to an administratively scoped group (239.255.56.83).
 #   LANG...       the apps to run (default: every app this script knows: java python go c rust)
 #
 # Environment:
@@ -66,6 +72,7 @@ out=""
 build=1
 langs=()
 load_args=()
+mcast_if="${CDDLC_COAP_MCAST_IF:-}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -s) scenarios="$2"; shift 2 ;;
@@ -76,6 +83,7 @@ while [[ $# -gt 0 ]]; do
         --load-seconds) load_args+=(--seconds "$2"); shift 2 ;;
         --load-rate) load_args+=(--rate "$2"); shift 2 ;;
         --max-errors) load_args+=(--max-errors "$2"); shift 2 ;;
+        --mcast-if) mcast_if="$2"; shift 2 ;;
         -h|--help) sed -n '2,/^set -uo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "run.sh: unknown option $1" >&2; exit 2 ;;
         *) langs+=("$1"); shift ;;
@@ -286,25 +294,66 @@ untrusted_against() { # scenario server-label server-log client-label client-cmd
     done < <(grep '^LISTEN ' "$slog")
 }
 
-# The load test from a client against each LISTEN uri in a server's log: a row
-# each, and the LOAD line in load.tsv.
-load_against() { # scenario server-label server-log client-label client-cmd...
-    local scenario="$1" sv="$2" slog="$3" cl="$4"; shift 4
-    local uri t log line
+# Each app's capabilities (`<app> capabilities`): "<role> <feature> yes" or
+# "<role> <feature> no <why>", cached per run.
+caps_of() { # lang
+    local f="$out/caps-$1.txt"
+    if [[ ! -s "$f" ]]; then
+        local saved=("${APP[@]}")
+        "app_$1"
+        "${APP[@]}" capabilities >"$f" 2>/dev/null || : >"$f"
+        APP=("${saved[@]}")
+    fi
+    cat "$f"
+}
+
+# A capability's line for a role: "yes", or "no <why>", or "no (not listed)".
+cap() { # lang role feature
+    local l
+    l="$(caps_of "$1" | awk -v r="$2" -v f="$3" '$1 == r && $2 == f { $1 = ""; $2 = ""; sub(/^  /, ""); print; exit }')"
+    echo "${l:-no (not listed)}"
+}
+
+LOAD_FEATURES=(con non observe dedup block multicast oscore)
+
+# The load test from a client against each LISTEN uri in a server's log. It
+# runs the phases both the client's and the server's app have (the rest are a
+# SKIP row each), and prints a LOAD or SKIP line per phase: a row each, and the
+# LOAD lines in load.tsv.
+load_against() { # scenario server-label server-log server-lang client-label client-lang client-cmd...
+    local scenario="$1" sv="$2" slog="$3" slang="$4" cl="$5" clang="$6"; shift 6
+    local uri t log line f c sc features=() label
+    for f in "${LOAD_FEATURES[@]}"; do
+        c="$(cap "$clang" client "$f")" sc="$(cap "$slang" server "$f")"
+        if [[ $c == yes && $sc == yes ]]; then
+            features+=("$f")
+        elif [[ $c != yes ]]; then
+            row "$scenario" "$sv" "$cl" "*/$f" SKIP "the $clang load test: ${c#no }"
+        else
+            row "$scenario" "$sv" "$cl" "*/$f" SKIP "the $slang server: ${sc#no }"
+        fi
+    done
+    local mc=()
+    [[ " ${features[*]} " == *" multicast "* && ${#mcast_args[@]} -gt 0 && "$sv" != *@* && "$cl" != *@* ]] && mc=("${mcast_args[@]}")
     while read -r _ uri; do
         t="$(transport_of "$uri")"
         log="$out/logs/load-$sv-$cl-$t.log"
-        timeout 900 "$@" load --uri "$uri" "${load_args[@]}" >"$log" 2>&1
-        local rc=$?
-        line="$(grep -m1 '^LOAD ' "$log")"
-        if [[ -z "$line" ]]; then
+        timeout 1800 "$@" load --uri "$uri" --features "$(IFS=,; echo "${features[*]}")" "${mc[@]}" "${load_args[@]}" >"$log" 2>&1
+        if ! grep -qE '^(LOAD|SKIP) ' "$log"; then
             row "$scenario" "$sv" "$cl" "$t" FAIL "no result (see $log)"
             continue
         fi
-        printf '%s\t%s\t%s\t%s\n' "$scenario" "$sv" "$cl" "${line#LOAD }" >>"$out/load.tsv"
-        local detail
-        detail="$(echo "$line" | grep -oE '(rps|p50_ms|p99_ms|errors|timeouts)=[0-9.]+' | paste -sd' ' -)"
-        row "$scenario" "$sv" "$cl" "$t" "$([[ $rc == 0 ]] && echo PASS || echo FAIL)" "$detail"
+        while read -r line; do
+            label="$(echo "$line" | awk '{print $2}')"
+            if [[ $line == SKIP* ]]; then
+                row "$scenario" "$sv" "$cl" "${label%:}" SKIP "${line#SKIP * }"
+                continue
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$scenario" "$sv" "$cl" "${line#LOAD }" >>"$out/load.tsv"
+            local detail
+            detail="$(echo "$line" | grep -oE '(rps|nps|p99_ms|errors|timeouts|notifications|duplicates|processed|answered)=[0-9.]+' | paste -sd' ' -)"
+            row "$scenario" "$sv" "$cl" "$label" "$(echo "$line" | grep -q 'result=PASS' && echo PASS || echo FAIL)" "$detail"
+        done < <(grep -E '^(LOAD|SKIP) ' "$log")
     done < <(grep '^LISTEN ' "$slog")
     while read -r _ t why; do
         row "$scenario" "$sv" "$cl" "${t%:}" SKIP "server: $why"
@@ -363,6 +412,15 @@ done
 pki="$out/pki"
 "$here/pki/make-pki.sh" "$pki" ca || { say "can't make the CA (openssl?)"; exit 1; }
 "$here/pki/make-pki.sh" "$pki" node localhost 127.0.0.1 ::1
+# The load test's OSCORE context (oscore.conf, beside the certificates).
+"$here/pki/make-pki.sh" "$pki" oscore
+# The load test's multicast group, on a port of this run's, when there's an
+# interface to use (--mcast-if, CDDLC_COAP_MCAST_IF): an administratively
+# scoped group, so devices on the network don't answer.
+mcast_args=()
+if [[ -n "$mcast_if" ]]; then
+    mcast_args=(--mcast "239.255.56.83:$((20000 + RANDOM % 20000))" --mcast-if "$mcast_if")
+fi
 # A client the servers must turn away: it trusts the run's CA, but its own
 # certificate comes from another one.
 "$here/pki/make-pki.sh" "$out/pki-rogue" ca
@@ -417,7 +475,9 @@ if has "$scenarios" load; then
         id="load-$s"
         slog="$out/logs/$id-server.log"
         "app_$s"
-        if ! start_server "$id" "$slog" "${APP[@]}" server --port 0 --transports "$transports" --pki "$pki" --node localhost; then
+        smc=()
+        [[ "$(cap "$s" server multicast)" == yes ]] && smc=("${mcast_args[@]}")
+        if ! start_server "$id" "$slog" "${APP[@]}" server --port 0 --transports "$transports" --pki "$pki" --node localhost "${smc[@]}"; then
             row load "$s" - all FAIL "server didn't start (see $slog)"
             stop_server "$id"
             continue
@@ -426,7 +486,7 @@ if has "$scenarios" load; then
             declare -F "can_load_$c" >/dev/null || continue
             say "load: $s server, $c load test"
             "app_$c"
-            load_against load "$s" "$slog" "$c" "${APP[@]}" --pki "$pki" --node localhost
+            load_against load "$s" "$slog" "$s" "$c" "$c" "${APP[@]}" --pki "$pki" --node localhost
         done
         stop_server "$id"
     done
@@ -467,7 +527,7 @@ elif has "$scenarios" remote || has "$scenarios" load; then
         # What the host gets: each app's bundle, its own key and certificate, and the CA's certificate.
         stage="$out/stage-$hid"
         mkdir -p "$stage/pki"
-        cp "$pki/ca.crt" "$pki/$there_name.key" "$pki/$there_name.crt" "$pki/$there_name.pem" "$stage/pki/"
+        cp "$pki/ca.crt" "$pki/$there_name.key" "$pki/$there_name.crt" "$pki/$there_name.pem" "$pki/oscore.conf" "$stage/pki/"
         remote_ready=()
         for l in "${ready[@]}"; do
             mkdir -p "$stage/$l"
@@ -516,7 +576,7 @@ elif has "$scenarios" remote || has "$scenarios" load; then
                     fi
                     if has "$scenarios" load && declare -F "can_load_$c" >/dev/null; then
                         say "load: $l server on $h, $c load test here"
-                        load_against load "$l@${h#*@}" "$slog" "$c" "${APP[@]}" --pki "$pki" --node "$here_name"
+                        load_against load "$l@${h#*@}" "$slog" "$l" "$c" "$c" "${APP[@]}" --pki "$pki" --node "$here_name"
                     fi
                 done
             else
@@ -546,7 +606,7 @@ elif has "$scenarios" remote || has "$scenarios" load; then
                 fi
                 if has "$scenarios" load && declare -F "can_load_$c" >/dev/null; then
                     say "load: $s server here, $c load test on $h"
-                    load_against load "$s" "$slog" "$c@${h#*@}" "${ssh_cmd[@]}" "$h" \
+                    load_against load "$s" "$slog" "$s" "$c@${h#*@}" "$c" "${ssh_cmd[@]}" "$h" \
                         "cd $rdir/$c && exec $(remote_$c) --pki ../pki --node $there_name"
                 fi
             done

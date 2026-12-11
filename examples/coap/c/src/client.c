@@ -40,9 +40,9 @@ static void reply_of(const coap_pdu_t *pdu, reply_t *r) {
     coap_opt_iterator_t it;
     coap_opt_t *opt = coap_check_option(pdu, COAP_OPTION_CONTENT_FORMAT, &it);
     r->format = opt ? (int)coap_decode_var_bytes(coap_opt_value(opt), coap_opt_length(opt)) : -1;
-    size_t len = 0;
+    size_t len = 0, offset = 0, total = 0;
     const uint8_t *data = NULL;
-    if (!coap_get_data(pdu, &len, &data) || len > sizeof r->payload.data) len = 0;
+    if (!coap_get_data_large(pdu, &len, &data, &offset, &total) || len > sizeof r->payload.data) len = 0;
     memcpy(r->payload.data, data, len);
     r->payload.len = len;
 }
@@ -202,7 +202,9 @@ static bool request(client_t *c, coap_pdu_code_t code, const char *path, const b
     if (accept >= 0) {
         coap_add_option(pdu, COAP_OPTION_ACCEPT, coap_encode_var_safe(buf, sizeof buf, (unsigned)accept), buf);
     }
-    if (body && body->len) coap_add_data(pdu, body->len, body->data);
+    /* Block-wise (Block1) when it's more than a message holds; body outlives
+     * the request, which waits for its response. */
+    if (body && body->len) coap_add_data_large_request(c->session, pdu, body->len, body->data, NULL, NULL);
     if (observe) return coap_send(c->session, pdu) != COAP_INVALID_MID;
 
     c->reply = r;

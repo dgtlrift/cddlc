@@ -9,6 +9,9 @@ import javax.net.ssl.SSLContext;
 import org.eclipse.californium.core.network.CoapEndpoint;
 import org.eclipse.californium.elements.Connector;
 import org.eclipse.californium.elements.UDPConnector;
+import org.eclipse.californium.elements.UdpMulticastConnector;
+import org.eclipse.californium.oscore.OSCoreCoapStackFactory;
+import org.eclipse.californium.oscore.OSCoreCtxDB;
 import org.eclipse.californium.elements.config.CertificateAuthenticationMode;
 import org.eclipse.californium.elements.config.Configuration;
 import org.eclipse.californium.elements.config.TcpConfig;
@@ -79,9 +82,33 @@ public enum Transport {
 
     /** A server endpoint listening on {@code address}. */
     public CoapEndpoint serverEndpoint(InetSocketAddress address, Pki pki) throws Exception {
+        return serverEndpoint(address, pki, null, null);
+    }
+
+    /**
+     * A server endpoint listening on {@code address}; over UDP, with OSCORE
+     * contexts ({@code oscore}, else none) and a multicast group to receive
+     * from ({@code multicast}, else none).
+     */
+    public CoapEndpoint serverEndpoint(InetSocketAddress address, Pki pki, OSCoreCtxDB oscore, Multicast multicast)
+            throws Exception {
         Configuration config = Configs.standard();
         Connector connector = switch (this) {
-            case UDP -> new UDPConnector(address, config);
+            case UDP -> {
+                UDPConnector udp = new UDPConnector(address, config);
+                if (multicast != null) {
+                    // Requests to the group arrive here; responses go out
+                    // from the unicast connector (RFC 7252 §8.2).
+                    UdpMulticastConnector.Builder b = new UdpMulticastConnector.Builder()
+                            .setLocalAddress(multicast.group())
+                            .setMulticastReceiver(true)
+                            .setConfiguration(config);
+                    if (multicast.iface() != null) b.addMulticastGroup(multicast.group().getAddress(), multicast.iface());
+                    else b.addMulticastGroup(multicast.group().getAddress());
+                    udp.addMulticastReceiver(b.build());
+                }
+                yield udp;
+            }
             case TCP -> new Csm.TcpServer(address, config);
             case DTLS -> {
                 config.set(DtlsConfig.DTLS_ROLE, DtlsRole.SERVER_ONLY);
@@ -94,11 +121,23 @@ public enum Transport {
             }
             default -> throw new UnsupportedOperationException(unsupported);
         };
-        return CoapEndpoint.builder().setConnector(connector).setConfiguration(config).build();
+        return builder(connector, config, oscore).build();
+    }
+
+    /** An endpoint builder, with the OSCORE stack when there are contexts. */
+    private CoapEndpoint.Builder builder(Connector connector, Configuration config, OSCoreCtxDB oscore) {
+        CoapEndpoint.Builder b = CoapEndpoint.builder().setConnector(connector).setConfiguration(config);
+        if (oscore != null) b.setCoapStackFactory(new OSCoreCoapStackFactory()).setCustomCoapStackArgument(oscore);
+        return b;
     }
 
     /** A client endpoint, on an ephemeral port. */
     public CoapEndpoint clientEndpoint(Pki pki) throws Exception {
+        return clientEndpoint(pki, null);
+    }
+
+    /** A client endpoint, on an ephemeral port, with OSCORE contexts when given. */
+    public CoapEndpoint clientEndpoint(Pki pki, OSCoreCtxDB oscore) throws Exception {
         Configuration config = Configs.standard();
         InetSocketAddress any = new InetSocketAddress(0);
         Connector connector = switch (this) {
@@ -114,7 +153,7 @@ public enum Transport {
             }
             default -> throw new UnsupportedOperationException(unsupported);
         };
-        return CoapEndpoint.builder().setConnector(connector).setConfiguration(config).build();
+        return builder(connector, config, oscore).build();
     }
 
     private static DTLSConnector dtls(Configuration config, InetSocketAddress address, Pki pki) {
