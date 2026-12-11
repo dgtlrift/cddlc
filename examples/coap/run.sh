@@ -8,6 +8,9 @@
 #   local     each app's server, and each app's client in another process, on this machine
 #   remote    with CDDLC_TEST_HOSTS set: each app's server on each host, with this
 #             machine's clients; and each app's server here, with each host's clients
+#   load      not by default: each app that has a load test (`<app> load`) runs it
+#             against each app's server, over each transport, here and, with
+#             CDDLC_TEST_HOSTS, against each host's servers and from each host
 #
 # Transports (-t, comma-separated; default all):
 #   clear text:  udp (coap://), tcp (coap+tcp://), sctp (coap+sctp://)
@@ -24,6 +27,10 @@
 #   -o DIR        where the run's logs, certificates and results go
 #                 (default target/coap-run/<time>-<pid>)
 #   --no-build    use the apps as already built
+#   --load-clients N, --load-seconds S, --load-rate R, --max-errors PCT
+#                 the load test's concurrent clients (8), length (10 s), total
+#                 requests per second (none: each client sends when answered),
+#                 and the error rate in percent that still passes (0.1)
 #   LANG...       the apps to run (default: every app this script knows: java python go c rust)
 #
 # Environment:
@@ -58,13 +65,18 @@ transports="udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"
 out=""
 build=1
 langs=()
+load_args=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -s) scenarios="$2"; shift 2 ;;
         -t) transports="$2"; shift 2 ;;
         -o) out="$2"; shift 2 ;;
         --no-build) build=0; shift ;;
-        -h|--help) sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --load-clients) load_args+=(--clients "$2"); shift 2 ;;
+        --load-seconds) load_args+=(--seconds "$2"); shift 2 ;;
+        --load-rate) load_args+=(--rate "$2"); shift 2 ;;
+        --max-errors) load_args+=(--max-errors "$2"); shift 2 ;;
+        -h|--help) sed -n '2,/^set -uo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "run.sh: unknown option $1" >&2; exit 2 ;;
         *) langs+=("$1"); shift ;;
     esac
@@ -95,6 +107,7 @@ needs_java() {
 }
 build_java() { (cd "$here/java" && mvn -q -B package -Dcddlc="$CDDLC"); }
 app_java() { APP=(java -jar "$here/java/target/coap-device.jar"); }
+can_load_java() { :; }
 stage_java() { cp "$here/java/target/coap-device.jar" "$1/"; }
 remote_needs_java() { echo "command -v java >/dev/null || echo 'java (17 or later)'"; }
 remote_java() { echo "java -jar coap-device.jar"; }
@@ -273,6 +286,31 @@ untrusted_against() { # scenario server-label server-log client-label client-cmd
     done < <(grep '^LISTEN ' "$slog")
 }
 
+# The load test from a client against each LISTEN uri in a server's log: a row
+# each, and the LOAD line in load.tsv.
+load_against() { # scenario server-label server-log client-label client-cmd...
+    local scenario="$1" sv="$2" slog="$3" cl="$4"; shift 4
+    local uri t log line
+    while read -r _ uri; do
+        t="$(transport_of "$uri")"
+        log="$out/logs/load-$sv-$cl-$t.log"
+        timeout 900 "$@" load --uri "$uri" "${load_args[@]}" >"$log" 2>&1
+        local rc=$?
+        line="$(grep -m1 '^LOAD ' "$log")"
+        if [[ -z "$line" ]]; then
+            row "$scenario" "$sv" "$cl" "$t" FAIL "no result (see $log)"
+            continue
+        fi
+        printf '%s\t%s\t%s\t%s\n' "$scenario" "$sv" "$cl" "${line#LOAD }" >>"$out/load.tsv"
+        local detail
+        detail="$(echo "$line" | grep -oE '(rps|p50_ms|p99_ms|errors|timeouts)=[0-9.]+' | paste -sd' ' -)"
+        row "$scenario" "$sv" "$cl" "$t" "$([[ $rc == 0 ]] && echo PASS || echo FAIL)" "$detail"
+    done < <(grep '^LISTEN ' "$slog")
+    while read -r _ t why; do
+        row "$scenario" "$sv" "$cl" "${t%:}" SKIP "server: $why"
+    done < <(grep '^SKIP ' "$slog")
+}
+
 transport_of() {
     case "${1%%://*}" in
         coap) echo udp ;; coap+tcp) echo tcp ;; coap+sctp) echo sctp ;;
@@ -372,12 +410,34 @@ if has "$scenarios" local; then
     done
 fi
 
+# ── Scenario 2b: load tests on this machine ───────────────────────────────────
+
+if has "$scenarios" load; then
+    for s in "${ready[@]}"; do
+        id="load-$s"
+        slog="$out/logs/$id-server.log"
+        "app_$s"
+        if ! start_server "$id" "$slog" "${APP[@]}" server --port 0 --transports "$transports" --pki "$pki" --node localhost; then
+            row load "$s" - all FAIL "server didn't start (see $slog)"
+            stop_server "$id"
+            continue
+        fi
+        for c in "${ready[@]}"; do
+            declare -F "can_load_$c" >/dev/null || continue
+            say "load: $s server, $c load test"
+            "app_$c"
+            load_against load "$s" "$slog" "$c" "${APP[@]}" --pki "$pki" --node localhost
+        done
+        stop_server "$id"
+    done
+fi
+
 # ── Scenario 3: other machines ────────────────────────────────────────────────
 
 read -r -a hosts <<<"$(echo "${CDDLC_TEST_HOSTS:-}" | tr ',' ' ')"
-if has "$scenarios" remote && [[ ${#hosts[@]} -eq 0 ]]; then
-    say "remote: skipped (CDDLC_TEST_HOSTS isn't set)"
-elif has "$scenarios" remote; then
+if { has "$scenarios" remote || has "$scenarios" load; } && [[ ${#hosts[@]} -eq 0 ]]; then
+    has "$scenarios" remote && say "remote: skipped (CDDLC_TEST_HOSTS isn't set)"
+elif has "$scenarios" remote || has "$scenarios" load; then
     remote_root="${CDDLC_TEST_REMOTE_DIR:-~/cddlc-dist-build}"
     # The host's shell expands a leading ~.
     rdir="$remote_root/coap/$run"
@@ -449,9 +509,15 @@ elif has "$scenarios" remote; then
             if start_server "$id" "$slog" "${ssh_cmd[@]}" "$h" \
                 "cd $rdir/$l && exec $(remote_$l) server --host $there_ip --port 0 --transports $transports --pki ../pki --node $there_name"; then
                 for c in "${ready[@]}"; do
-                    say "remote: $l server on $h, $c client here"
                     "app_$c"
-                    clients_against remote "$l@${h#*@}" "$slog" "$c" "${APP[@]}" --pki "$pki" --node "$here_name"
+                    if has "$scenarios" remote; then
+                        say "remote: $l server on $h, $c client here"
+                        clients_against remote "$l@${h#*@}" "$slog" "$c" "${APP[@]}" --pki "$pki" --node "$here_name"
+                    fi
+                    if has "$scenarios" load && declare -F "can_load_$c" >/dev/null; then
+                        say "load: $l server on $h, $c load test here"
+                        load_against load "$l@${h#*@}" "$slog" "$c" "${APP[@]}" --pki "$pki" --node "$here_name"
+                    fi
                 done
             else
                 say "remote: $h: $l's server didn't start (see $slog)"
@@ -473,9 +539,16 @@ elif has "$scenarios" remote; then
                 continue
             fi
             for c in "${remote_ready[@]}"; do
-                say "remote: $s server here, $c client on $h"
-                clients_against remote "$s" "$slog" "$c@${h#*@}" "${ssh_cmd[@]}" "$h" \
-                    "cd $rdir/$c && exec $(remote_$c) --pki ../pki --node $there_name"
+                if has "$scenarios" remote; then
+                    say "remote: $s server here, $c client on $h"
+                    clients_against remote "$s" "$slog" "$c@${h#*@}" "${ssh_cmd[@]}" "$h" \
+                        "cd $rdir/$c && exec $(remote_$c) --pki ../pki --node $there_name"
+                fi
+                if has "$scenarios" load && declare -F "can_load_$c" >/dev/null; then
+                    say "load: $s server here, $c load test on $h"
+                    load_against load "$s" "$slog" "$c@${h#*@}" "${ssh_cmd[@]}" "$h" \
+                        "cd $rdir/$c && exec $(remote_$c) --pki ../pki --node $there_name"
+                fi
             done
             stop_server "$id"
         done

@@ -19,6 +19,7 @@ public final class Main {
                   get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
               coap-device scenario   --uri URI [--pki DIR] [--node NAME]
               coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
+              coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R] [--max-errors PCT]
               coap-device transports
 
             LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
@@ -44,6 +45,7 @@ public final class Main {
             case "client" -> client(a);
             case "scenario" -> scenario(a);
             case "loopback" -> loopback(a);
+            case "load" -> load(a);
             case "transports" -> transports();
             default -> usage("unknown command '" + a.command + "'");
         };
@@ -159,6 +161,25 @@ public final class Main {
         }
     }
 
+    /**
+     * The load test against the server at --uri: one LOAD line (requests,
+     * errors, requests per second, latency percentiles), and exit 0 when the
+     * error rate is at most --max-errors percent.
+     */
+    private static int load(Args a) throws Exception {
+        if (a.uri == null) return usage("load needs --uri");
+        Transport t = Transport.byScheme(a.uri);
+        String skip = skipReason(t, a.pki());
+        if (skip != null) {
+            System.out.println("SKIP " + t.id + ": " + skip);
+            return 0;
+        }
+        LoadTest.Result r = new LoadTest(a.uri, a.pki(), a.clients, a.seconds, a.rate, a.timeoutMillis)
+                .run(t.id, a.maxErrors / 100);
+        System.out.println(r.line());
+        return r.pass() ? 0 : 1;
+    }
+
     /** Its own server, on free ports, and its own client, over each transport. */
     private static int loopback(Args a) throws Exception {
         Pki pki = a.pki();
@@ -190,6 +211,10 @@ public final class Main {
         long tickMillis = 0;
         long timeoutMillis = 10_000;
         boolean detach;
+        int clients = 8;
+        double seconds = 10;
+        double rate;
+        double maxErrors = 0.1;
         final List<String> rest = new ArrayList<>();
         private Pki pki;
         private boolean pkiLoaded;
@@ -209,6 +234,10 @@ public final class Main {
                     case "--tick-ms" -> tickMillis = Long.parseLong(argv[++i]);
                     case "--timeout-ms" -> timeoutMillis = Long.parseLong(argv[++i]);
                     case "--detach" -> detach = true;
+                    case "--clients" -> clients = Integer.parseInt(argv[++i]);
+                    case "--seconds" -> seconds = Double.parseDouble(argv[++i]);
+                    case "--rate" -> rate = Double.parseDouble(argv[++i]);
+                    case "--max-errors" -> maxErrors = Double.parseDouble(argv[++i]);
                     default -> {
                         if (command == null) command = s;
                         else rest.add(s);

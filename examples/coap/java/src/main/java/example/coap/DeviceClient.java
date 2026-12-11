@@ -51,13 +51,11 @@ public final class DeviceClient implements AutoCloseable {
         return c;
     }
 
+    /** One CoapClient per path, kept: a load test sends thousands of requests. */
+    private final java.util.Map<String, CoapClient> clients = new java.util.concurrent.ConcurrentHashMap<>();
+
     private Reply send(String path, Request req) throws Exception {
-        CoapClient c = client(path);
-        try {
-            return Reply.of(c.advanced(req));
-        } finally {
-            c.shutdown();
-        }
+        return Reply.of(clients.computeIfAbsent(path, this::client).advanced(req));
     }
 
     public Reply get(String path, int accept) throws Exception {
@@ -137,6 +135,7 @@ public final class DeviceClient implements AutoCloseable {
 
     @Override
     public void close() {
+        clients.values().forEach(CoapClient::shutdown);
         endpoint.destroy();
     }
 }

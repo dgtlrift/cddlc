@@ -209,3 +209,8 @@ jobs:
     - name: CoAP reference applications
       if: matrix.lang == 'java'
       run: examples/coap/run.sh -s loopback,local java python go c rust
+    - name: CoAP load test
+      # Java's load test against every app's server, 2 s per transport: that
+      # it holds up and every response decodes, not how fast (shared runners).
+      if: matrix.lang == 'java'
+      run: examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 java python go c rust

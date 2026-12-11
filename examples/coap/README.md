@@ -67,6 +67,18 @@ app or host can't do, isn't a failure.
    so the host needs only `java`), into
    `${CDDLC_TEST_REMOTE_DIR:-~/cddlc-dist-build}/coap/<run>`, which is
    removed at the end.
+4. **load**, only when asked for (`-s load`): each app that has a load test
+   runs it against each app's server, over each transport, here. With
+   `CDDLC_TEST_HOSTS`, it also runs against each host's servers, and from each
+   host against the servers here. See "Load test" below.
+
+```bash
+examples/coap/run.sh -s load                                  # 10 s, 8 clients, per server and transport
+examples/coap/run.sh -s load --load-seconds 30 --load-clients 64
+examples/coap/run.sh -s load --load-rate 2000 -t udp,dtls java   # a fixed 2000 requests/s
+```
+
+Each run's LOAD lines also go to `load.tsv`, beside `summary.txt`.
 
 A host needs:
 
@@ -228,6 +240,7 @@ byte for byte.
 <app> client     --uri URI [--pki DIR] [--node NAME] get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
 <app> scenario   --uri URI [--pki DIR] [--node NAME]
 <app> loopback   [--transports LIST] [--pki DIR] [--node NAME]
+<app> load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R] [--max-errors PCT]
 <app> transports
 ```
 
@@ -259,3 +272,34 @@ What `scenario` and `loopback` run against a server, one line per step,
 
 The scenario sets the configuration itself (step 2), so a server can serve
 any number of clients one after another.
+
+### Load test
+
+`load` puts a server under load with CBOR traffic and measures it.
+- **Clients.** It starts `--clients` clients (default 8). Each has its own
+  endpoint, so its own DTLS or TLS session. Each client connects and sends one
+  untimed GET before the clock starts.
+- **Requests.** For `--seconds` (default 10), each client goes round the mix:
+  - GET `/config`: 2.05, and the payload decodes as a `device-config`.
+  - PUT `/config` with `config-update`: 2.04.
+  - POST `/3303/0` with `readings`: 2.04.
+  - GET `/3303/0`: 2.05, and the payload decodes as a `senml-pack`.
+- **Pace.** Each client sends its next request when the last one is answered
+  (a closed loop). With `--rate R`, they send at a fixed pace instead, adding
+  up to R requests per second (an open loop).
+- **Errors.** Every response is checked with the generated codec. A wrong
+  code, or a payload that doesn't decode, is an error; no answer within
+  `--timeout-ms` is a timeout. Latency counts only the requests that passed.
+
+It prints one line:
+
+```
+LOAD udp clients=8 seconds=10.0 requests=75880 ok=75880 errors=0 timeouts=0 rps=7587.9 p50_ms=0.83 p90_ms=1.54 p99_ms=3.76 max_ms=31.75
+```
+
+It exits 0, and `run.sh` reports PASS, when errors and timeouts together are
+at most `--max-errors` percent of the requests (default 0.1). The numbers
+describe the client as much as the server: both run on the same machines, so
+compare servers with the same load test, client count and hardware.
+
+Load tests so far: Java (Californium).

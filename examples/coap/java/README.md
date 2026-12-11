@@ -99,6 +99,31 @@ Both ends present an X.509 certificate from `--pki DIR`
 Californium's `SslContextUtil`), and both check the other's against the CA.
 The client also checks the server's certificate names the host in the URI.
 
+## Load test
+
+```bash
+java -jar target/coap-device.jar load --uri coaps://localhost:5684 --pki /tmp/pki --clients 32 --seconds 30
+```
+
+[`LoadTest.java`](src/main/java/example/coap/LoadTest.java) runs the
+contract's load test against any server, not just this one. `../run.sh -s
+load` runs it against every language's server.
+
+- **Clients:** each is a thread with its own `DeviceClient`, so its own
+  Californium endpoint and its own DTLS or TLS session. Each keeps one
+  `CoapClient` per path.
+- **Checks:** every response's code is checked, and its payload is decoded
+  with the generated `DeviceConfig` / `SenmlPack`.
+- **Latency:** recorded per client in nanoseconds; the percentiles come from
+  all of them, sorted.
+- **Pace:** `--rate R` gives each client a fixed schedule, offset so that the
+  clients together send R requests per second.
+
+On one 8-CPU machine, with the load test and the server on it together, 8
+clients and no `--rate`, the Java server answered about 7,600 requests a
+second over UDP, 6,600 over DTLS, 5,000 over TCP and 3,000 over TLS, with no
+errors. 64 DTLS clients ran at about 6,400 requests a second.
+
 ## Talking to another language
 
 ```bash
