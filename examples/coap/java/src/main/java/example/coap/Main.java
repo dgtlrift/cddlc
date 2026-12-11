@@ -15,11 +15,15 @@ public final class Main {
     private static final String USAGE = """
             usage:
               coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]
+                                     [--mcast GROUP:PORT --mcast-if IFACE]
               coap-device client     --uri URI [--pki DIR] [--node NAME] COMMAND
                   get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
               coap-device scenario   --uri URI [--pki DIR] [--node NAME]
               coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
+              coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R] [--max-errors PCT]
+                                     [--features LIST] [--mcast GROUP:PORT --mcast-if IFACE]
               coap-device transports
+              coap-device capabilities
 
             LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
             (default: all)..
@@ -44,7 +48,9 @@ public final class Main {
             case "client" -> client(a);
             case "scenario" -> scenario(a);
             case "loopback" -> loopback(a);
+            case "load" -> load(a);
             case "transports" -> transports();
+            case "capabilities" -> capabilities();
             default -> usage("unknown command '" + a.command + "'");
         };
     }
@@ -56,6 +62,18 @@ public final class Main {
     }
 
     /** One line per transport: {@code udp yes} or {@code sctp no <why>}. */
+    /**
+     * What this app does beyond the scenario, as a server and as a load-test
+     * client: {@code <role> <feature> yes} or {@code <role> <feature> no <why>}.
+     * run.sh runs a load-test phase when the client and the server both have it.
+     */
+    private static int capabilities() {
+        for (String role : List.of("server", "client")) {
+            for (String f : LoadTest.FEATURES) System.out.println(role + " " + f + " yes");
+        }
+        return 0;
+    }
+
     private static int transports() {
         for (Transport t : Transport.values()) {
             System.out.println(t.id + (t.unsupported == null ? " yes" : " no " + t.unsupported));
@@ -76,7 +94,8 @@ public final class Main {
             if (skip != null) System.out.println("SKIP " + t.id + ": " + skip);
             else serve.add(t);
         }
-        try (DeviceServer s = new DeviceServer(a.host, a.port, serve, pki, a.tickMillis)) {
+        try (DeviceServer s = new DeviceServer(a.host, a.port, serve, pki, a.tickMillis, Oscore.load(a.pkiDir),
+                Multicast.parse(a.mcast, a.mcastIf))) {
             for (String u : s.uris()) System.out.println("LISTEN " + u);
             System.out.println("READY");
             System.out.flush();
@@ -159,6 +178,36 @@ public final class Main {
         }
     }
 
+    /**
+     * The load test against the server at --uri: one LOAD line (requests,
+     * errors, requests per second, latency percentiles), and exit 0 when the
+     * error rate is at most --max-errors percent.
+     */
+    private static int load(Args a) throws Exception {
+        if (a.uri == null) return usage("load needs --uri");
+        Transport t = Transport.byScheme(a.uri);
+        String skip = skipReason(t, a.pki());
+        if (skip != null) {
+            System.out.println("SKIP " + t.id + ": " + skip);
+            return 0;
+        }
+        java.util.Set<String> features = new java.util.LinkedHashSet<>();
+        for (String f : a.features.split(",")) {
+            if (f.isBlank()) continue;
+            if (!LoadTest.FEATURES.contains(f.trim())) return usage("unknown feature '" + f + "' " + LoadTest.FEATURES);
+            features.add(f.trim());
+        }
+        boolean ok = true;
+        for (LoadTest.Result r : new LoadTest(a.uri, a.pki(), a.clients, a.seconds, a.rate, a.timeoutMillis, features,
+                Oscore.load(a.pkiDir), Multicast.parse(a.mcast, a.mcastIf)).run(t, a.maxErrors / 100)) {
+            // Each LOAD line says whether it passed: one run prints a line per phase.
+            System.out.println(r.line().startsWith("LOAD ") ? r.line() + " result=" + (r.pass() ? "PASS" : "FAIL") : r.line());
+            System.out.flush();
+            ok &= r.pass();
+        }
+        return ok ? 0 : 1;
+    }
+
     /** Its own server, on free ports, and its own client, over each transport. */
     private static int loopback(Args a) throws Exception {
         Pki pki = a.pki();
@@ -190,6 +239,13 @@ public final class Main {
         long tickMillis = 0;
         long timeoutMillis = 10_000;
         boolean detach;
+        int clients = 8;
+        double seconds = 10;
+        double rate;
+        double maxErrors = 0.1;
+        String features = String.join(",", LoadTest.FEATURES);
+        String mcast;
+        String mcastIf;
         final List<String> rest = new ArrayList<>();
         private Pki pki;
         private boolean pkiLoaded;
@@ -209,6 +265,13 @@ public final class Main {
                     case "--tick-ms" -> tickMillis = Long.parseLong(argv[++i]);
                     case "--timeout-ms" -> timeoutMillis = Long.parseLong(argv[++i]);
                     case "--detach" -> detach = true;
+                    case "--clients" -> clients = Integer.parseInt(argv[++i]);
+                    case "--seconds" -> seconds = Double.parseDouble(argv[++i]);
+                    case "--rate" -> rate = Double.parseDouble(argv[++i]);
+                    case "--max-errors" -> maxErrors = Double.parseDouble(argv[++i]);
+                    case "--features" -> features = argv[++i];
+                    case "--mcast" -> mcast = argv[++i];
+                    case "--mcast-if" -> mcastIf = argv[++i];
                     default -> {
                         if (command == null) command = s;
                         else rest.add(s);

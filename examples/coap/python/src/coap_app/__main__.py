@@ -24,6 +24,7 @@ usage:
   coap-device scenario   --uri URI [--pki DIR] [--node NAME]
   coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
   coap-device transports
+  coap-device capabilities
 
 LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
 (default: all). URI schemes: coap (UDP), coap+tcp, coap+sctp, coaps (DTLS),
@@ -95,6 +96,32 @@ def skip_reason(t: Transport, pki: Optional[Pki]) -> Optional[str]:
     if t.secure and pki is None:
         return "no certificates (--pki DIR)"
     return None
+
+
+# What this app does beyond the scenario, as a server and as a load-test
+# client: "<role> <feature> yes" or "<role> <feature> no <why>". run.sh runs a
+# load-test phase when the client and the server both have it.
+CAPABILITIES = """\
+server con yes
+server non yes
+server observe yes
+server dedup no no /stats resource yet
+server block yes
+server multicast no not yet: aiocoap can join a group (create_server_context multicast=)
+server oscore no not yet: aiocoap has OSCORE (aiocoap[oscore])
+client con no no load test yet
+client non no no load test yet
+client observe no no load test yet
+client dedup no no load test yet
+client block no no load test yet
+client multicast no no load test yet
+client oscore no no load test yet
+"""
+
+
+def capabilities() -> int:
+    print(CAPABILITIES, end="")
+    return 0
 
 
 def transports() -> int:
@@ -231,6 +258,8 @@ def main(argv: list[str]) -> int:
     commands = {"server": server, "client": client, "scenario": scenario, "loopback": loopback}
     if a.command == "transports":
         return transports()
+    if a.command == "capabilities":
+        return capabilities()
     if a.command not in commands:
         return usage(f"unknown command '{a.command}'" if a.command else "no command")
     return asyncio.run(commands[a.command](a))

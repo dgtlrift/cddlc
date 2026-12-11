@@ -45,6 +45,12 @@
       <artifactId>element-connector-tcp-netty</artifactId>
       <version>${californium.version}</version>
     </dependency>
+    <!-- OSCORE (RFC 8613), for the load test's object security. -->
+    <dependency>
+      <groupId>org.eclipse.californium</groupId>
+      <artifactId>cf-oscore</artifactId>
+      <version>${californium.version}</version>
+    </dependency>
     <dependency>
       <groupId>org.slf4j</groupId>
       <artifactId>slf4j-simple</artifactId>

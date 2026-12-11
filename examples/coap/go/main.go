@@ -25,6 +25,7 @@ const usage = `usage:
   coap-device scenario   --uri URI [--pki DIR] [--node NAME]
   coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
   coap-device transports
+  coap-device capabilities
 
 LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
 (default: all). URI schemes: coap (UDP), coap+tcp, coap+sctp, coaps (DTLS),
@@ -32,6 +33,22 @@ coaps+tcp (TLS), coaps+sctp, coaps+sctp-group.
 --pki DIR holds DIR/NAME.key, DIR/NAME.crt and DIR/ca.crt (pki/make-pki.sh);
 NAME defaults to localhost. --port P: coap on P, coaps on P+1 (default 5683;
 0 picks free ports).
+`
+
+const capabilities = `server con yes
+server non yes
+server observe yes
+server dedup no no /stats resource yet
+server block yes
+server multicast no not yet: go-coap can serve a group (net.NewListenUDP and JoinGroup)
+server oscore no not yet: go-coap has OSCORE (net/oscore)
+client con no no load test yet
+client non no no load test yet
+client observe no no load test yet
+client dedup no no load test yet
+client block no no load test yet
+client multicast no no load test yet
+client oscore no no load test yet
 `
 
 // args are the options every command takes, before or after the command.
@@ -159,6 +176,12 @@ func run(argv []string) int {
 		return fail(err.Error())
 	}
 	switch a.command {
+	case "capabilities":
+		// What this app does beyond the scenario, as a server and as a
+		// load-test client: "<role> <feature> yes" or "<role> <feature> no
+		// <why>". run.sh runs a load-test phase when both sides have it.
+		fmt.Print(capabilities)
+		return 0
 	case "transports":
 		for _, t := range Transports {
 			if t.Unsupported == "" {

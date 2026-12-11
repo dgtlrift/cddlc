@@ -80,6 +80,21 @@ static void respond(coap_pdu_t *resp, coap_pdu_code_t code, int format, const ui
     if (len) coap_add_data(resp, len, data);
 }
 
+static void release(coap_session_t *session, void *data) {
+    (void)session;
+    free(data);
+}
+
+/* A 2.05 with a body that may need several messages: libcoap sends it
+ * block-wise (Block2) and frees the copy when it's done. */
+static void respond_body(coap_resource_t *r, coap_session_t *session, const coap_pdu_t *req,
+                         const coap_string_t *query, coap_pdu_t *resp, int format, const bytes_t *b) {
+    uint8_t *copy = malloc(b->len ? b->len : 1);
+    memcpy(copy, b->data, b->len);
+    coap_pdu_set_code(resp, COAP_RESPONSE_CODE_CONTENT);
+    coap_add_data_large_response(r, session, req, resp, query, (uint16_t)format, -1, 0, b->len, copy, release, copy);
+}
+
 /* 4.06 when the client accepts only a format this resource doesn't serve. */
 static bool acceptable(const coap_pdu_t *req, coap_pdu_t *resp, int format) {
     int accept = option_uint(req, COAP_OPTION_ACCEPT);
@@ -105,10 +120,12 @@ static void bad_request(coap_pdu_t *resp, const char *why) {
     respond(resp, COAP_RESPONSE_CODE_BAD_REQUEST, TEXT_PLAIN, (const uint8_t *)why, strlen(why));
 }
 
+/* The whole body: libcoap puts a block-wise one back together
+ * (COAP_BLOCK_SINGLE_BODY) before it calls the handler. */
 static bool payload(const coap_pdu_t *req, bytes_t *out) {
-    size_t len = 0;
+    size_t len = 0, offset = 0, total = 0;
     const uint8_t *data = NULL;
-    if (!coap_get_data(req, &len, &data)) len = 0;
+    if (!coap_get_data_large(req, &len, &data, &offset, &total)) len = 0;
     if (len > sizeof out->data) return false;
     memcpy(out->data, data, len);
     out->len = len;
@@ -117,8 +134,6 @@ static bool payload(const coap_pdu_t *req, bytes_t *out) {
 
 static void get_readings(coap_resource_t *r, coap_session_t *session, const coap_pdu_t *req,
                          const coap_string_t *query, coap_pdu_t *resp) {
-    (void)session;
-    (void)query;
     server_t *s = coap_resource_get_userdata(r);
     if (!acceptable(req, resp, SENML_CBOR)) return;
     senml_pack_t pack;
@@ -128,7 +143,7 @@ static void get_readings(coap_resource_t *r, coap_session_t *session, const coap
         respond(resp, COAP_RESPONSE_CODE_INTERNAL_ERROR, TEXT_PLAIN, (const uint8_t *)why, strlen(why));
         return;
     }
-    respond(resp, COAP_RESPONSE_CODE_CONTENT, SENML_CBOR, out.data, out.len);
+    respond_body(r, session, req, query, resp, SENML_CBOR, &out);
 }
 
 static void post_readings(coap_resource_t *r, coap_session_t *session, const coap_pdu_t *req,
@@ -155,8 +170,6 @@ static void post_readings(coap_resource_t *r, coap_session_t *session, const coa
 
 static void get_config(coap_resource_t *r, coap_session_t *session, const coap_pdu_t *req,
                        const coap_string_t *query, coap_pdu_t *resp) {
-    (void)session;
-    (void)query;
     server_t *s = coap_resource_get_userdata(r);
     if (!acceptable(req, resp, CBOR)) return;
     device_config_t config;
@@ -166,7 +179,7 @@ static void get_config(coap_resource_t *r, coap_session_t *session, const coap_p
         respond(resp, COAP_RESPONSE_CODE_INTERNAL_ERROR, TEXT_PLAIN, (const uint8_t *)why, strlen(why));
         return;
     }
-    respond(resp, COAP_RESPONSE_CODE_CONTENT, CBOR, out.data, out.len);
+    respond_body(r, session, req, query, resp, CBOR, &out);
 }
 
 static void put_config(coap_resource_t *r, coap_session_t *session, const coap_pdu_t *req,

@@ -37,3 +37,10 @@ device-config = {
   ? threshold: float,
   mode: "eco" / "normal" / "boost",
 }
+
+; What the server has done, for the load test's duplicate check: requests it
+; processed, not datagrams it received (a duplicate isn't processed again).
+device-stats = {
+  posts: uint,   ; POSTs to /3303/0 that were processed
+  puts: uint,    ; PUTs to /config that were processed
+}

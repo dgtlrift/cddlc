@@ -17,6 +17,7 @@ import org.eclipse.californium.core.network.CoapEndpoint;
 import org.eclipse.californium.core.server.resources.CoapExchange;
 
 import example.coap.model.DeviceConfig;
+import example.coap.model.DeviceStats;
 import example.coap.model.SenmlPack;
 
 /**
@@ -40,15 +41,28 @@ public final class DeviceServer implements AutoCloseable {
 
     public DeviceServer(String host, int basePort, List<Transport> transports, Pki pki, long tickMillis)
             throws Exception {
+        this(host, basePort, transports, pki, tickMillis, null, null);
+    }
+
+    /**
+     * With {@code oscore}, the UDP endpoint accepts OSCORE-protected requests
+     * from those contexts (and plain ones too); with {@code multicast}, it
+     * also takes requests sent to that group.
+     */
+    public DeviceServer(String host, int basePort, List<Transport> transports, Pki pki, long tickMillis,
+            Oscore oscore, Multicast multicast) throws Exception {
         Readings readings = new Readings();
         CoapResource object = new CoapResource("3303");
         object.setVisible(false);
         object.add(readings);
         server.add(object);
         server.add(new Config());
+        server.add(new Stats());
         for (Transport t : transports) {
             int port = basePort == 0 ? 0 : basePort + t.portOffset;
-            CoapEndpoint ep = t.serverEndpoint(new InetSocketAddress(host, port), pki);
+            boolean udp = t == Transport.UDP;
+            CoapEndpoint ep = t.serverEndpoint(new InetSocketAddress(host, port), pki,
+                    udp && oscore != null ? oscore.serverDb() : null, udp ? multicast : null);
             server.addEndpoint(ep);
         }
         server.start();
@@ -135,6 +149,7 @@ public final class DeviceServer implements AutoCloseable {
             if (!supported(ex, SENML_CBOR)) return;
             try {
                 replace(SenmlPack.decode(ex.getRequestPayload()));
+                POSTS.incrementAndGet();
             } catch (IllegalArgumentException e) {
                 badRequest(ex, e);
                 return;
@@ -165,6 +180,27 @@ public final class DeviceServer implements AutoCloseable {
 
     // ── /config ──────────────────────────────────────────────────────────────
 
+    // ── /stats ───────────────────────────────────────────────────────────────
+
+    /** Requests processed, for the load test's duplicate check: a duplicate isn't processed again. */
+    static final java.util.concurrent.atomic.AtomicLong POSTS = new java.util.concurrent.atomic.AtomicLong();
+    static final java.util.concurrent.atomic.AtomicLong PUTS = new java.util.concurrent.atomic.AtomicLong();
+
+    /** {@code /stats}: a {@code device-stats} map. */
+    static final class Stats extends CoapResource {
+        Stats() {
+            super("stats");
+            getAttributes().setTitle("Requests processed");
+            getAttributes().addContentType(CBOR);
+        }
+
+        @Override
+        public void handleGET(CoapExchange ex) {
+            if (!acceptable(ex, CBOR)) return;
+            ex.respond(ResponseCode.CONTENT, new DeviceStats(POSTS.get(), PUTS.get()).encode(), CBOR);
+        }
+    }
+
     static final class Config extends CoapResource {
         private DeviceConfig config = Senml.defaultConfig();
 
@@ -187,6 +223,7 @@ public final class DeviceServer implements AutoCloseable {
                 // decode() checks every constraint (interval .le 3600): a bad
                 // value never reaches the device's state.
                 config = DeviceConfig.decode(ex.getRequestPayload());
+                PUTS.incrementAndGet();
             } catch (IllegalArgumentException e) {
                 badRequest(ex, e);
                 return;

@@ -16,6 +16,7 @@ static const char USAGE[] =
     "  coap-device scenario   --uri URI [--pki DIR] [--node NAME]\n"
     "  coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]\n"
     "  coap-device transports\n"
+    "  coap-device capabilities\n"
     "\n"
     "LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp\n"
     "(default: all). URI schemes: coap (UDP), coap+tcp, coap+sctp, coaps (DTLS),\n"
@@ -23,6 +24,22 @@ static const char USAGE[] =
     "--pki DIR holds DIR/NAME.key, DIR/NAME.crt and DIR/ca.crt (pki/make-pki.sh);\n"
     "NAME defaults to localhost. --port P: coap on P, coaps on P+1 (default 5683;\n"
     "0 picks free ports).\n";
+
+static const char CAPABILITIES[] =
+    "server con yes\n"
+    "server non yes\n"
+    "server observe yes\n"
+    "server dedup no no /stats resource yet\n"
+    "server block yes\n"
+    "server multicast no not yet: libcoap can join a group (coap_join_mcast_group_intf)\n"
+    "server oscore no not yet: libcoap has OSCORE (coap_context_oscore_server)\n"
+    "client con no no load test yet\n"
+    "client non no no load test yet\n"
+    "client observe no no load test yet\n"
+    "client dedup no no load test yet\n"
+    "client block no no load test yet\n"
+    "client multicast no no load test yet\n"
+    "client oscore no no load test yet\n";
 
 typedef struct {
     const char *command;
@@ -110,7 +127,14 @@ static const char *skip_reason(const transport_t *t, const pki_t *pki) {
 
 static coap_context_t *new_context(void) {
     coap_context_t *ctx = coap_new_context(NULL);
-    if (ctx) coap_context_set_block_mode(ctx, COAP_BLOCK_USE_LIBCOAP | COAP_BLOCK_SINGLE_BODY);
+    if (!ctx) return NULL;
+    coap_context_set_block_mode(ctx, COAP_BLOCK_USE_LIBCOAP | COAP_BLOCK_SINGLE_BODY);
+    /* 512-byte blocks from the start. A client may ask for smaller blocks
+     * part-way through a transfer (RFC 7959 §2.4; Californium does, when a
+     * 1024-byte block and its header won't fit its 1024-byte messages), but
+     * libcoap 4.3.5b answers that with 4.00 "Changing blocksize during
+     * request invalid". */
+    coap_context_set_max_block_size(ctx, 512);
     return ctx;
 }
 
@@ -280,6 +304,13 @@ int main(int argc, char **argv) {
             if (TRANSPORTS[i].unsupported) printf("%s no %s\n", TRANSPORTS[i].id, TRANSPORTS[i].unsupported);
             else printf("%s yes\n", TRANSPORTS[i].id);
         }
+        return 0;
+    }
+    if (!strcmp(a.command, "capabilities")) {
+        /* What this app does beyond the scenario, as a server and as a
+         * load-test client: "<role> <feature> yes" or "<role> <feature> no
+         * <why>". run.sh runs a load-test phase when both sides have it. */
+        fputs(CAPABILITIES, stdout);
         return 0;
     }
     if (!strcmp(a.command, "server")) return cmd_server(&a);

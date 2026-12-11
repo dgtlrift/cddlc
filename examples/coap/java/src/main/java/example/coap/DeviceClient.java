@@ -21,14 +21,28 @@ public final class DeviceClient implements AutoCloseable {
     private final URI base;
     private final CoapEndpoint endpoint;
     private final long timeoutMillis;
+    private final boolean confirmable;
+    private final boolean oscore;
 
     public DeviceClient(URI base, Pki pki, long timeoutMillis) throws Exception {
+        this(base, pki, timeoutMillis, true, null);
+    }
+
+    /**
+     * With {@code confirmable} false, requests are non-confirmable (over UDP
+     * and DTLS; TCP has no message types). With {@code oscore} contexts, every
+     * request is OSCORE-protected (RFC 8613), and so is every response.
+     */
+    public DeviceClient(URI base, Pki pki, long timeoutMillis, boolean confirmable,
+            org.eclipse.californium.oscore.OSCoreCtxDB oscore) throws Exception {
         this.base = base;
         Transport t = Transport.byScheme(base);
         if (t.unsupported != null) throw new UnsupportedOperationException(t.unsupported);
-        this.endpoint = t.clientEndpoint(pki);
+        this.endpoint = t.clientEndpoint(pki, oscore);
         this.endpoint.start();
         this.timeoutMillis = timeoutMillis;
+        this.confirmable = confirmable;
+        this.oscore = oscore != null;
     }
 
     /** A response: its code ({@code 2.05}), Content-Format and payload. */
@@ -51,13 +65,13 @@ public final class DeviceClient implements AutoCloseable {
         return c;
     }
 
+    /** One CoapClient per path, kept: a load test sends thousands of requests. */
+    private final java.util.Map<String, CoapClient> clients = new java.util.concurrent.ConcurrentHashMap<>();
+
     private Reply send(String path, Request req) throws Exception {
-        CoapClient c = client(path);
-        try {
-            return Reply.of(c.advanced(req));
-        } finally {
-            c.shutdown();
-        }
+        if (!confirmable) req.setConfirmable(false);
+        if (oscore) req.getOptions().setOscore(new byte[0]);
+        return Reply.of(clients.computeIfAbsent(path, this::client).advanced(req));
     }
 
     public Reply get(String path, int accept) throws Exception {
@@ -130,6 +144,30 @@ public final class DeviceClient implements AutoCloseable {
         return out;
     }
 
+    /**
+     * Observes {@code path} until the relation is cancelled: each notification
+     * goes to {@code onNotification}. For the load test, which counts them.
+     */
+    public org.eclipse.californium.core.CoapObserveRelation observeAll(String path,
+            java.util.function.Consumer<Reply> onNotification) throws Exception {
+        CoapClient c = client(path);
+        Request req = Request.newGet();
+        req.setObserve();
+        if (!confirmable) req.setConfirmable(false);
+        if (oscore) req.getOptions().setOscore(new byte[0]);
+        return c.observe(req, new CoapHandler() {
+            @Override
+            public void onLoad(CoapResponse r) {
+                onNotification.accept(Reply.of(r));
+            }
+
+            @Override
+            public void onError() {
+                onNotification.accept(new Reply("error", -1, new byte[0]));
+            }
+        });
+    }
+
     /** What runs between notifications. */
     public interface Step {
         void run() throws Exception;
@@ -137,6 +175,7 @@ public final class DeviceClient implements AutoCloseable {
 
     @Override
     public void close() {
+        clients.values().forEach(CoapClient::shutdown);
         endpoint.destroy();
     }
 }
