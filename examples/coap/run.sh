@@ -11,7 +11,8 @@
 #
 # Transports (-t, comma-separated; default all):
 #   clear text:  udp (coap://), tcp (coap+tcp://), sctp (coap+sctp://)
-#   cipher text: dtls (coaps://), tls (coaps+tcp://), dtls-group-sctp (coaps+sctp-group://,
+#   cipher text: dtls (coaps://), tls (coaps+tcp://), dtls-sctp (coaps+sctp://),
+#                dtls-group-sctp (coaps+sctp-group://,
 #                group DTLS over SCTP multicast; experimental)
 # The secure ones authenticate both ends with certificates from one test CA
 # (pki/make-pki.sh): mutual DTLS and mutual TLS. An app that can't do a
@@ -53,7 +54,7 @@ repo="$(cd "$here/../.." && pwd)"
 all_langs=(java)
 
 scenarios="loopback,local,remote"
-transports="udp,tcp,sctp,dtls,tls,dtls-group-sctp"
+transports="udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"
 out=""
 build=1
 langs=()
@@ -205,7 +206,8 @@ untrusted_against() { # scenario server-label server-log client-label client-cmd
 transport_of() {
     case "${1%%://*}" in
         coap) echo udp ;; coap+tcp) echo tcp ;; coap+sctp) echo sctp ;;
-        coaps) echo dtls ;; coaps+tcp) echo tls ;; coaps+sctp-group) echo dtls-group-sctp ;;
+        coaps) echo dtls ;; coaps+tcp) echo tls ;; coaps+sctp) echo dtls-sctp ;;
+        coaps+sctp-group) echo dtls-group-sctp ;;
         *) echo "${1%%://*}" ;;
     esac
 }

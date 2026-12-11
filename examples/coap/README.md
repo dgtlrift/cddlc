@@ -71,6 +71,7 @@ A host needs:
 | `sctp` | `coap+sctp://` | clear text | none: this contract's scheme |
 | `dtls` | `coaps://` | mutual DTLS, X.509 | RFC 7252 §9, DTLS 1.2 (RFC 6347) |
 | `tls` | `coaps+tcp://` | mutual TLS, X.509 | RFC 8323 §9 |
+| `dtls-sctp` | `coaps+sctp://` | mutual DTLS over unicast SCTP, X.509 | DTLS over SCTP (RFC 6083); the scheme is this contract's |
 | `dtls-group-sctp` | `coaps+sctp-group://` | mutual DTLS, then a group key, over SCTP multicast | experimental, see below |
 
 An app that can't do a transport says so (`<app> transports`) and the run
@@ -86,7 +87,8 @@ mDTLS with a group key on SCTP, which stacks two technologies:
 2. **Group DTLS.** Each member authenticates with mutual DTLS (X.509, the same
    CA as the other secure transports). Members are defined in groups, and a
    group shares one bulk encryption key, which protects the group's traffic.
-   Unlike plain DTLS over SCTP (RFC 6083), one record reaches every member.
+   With `dtls-sctp`, each record goes to one peer; here one record reaches
+   every member.
 
 The scheme `coaps+sctp-group://` is this contract's. How the group key is
 distributed and rotated, and the scenario steps for group traffic (a
