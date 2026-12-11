@@ -580,13 +580,19 @@ dependencies = [
 name = "coap-device"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "ccm",
  "cddlc",
  "coap",
  "coap-lite",
+ "hkdf",
+ "libc",
  "minicbor",
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "sha2 0.10.9",
+ "socket2",
  "tokio",
  "webrtc-dtls",
  "webrtc-util",

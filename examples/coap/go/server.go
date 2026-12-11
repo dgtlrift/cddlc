@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	model "coap-device-cbor"
@@ -16,10 +17,12 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/mux"
 	coapnet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/tcp"
 	tcpserver "github.com/plgd-dev/go-coap/v3/tcp/server"
 	"github.com/plgd-dev/go-coap/v3/udp"
+	udpserver "github.com/plgd-dev/go-coap/v3/udp/server"
 )
 
 const (
@@ -28,7 +31,7 @@ const (
 )
 
 // links is /.well-known/core (RFC 6690): go-coap doesn't make it.
-const links = `</3303/0>;ct=112;obs;title="Temperature",</config>;ct=60;title="Device configuration"`
+const links = `</3303/0>;ct=112;obs;title="Temperature",</config>;ct=60;title="Device configuration",</stats>;ct=60;title="Requests processed"`
 
 // observer is a client observing /3303/0: its connection and the token its
 // notifications carry.
@@ -45,6 +48,8 @@ type Device struct {
 	observers map[string]observer
 	seq       uint32
 	ticks     int64
+	// Requests processed (/stats).
+	posts, puts atomic.Uint64
 }
 
 func NewDevice() *Device {
@@ -57,6 +62,7 @@ func (d *Device) Router() *mux.Router {
 	must(r.Handle("/.well-known/core", mux.HandlerFunc(d.wellKnownCore)))
 	must(r.Handle("/3303/0", mux.HandlerFunc(d.readings)))
 	must(r.Handle("/config", mux.HandlerFunc(d.configResource)))
+	must(r.Handle("/stats", mux.HandlerFunc(d.stats)))
 	return r
 }
 
@@ -155,11 +161,31 @@ func (d *Device) readings(w mux.ResponseWriter, r *mux.Message) {
 			badRequest(w, err)
 			return
 		}
+		d.posts.Add(1)
 		d.replace(pack)
 		status(w, codes.Changed)
 	default:
 		status(w, codes.MethodNotAllowed)
 	}
+}
+
+// stats is /stats: a device-stats map of the requests processed, for the
+// load test's duplicate check (go-coap answers a duplicate itself, without
+// calling the handler again).
+func (d *Device) stats(w mux.ResponseWriter, r *mux.Message) {
+	if r.Code() != codes.GET {
+		status(w, codes.MethodNotAllowed)
+		return
+	}
+	if !acceptable(w, r, cbor) {
+		return
+	}
+	payload, err := model.DeviceStats{Posts: d.posts.Load(), Puts: d.puts.Load()}.Encode()
+	if err != nil {
+		respond(w, codes.InternalServerError, message.TextPlain, []byte(err.Error()))
+		return
+	}
+	respond(w, codes.Content, cbor, payload)
 }
 
 func (d *Device) configResource(w mux.ResponseWriter, r *mux.Message) {
@@ -188,6 +214,7 @@ func (d *Device) configResource(w mux.ResponseWriter, r *mux.Message) {
 			return
 		}
 		d.config = c
+		d.puts.Add(1)
 		status(w, codes.Changed)
 	default:
 		status(w, codes.MethodNotAllowed)
@@ -256,10 +283,38 @@ type Server struct {
 	stop    chan struct{}
 }
 
-func StartServer(host string, basePort int, ts []Transport, pki *Pki, tick time.Duration) (*Server, error) {
+// Multicast is a group to serve as well: requests sent to it are answered
+// from the server's own address (RFC 7252 §8.2).
+type Multicast struct {
+	Group *net.UDPAddr
+	Iface *net.Interface
+}
+
+// StartServer serves the device over each transport. With proc, the UDP
+// servers take OSCORE-protected requests (and plain ones); with mc, a UDP
+// server also listens on the group.
+func StartServer(host string, basePort int, ts []Transport, pki *Pki, tick time.Duration,
+	proc *oscore.Processor, mc *Multicast) (*Server, error) {
 	d := NewDevice()
 	router := d.Router()
 	s := &Server{stop: make(chan struct{})}
+	udpOpts := []udpserver.Option{options.WithMux(router)}
+	if proc != nil {
+		udpOpts = append(udpOpts, options.WithOSCORE(proc))
+	}
+	if mc != nil {
+		// Every address, on the group's port, joined to the group.
+		l, err := coapnet.NewListenUDP("udp4", fmt.Sprintf(":%d", mc.Group.Port))
+		if err != nil {
+			return s, err
+		}
+		if err := l.JoinGroup(mc.Iface, mc.Group); err != nil {
+			return s, fmt.Errorf("join %v on %s: %w", mc.Group, mc.Iface.Name, err)
+		}
+		srv := udp.NewServer(udpOpts...)
+		go func() { _ = srv.Serve(l) }()
+		s.closers = append(s.closers, func() { srv.Stop(); _ = l.Close() })
+	}
 	for _, t := range ts {
 		port := 0
 		if basePort != 0 {
@@ -273,7 +328,7 @@ func StartServer(host string, basePort int, ts []Transport, pki *Pki, tick time.
 			if err != nil {
 				return s, err
 			}
-			srv := udp.NewServer(options.WithMux(router))
+			srv := udp.NewServer(udpOpts...)
 			go func() { _ = srv.Serve(l) }()
 			s.closers = append(s.closers, func() { srv.Stop(); _ = l.Close() })
 			bound = l.LocalAddr()

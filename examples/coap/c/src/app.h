@@ -72,10 +72,11 @@ void pki_client(const pki_t *pki, const char *host, coap_dtls_pki_t *setup);
 typedef struct server server_t;
 
 /* Serves the contract's resources on ctx, over each transport; uris gets one
- * URI per transport. tick_ms > 0 turns on the simulated sensor. */
+ * URI per transport. tick_ms > 0 turns on the simulated sensor; mcast
+ * (GROUP:PORT, with mcast_if) also serves that multicast group. */
 server_t *server_start(coap_context_t *ctx, const char *host, int base_port,
                        const transport_t **ts, size_t count, const pki_t *pki,
-                       char uris[][128], unsigned tick_ms);
+                       char uris[][128], unsigned tick_ms, const char *mcast, const char *mcast_if);
 /* Runs the simulated sensor when it's due; call from the event loop. */
 void server_poll(server_t *s);
 void server_free(server_t *s);

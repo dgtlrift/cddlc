@@ -101,6 +101,23 @@ Two aiocoap details the app works around:
 - aiocoap doesn't report the port it bound when given `0`. With `--port 0`,
   the app asks the system for a free port first.
 
+## The server's side of the load test
+
+The server takes every phase of the contract's load test (`capabilities`):
+
+- **`/stats`:** counts the POSTs and PUTs it processed. aiocoap answers a
+  duplicate CON itself, with the same answer, and doesn't call the handler
+  again.
+- **Multicast:** `--mcast GROUP:PORT --mcast-if IFACE` adds a context bound to
+  `::` and the group's port, with `multicast=[(group, iface)]`.
+- **OSCORE:** with `oscore.conf` in `--pki DIR`, the site goes inside aiocoap's
+  `OscoreSiteWrapper`, and the server's credentials hold a context per client
+  ([`oscore_ctx.py`](src/coap_app/oscore_ctx.py)).
+  - aiocoap's `FilesystemSecurityContext` writes its sequence numbers to disk
+    on every message, which a load test can't afford, so these contexts keep
+    them in memory.
+  - OSCORE needs aiocoap's `[oscore]` extra (`requirements.txt`).
+
 ## Talking to Californium (Java)
 
 aiocoap follows RFC 8323 §5.3: each end of a TCP or TLS connection sends a

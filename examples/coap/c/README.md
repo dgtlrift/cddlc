@@ -113,9 +113,23 @@ context for both, so one thread runs both ends.
 **Mutual authentication.** Both ends set up `coap_dtls_pki_t` with the PEM
 files from `--pki`, plus `verify_peer_cert` and `check_common_ca`. A server
 then requires the client's certificate, from the same CA. libcoap doesn't
-check that the server's certificate names the host in the URI, so the client
-does that itself. Its `validate_cn_call_back` (`check_name`) checks the leaf
+check that the server's certificate names the host in the URI (libcoap 4.3.5b;
+develop does, obgm/libcoap#2073), so the client does that itself. Its `validate_cn_call_back` (`check_name`) checks the leaf
 certificate's subjectAltName with OpenSSL's `X509_check_ip_asc` and
 `X509_check_host`, as the other apps' TLS stacks do.
 
 libcoap sends the CSM that RFC 8323 asks for over TCP and TLS.
+
+## The server's side of the load test
+
+`capabilities` lists what the server supports:
+
+| Phase | C server |
+|---|---|
+| `/stats` | yes: counts the POSTs and PUTs it processed |
+| multicast | yes: `--mcast GROUP:PORT --mcast-if IFACE` adds a UDP endpoint on the group's port and calls `coap_join_mcast_group_intf`; the resources carry `COAP_RESOURCE_FLAGS_HAS_MCAST_SUPPORT`, without which libcoap doesn't answer a multicast request |
+| block | yes: 512-byte blocks, bodies up to 8 KB |
+| dedup | **no:** libcoap 4.3.5b runs the handler again for a duplicate CON request; develop has fixed it (obgm/libcoap#1993) |
+| oscore | **no:** libcoap's server has one Sender ID for all its recipients (`coap_new_oscore_recipient`), and the contract gives each client its own |
+
+`COAP_LOG_LEVEL=7 ./build/coap-device server …` shows libcoap's debug log.

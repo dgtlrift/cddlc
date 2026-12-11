@@ -3,6 +3,7 @@
 
 mod client;
 mod model;
+mod oscore;
 mod scenario;
 mod server;
 mod transports;
@@ -19,6 +20,7 @@ use transports::{Pki, Transport, TRANSPORTS};
 
 const USAGE: &str = "usage:
   coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]
+                         [--mcast GROUP:PORT --mcast-if IFACE]
   coap-device client     --uri URI [--pki DIR] [--node NAME] COMMAND
       get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
   coap-device scenario   --uri URI [--pki DIR] [--node NAME]
@@ -37,10 +39,10 @@ NAME defaults to localhost. --port P: coap on P, coaps on P+1 (default 5683;
 const CAPABILITIES: &str = "server con yes
 server non yes
 server observe yes
-server dedup no no /stats resource yet
-server block no the coap-lite server here has no block-wise transfer (RFC 7959)
-server multicast no not yet
-server oscore no not yet: coap-rs has no OSCORE
+server dedup yes
+server block yes
+server multicast yes
+server oscore yes
 client con no no load test yet
 client non no no load test yet
 client observe no no load test yet
@@ -62,6 +64,9 @@ struct Args {
     tick_ms: u64,
     timeout: Duration,
     detach: bool,
+    mcast: Option<String>,
+    mcast_if: Option<String>,
+    pki_dir: Option<String>,
     rest: Vec<String>,
 }
 
@@ -81,6 +86,9 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         tick_ms: 0,
         timeout: Duration::from_secs(10),
         detach: false,
+        mcast: None,
+        mcast_if: None,
+        pki_dir: None,
         rest: vec![],
     };
     let (mut pki_dir, mut node) = (None, "localhost".to_string());
@@ -99,11 +107,14 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--tick-ms" => a.tick_ms = num(val()?)?,
             "--timeout-ms" => a.timeout = Duration::from_millis(num(val()?)?),
             "--detach" => a.detach = true,
+            "--mcast" => a.mcast = Some(val()?),
+            "--mcast-if" => a.mcast_if = Some(val()?),
             _ if a.command.is_none() => a.command = Some(s),
             _ => a.rest.push(s),
         }
     }
     a.pki = Pki::load(pki_dir.as_deref(), &node)?;
+    a.pki_dir = pki_dir;
     Ok(a)
 }
 
@@ -141,8 +152,32 @@ async fn server(a: &Args) -> Result<ExitCode, String> {
             None => serve.push(t),
         }
     }
-    let device = Arc::new(Mutex::new(server::Device::new()));
-    for u in server::start(device, &a.host, a.port, &serve, a.pki.as_ref(), a.tick_ms).await? {
+    let oscore = oscore::Oscore::load(a.pki_dir.as_deref())?;
+    let multicast = match (&a.mcast, &a.mcast_if) {
+        (None, _) => None,
+        (Some(_), None) => return Ok(usage("--mcast needs --mcast-if IFACE")),
+        (Some(spec), Some(iface)) => {
+            let (group, port) = spec.rsplit_once(':').ok_or("--mcast GROUP:PORT")?;
+            let group: std::net::Ipv4Addr = group.parse().map_err(|e| format!("{group}: {e}"))?;
+            Some((
+                group,
+                port.parse::<u16>().map_err(|e| e.to_string())?,
+                iface.as_str(),
+            ))
+        }
+    };
+    let device = Arc::new(Mutex::new(server::Device::new().with_oscore(oscore)));
+    for u in server::start(
+        device,
+        &a.host,
+        a.port,
+        &serve,
+        a.pki.as_ref(),
+        a.tick_ms,
+        multicast,
+    )
+    .await?
+    {
         println!("LISTEN {u}");
     }
     println!("READY");
@@ -158,7 +193,10 @@ async fn server(a: &Args) -> Result<ExitCode, String> {
     } else {
         tokio::select! { _ = stdin => {}, _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
     }
-    Ok(ExitCode::SUCCESS)
+    // Exit here rather than return: tokio::io::stdin() reads on a blocking
+    // thread, and the runtime's shutdown waits for that read, which never
+    // ends while stdin stays open. So a server stopped by SIGTERM would hang.
+    std::process::exit(0)
 }
 
 /// A response's code, then its payload decoded with the generated types.
@@ -253,7 +291,7 @@ async fn loopback(a: &Args) -> Result<ExitCode, String> {
             continue;
         }
         let device = Arc::new(Mutex::new(server::Device::new()));
-        let uris = server::start(device, "127.0.0.1", 0, &[t], a.pki.as_ref(), 0).await?;
+        let uris = server::start(device, "127.0.0.1", 0, &[t], a.pki.as_ref(), 0, None).await?;
         match Client::open(&uris[0], a.pki.as_ref(), a.timeout).await {
             Ok(c) => ok &= Scenario::new(&c, t.id).run().await,
             Err(why) => {

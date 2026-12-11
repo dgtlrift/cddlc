@@ -114,6 +114,33 @@ The client is coap-rs's: `CoAPClient::send`, and `observe_with` for Observe.
   `verify_peer_certificate`. It checks the chain against the CA, and the name
   or IP address in subjectAltName.
 
+## The server's side of the load test
+
+The coap-lite server does what a library would, and takes every phase
+(`capabilities`):
+
+- **Duplicates.** Each request's answer is kept by peer and Message ID, and a
+  duplicate gets the same answer without being processed again (RFC 7252
+  §4.5). Answers are forgotten after `EXCHANGE_LIFETIME` (247 s), or the
+  oldest first once there are 65,536; a queue in arrival order keeps that
+  cheap.
+- **Block-wise (RFC 7959).**
+  - A Block1 upload is put back together by peer and path. Each block but the
+    last gets 2.31 Continue, and a block out of order gets 4.08.
+  - A response larger than a block, or one to a request with Block2, goes out
+    a block at a time: 1024 bytes unless the client asks for a size, and
+    smaller blocks part-way through (late negotiation) are fine.
+- **Multicast.** `--mcast GROUP:PORT --mcast-if IFACE` opens a socket2 socket
+  on `0.0.0.0:PORT` that joins the group on the interface.
+- **OSCORE (RFC 8613).** coap-rs has none, so [`src/oscore.rs`](src/oscore.rs)
+  does the server's side on RustCrypto's AES-CCM and HKDF:
+  - key derivation, the nonce, the AAD and a replay window of 32;
+  - the plain request handed to the server;
+  - the response protected with the request's nonce, under an outer 2.04.
+
+  A request it can't decrypt gets 4.00. Observe notifications aren't
+  protected, since the load test doesn't observe over OSCORE.
+
 ## On another machine
 
 `../run.sh` copies the binary built here to a remote host of the same OS and

@@ -10,7 +10,7 @@ from typing import Optional
 
 import coap_device as model
 
-from . import senml
+from . import oscore_ctx, senml
 from .client import DeviceClient, Reply
 from .scenario import Scenario
 from .server import CBOR, SENML_CBOR, DeviceServer
@@ -19,6 +19,7 @@ from .transports import TRANSPORTS, Pki, Transport, by_id, by_scheme
 USAGE = """\
 usage:
   coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]
+                         [--mcast GROUP:PORT --mcast-if IFACE]
   coap-device client     --uri URI [--pki DIR] [--node NAME] COMMAND
       get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
   coap-device scenario   --uri URI [--pki DIR] [--node NAME]
@@ -50,6 +51,8 @@ class Args:
         self.tick_ms = 0
         self.timeout = 10.0
         self.detach = False
+        self.mcast: Optional[str] = None
+        self.mcast_if: Optional[str] = None
         self.rest: list[str] = []
         it = iter(argv)
         for a in it:
@@ -73,6 +76,10 @@ class Args:
                 self.timeout = int(next(it)) / 1000
             elif a == "--detach":
                 self.detach = True
+            elif a == "--mcast":
+                self.mcast = next(it)
+            elif a == "--mcast-if":
+                self.mcast_if = next(it)
             elif self.command is None:
                 self.command = a
             else:
@@ -105,10 +112,10 @@ CAPABILITIES = """\
 server con yes
 server non yes
 server observe yes
-server dedup no no /stats resource yet
+server dedup yes
 server block yes
-server multicast no not yet: aiocoap can join a group (create_server_context multicast=)
-server oscore no not yet: aiocoap has OSCORE (aiocoap[oscore])
+server multicast yes
+server oscore yes
 client con no no load test yet
 client non no no load test yet
 client observe no no load test yet
@@ -142,7 +149,13 @@ async def server(a: Args) -> int:
         else:
             serve.append(t)
     s = DeviceServer()
-    await s.start(a.host, a.port, serve, a.pki, a.tick_ms)
+    multicast = None
+    if a.mcast:
+        group, _, port = a.mcast.rpartition(":")
+        if not a.mcast_if:
+            return usage("--mcast needs --mcast-if IFACE")
+        multicast = (group, int(port), a.mcast_if)
+    await s.start(a.host, a.port, serve, a.pki, a.tick_ms, oscore_ctx.load(a.pki_dir), multicast)
     for u in s.uris:
         print(f"LISTEN {u}")
     print("READY", flush=True)

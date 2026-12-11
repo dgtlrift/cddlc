@@ -31,3 +31,11 @@ webrtc-util = "0.8"
 rustls = { version = "0.21", features = ["dangerous_configuration"] }
 rustls-pemfile = "2"
 rcgen = "0.11"
+# The multicast phase: joining a group on a named interface.
+socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
+# OSCORE (RFC 8613): coap-rs has none, so the server does it on these.
+aes = "0.8"
+ccm = "0.5"
+hkdf = "0.12"
+sha2 = "0.10"

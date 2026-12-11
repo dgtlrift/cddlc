@@ -183,9 +183,10 @@ Running different stacks against each other shows where they differ:
   handshake failed. The C app builds libcoap without `-DNDEBUG`.
 - **Two DTLS stacks check names only as DNS names.** webrtc-dtls (Rust)
   checks a server's certificate only against a DNS name, so `coaps://127.0.0.1`
-  failed there before any certificate was looked at. libcoap doesn't check the
-  name at all. The Rust and C apps check the subjectAltName themselves, as the
-  Java, Python and Go stacks do.
+  failed there before any certificate was looked at. libcoap 4.3.5b doesn't
+  check the name at all; its develop branch does (obgm/libcoap#2073). The
+  Rust and C apps check the subjectAltName themselves, as the Java, Python and
+  Go stacks do.
 - **A failed handshake can stop a listener.** webrtc-dtls's `accept()`
   returns the error of a client whose handshake failed, such as the
   other-CA check's client. A loop that stopped on it stopped serving everyone.
@@ -202,6 +203,24 @@ Running different stacks against each other shows where they differ:
 - **libcoap's TCP and TLS hold back small writes.** Under observe load, the C
   server over TCP and TLS showed a p99 of about 44 ms, against 5 to 10 ms for
   the others. That's the pattern of Nagle's algorithm meeting delayed ACKs.
+- **OSCORE Sender IDs.** The load test first gave the server one Sender ID
+  (`00`) toward every client. go-coap refused to load contexts that share a
+  Sender Key ("duplicate sender key and common IV"). It was right: RFC 8613
+  §3.3 wants every Sender ID distinct among contexts with one master secret.
+  Californium and aiocoap had accepted it. The server's Sender ID is now
+  distinct per client.
+- **OSCORE models differ.** libcoap's server has a single sender context
+  for all its recipients (`coap_new_oscore_recipient` adds recipient IDs
+  only), with one sequence counter. Californium, aiocoap and go-coap pair a
+  sender with each recipient. Both are sound, but libcoap's can't meet the
+  per-client Sender IDs that the others need, so the C server doesn't take
+  part in the `oscore` phase.
+- **A request that doesn't decrypt.** Californium and aiocoap answer 4.00 or
+  4.01; go-coap doesn't answer at all. Both are allowed (RFC 8613 §8.2).
+- **libcoap 4.3.5b processes duplicates.** A CON request sent twice runs the
+  handler twice in 4.3.5b (`2.01`, then `2.04`, for one PUT), against RFC 7252
+  §4.5's "process ... only once". It's fixed on develop (obgm/libcoap#1993,
+  where in 4.3.5b only a response cache helped).
 - **Map member order.** The generated encoders write members in schema order,
   in every language, so the fixtures are in that order, and a value comes back
   byte for byte from any server.
@@ -330,7 +349,7 @@ the server under test support it. Each app says what it supports:
 ```
 $ <app> capabilities
 server con yes
-server dedup no no /stats resource yet
+server dedup no libcoap 4.3.5b runs the handler again for a duplicate CON request (RFC 7252 §4.5); fixed on develop (obgm/libcoap#1993)
 client oscore no no load test yet
 ```
 
@@ -352,16 +371,30 @@ which side lacks it and why.
   A server that can serves the group with `--mcast GROUP:PORT --mcast-if
   IFACE`, and answers from its unicast address. For now the multicast phase
   runs only between apps on this machine.
-- **`oscore` uses a context per run.** `pki/make-pki.sh DIR oscore` writes
-  `DIR/oscore.conf`: a master secret and salt, the server's Sender ID, and
-  clients 1 to 64. A server with `--pki DIR` takes OSCORE-protected requests
-  from those clients as well as plain ones. Each client starts its sequence
-  numbers from the clock, so a second load test against the same server isn't
-  taken for a replay.
+- **`oscore` uses contexts made per run.** `pki/make-pki.sh DIR oscore`
+  writes `DIR/oscore.conf`: a master secret and salt, `clients=64` and
+  `server_id_base=80`.
+  - Client `i` (1 to 64) has Sender ID `i`; the server's Sender ID toward it
+    is `server_id_base + i` (`0x81` for client 1).
+  - Every Sender ID is distinct, as RFC 8613 §3.3 requires among contexts that
+    share a master secret and salt. Otherwise contexts would share a Sender
+    Key, and a server's own sequence numbers could reuse a nonce.
+  - A server with `--pki DIR` takes OSCORE-protected requests from those
+    clients as well as plain ones.
+  - Each client starts its sequence numbers from the clock, so a second load
+    test against the same server isn't taken for a replay.
+  - A request the server can't decrypt must be refused: a 4.xx, or no answer.
+    RFC 8613 §8.2 says the server "MUST stop processing" it and only "MAY"
+    answer 4.00.
 
 | | Java (Californium) | Python (aiocoap) | Go (go-coap) | C (libcoap) | Rust |
 |---|---|---|---|---|---|
 | **Load test (client)** | all seven | — | — | — | — |
-| **Server** | all seven | con, non, observe, block | con, non, observe, block | con, non, observe, block | con, non, observe |
+| **Server** | all seven | all seven | all seven | con, non, observe, block, multicast | all seven |
 
-Load tests so far: Java (Californium).
+Load tests so far: Java (Californium). The C server's two gaps come from
+libcoap, and each says why (`capabilities`):
+- **`dedup`:** libcoap 4.3.5b runs the handler again for a duplicate CON
+  request, which develop has fixed (obgm/libcoap#1993).
+- **`oscore`:** libcoap's server has one Sender ID for all its recipients,
+  where the contract gives each client its own.

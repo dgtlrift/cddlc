@@ -1,3 +1,4 @@
-# The CoAP library, and the CBOR library the generated code uses.
-aiocoap==0.4.17
+# The CoAP library with its OSCORE support (the load test's oscore phase),
+# and the CBOR library the generated code uses.
+aiocoap[oscore]==0.4.17
 cbor2>=6.0
