@@ -1,0 +1,110 @@
+# CoAP reference application: Python
+
+A CoAP device service and client on [aiocoap](https://aiocoap.readthedocs.io/)
+0.4.17, with the types and CBOR codec cddlc generates from
+[`../schema/coap-device.cddl`](../schema/coap-device.cddl). It follows the
+[shared contract](../README.md): any other language's client works with its
+server, and its client with theirs.
+
+## Build and run
+
+Python 3.11 or later, pip, and cddlc:
+
+```bash
+cd examples/coap/python
+./build.sh                                     # cddlc on PATH
+CDDLC=../../../target/debug/cddlc ./build.sh   # or a given cddlc
+
+./coap-device transports      # udp yes, tcp yes, sctp no ..., dtls no ..., tls yes, ...
+
+../pki/make-pki.sh /tmp/pki ca
+../pki/make-pki.sh /tmp/pki node localhost 127.0.0.1
+./coap-device loopback --pki /tmp/pki
+
+./coap-device server --pki /tmp/pki            # coap :5683, coap+tcp :5683, coaps+tcp :5684
+./coap-device client --uri coaps+tcp://localhost:5684 --pki /tmp/pki get-config
+./coap-device scenario --uri coap://other-host:5683
+```
+
+`build.sh` puts everything in `build/`. `coap-device` runs it with
+`PYTHONPATH` set, so nothing is installed into your Python.
+
+| | |
+|---|---|
+| `build/generated/` | what cddlc generates |
+| `build/lib/` | aiocoap and cbor2, from [`requirements.txt`](requirements.txt) |
+| `build/fixtures/` | the contract's fixtures |
+
+`cbor2` is compiled code, so `build/lib` only works on this machine's
+platform. On another machine, copy the rest and run `./build.sh libs` there;
+that's what `../run.sh` does for a remote host.
+
+## How the generated code comes in
+
+```bash
+cddlc generate ../schema/coap-device.cddl --lang python --output build/generated
+```
+
+This writes the module `coap_device` (`build/generated/coap-device-cbor/src/coap_device.py`),
+with dataclasses for `SenmlPack`, `SenmlRecord`, `DeviceConfig` and
+`DeviceConfigMode`. Each has `encode()` and `decode(data)`, using `cbor2`.
+Nothing generated is checked in; change the schema and rebuild.
+
+[`senml.py`](src/coap_app/senml.py) shows building a pack:
+
+- Members are named after the labels' rules in the schema: `base_name` is
+  `bn` (-2), `name` is `n` (0), `value` is `v` (2).
+- `senml-record`'s optional value choice is one dataclass per alternative,
+  and `SenmlRecord` says which: `SenmlRecord.make_Alt2(SenmlRecordAlt2(name=..., time=..., value=...))`.
+
+## Handlers: CoAP to the codec
+
+[`server.py`](src/coap_app/server.py):
+
+| Request | Handling |
+|---|---|
+| GET | `not_acceptable()` checks Accept (4.06), then `pack.encode()` / `config.encode()` with Content-Format 112 / 60 |
+| PUT / POST | `unsupported()` checks Content-Format (4.15), then `SenmlPack.decode()` / `DeviceConfig.decode()` |
+| A decode error | `decode()` raises `ValueError` (a `DecodeError` saying where and why) for bytes that don't decode *and* for a value that breaks a constraint (`interval .le 3600`); `bad_request()` answers 4.00 with its message |
+
+The server stores the decoded value and encodes it again for each GET.
+
+**Observe:** `Readings` is an aiocoap `ObservableResource`. Calling
+`updated_state()` sends a notification to every observer, and
+`update_observation_count()` tells it how many observers there are.
+`Readings.tick()` is the simulated sensor (`--tick-ms N`, off by default); a real device reads its sensor
+there, or wherever a new value arrives.
+
+## Transports
+
+[`transports.py`](src/coap_app/transports.py):
+
+| Transport | aiocoap | |
+|---|---|---|
+| `udp` (`coap://`) | `udp6` | |
+| `tcp` (`coap+tcp://`) | `tcpserver`, `tcpclient` | |
+| `tls` (`coaps+tcp://`) | `tlsserver`, `tlsclient` | mutual: see below |
+| `dtls` (`coaps://`) | SKIP | aiocoap's DTLS (tinydtls) has pre-shared keys only, not X.509 certificates |
+| `sctp`, `dtls-sctp`, `dtls-group-sctp` | SKIP | aiocoap has no SCTP transport |
+
+**Mutual TLS:**
+- The server's `ssl.SSLContext` requires the client's certificate
+  (`CERT_REQUIRED`, CA from `--pki`), with ALPN `coap` (RFC 8323 §4.2). aiocoap
+  takes it through `create_server_context(..., _ssl_context=...)`.
+- aiocoap's TLS client can be given a CA, but not a certificate of its own.
+  `use_client_certificate()` replaces its `TLSClient._ssl_context_factory` to
+  return a context that presents one.
+
+Two aiocoap details the app works around:
+- Given a port `P`, aiocoap's TLS server listens on `P + 1`, coaps' place next
+  to coap. The app gives it one less.
+- aiocoap doesn't report the port it bound when given `0`. With `--port 0`,
+  the app asks the system for a free port first.
+
+## Talking to Californium (Java)
+
+aiocoap follows RFC 8323 §5.3: each end of a TCP or TLS connection sends a
+Capabilities and Settings Message (CSM) first, and a connection without one is
+aborted ("No CSM received"). Californium 3.14 doesn't send one, so the Java
+app sends it itself (`examples/coap/java`, `Csm.java`). Any other CoAP over
+TCP peer has to send a CSM to talk to this app.

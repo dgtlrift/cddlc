@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Runs the Python CoAP reference application (after ./build.sh).
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="$here/src:$here/build/generated/coap-device-cbor/src:$here/build/lib${PYTHONPATH:+:$PYTHONPATH}"
+export COAP_FIXTURES="${COAP_FIXTURES:-$here/build/fixtures}"
+exec "${PYTHON:-python3}" -m coap_app "$@"

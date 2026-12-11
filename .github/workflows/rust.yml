@@ -193,8 +193,19 @@ jobs:
       # language (no Dart harness yet).
       if: matrix.lang != 'dart'
       run: scripts/interop.sh ${{ matrix.lang }}
-    - name: CoAP reference application
-      # Its server and client over UDP, TCP, DTLS and TLS (mutual
-      # authentication), in one process and in two (examples/coap/README.md).
+    # The CoAP reference applications (examples/coap/README.md): each one's
+    # server and client in one process, then every server with every client,
+    # over UDP, TCP, DTLS and TLS with mutual authentication. In the Java job,
+    # which also sets up Python and Go for it.
+    - if: matrix.lang == 'java'
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - if: matrix.lang == 'java'
+      uses: actions/setup-go@v7
+      with:
+        go-version: 'stable'
+        cache: false
+    - name: CoAP reference applications
       if: matrix.lang == 'java'
-      run: examples/coap/run.sh -s loopback,local java
+      run: examples/coap/run.sh -s loopback,local java python go

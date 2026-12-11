@@ -46,8 +46,9 @@ library.
 
 Two things about the generated types (see [`Senml.java`](src/main/java/example/coap/Senml.java)):
 
-- **Integer labels** name the member after the number: `field0` is `n` (0),
-  `fieldMinus2` is `bn` (-2), `field2` is `v` (2).
+- **Integer labels** are named after their rules in the schema
+  (`base-name = -2`): `baseName` is `bn` (-2), `name` is `n` (0), `value` is
+  `v` (2).
 - **`senml-record`'s optional value choice** becomes one record type per
   alternative: `SenmlRecord.Alt1` (no value) to `Alt5` (`vd`).
   `Senml.temperature(name, celsius, time)` shows building one.
@@ -68,7 +69,7 @@ ways.
 
 **Observe:** `/3303/0` is observable (`setObservable(true)`), and each change
 calls `changed()`, which Californium turns into a notification for every
-observer. `Readings.tick()` is the simulated sensor: a real device reads its
+observer. `Readings.tick()` is the simulated sensor (`--tick-ms N`, off by default): a real device reads its
 sensor there, or wherever a new value arrives, stores it with `replace()` and
 calls `changed()`.
 
@@ -80,10 +81,18 @@ Californium endpoint for each:
 | Transport | Server | Client |
 |---|---|---|
 | `udp` (`coap://`) | `UDPConnector` | `UDPConnector` on port 0 |
-| `tcp` (`coap+tcp://`) | `TcpServerConnector` | `TcpClientConnector` |
+| `tcp` (`coap+tcp://`) | `TcpServerConnector`, sending a CSM | `TcpClientConnector`, sending a CSM |
 | `dtls` (`coaps://`) | Scandium `DTLSConnector`, `DTLS_CLIENT_AUTHENTICATION_MODE = NEEDED` | `DTLSConnector`, `CLIENT_ONLY` |
-| `tls` (`coaps+tcp://`) | `TlsServerConnector`, `TLS_CLIENT_AUTHENTICATION_MODE = NEEDED` | `TlsClientConnector` |
+| `tls` (`coaps+tcp://`) | `TlsServerConnector`, `TLS_CLIENT_AUTHENTICATION_MODE = NEEDED`, sending a CSM | `TlsClientConnector`, sending a CSM |
 | `sctp`, `dtls-sctp`, `dtls-group-sctp` | Californium has no SCTP connector: SKIP | |
+
+**CSM:** RFC 8323 §5.3 has each end of a TCP or TLS connection send a
+Capabilities and Settings Message first, and treat a connection without one
+as an error. Californium 3.14 doesn't send one, so stacks that check, such as
+aiocoap (Python), abort the connection. [`Csm.java`](src/main/java/example/coap/Csm.java)
+subclasses the four connectors and adds a Netty handler that writes an empty
+CSM (`00 e1`: every setting at its default) when the connection comes up.
+Californium already ignores the CSM it receives.
 
 Both ends present an X.509 certificate from `--pki DIR`
 ([`Pki.java`](src/main/java/example/coap/Pki.java) reads the PEM files with
