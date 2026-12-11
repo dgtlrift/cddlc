@@ -38,8 +38,12 @@ public enum Transport {
     SCTP("sctp", "coap+sctp", false, 0, "Californium has no SCTP connector"),
     DTLS("dtls", "coaps", true, 1, null),
     TLS("tls", "coaps+tcp", true, 1, null),
+    /** Mutual DTLS over unicast SCTP (RFC 6083). */
     DTLS_SCTP("dtls-sctp", "coaps+sctp", true, 1,
-            "Californium has no SCTP connector, so no DTLS over SCTP (RFC 6083)");
+            "Californium has no SCTP connector, so no DTLS over SCTP (RFC 6083)"),
+    /** Mutual DTLS for each member, then one group key for the group's traffic, over SCTP multicast. */
+    DTLS_GROUP_SCTP("dtls-group-sctp", "coaps+sctp-group", true, 1,
+            "Californium has no SCTP connector, no SCTP multicast and no DTLS group keys");
 
     /** The name on the command line and in reports. */
     public final String id;
@@ -64,7 +68,7 @@ public enum Transport {
         for (Transport t : values()) {
             if (t.id.equals(id.toLowerCase(Locale.ROOT))) return t;
         }
-        throw new IllegalArgumentException("unknown transport '" + id + "' (udp, tcp, sctp, dtls, tls, dtls-sctp)");
+        throw new IllegalArgumentException("unknown transport '" + id + "' (udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp)");
     }
 
     public static Transport byScheme(URI uri) {
@@ -72,7 +76,7 @@ public enum Transport {
             if (t.scheme.equals(uri.getScheme())) return t;
         }
         throw new IllegalArgumentException("unknown URI scheme in " + uri
-                + " (coap, coap+tcp, coap+sctp, coaps, coaps+tcp, coaps+sctp)");
+                + " (coap, coap+tcp, coap+sctp, coaps, coaps+tcp, coaps+sctp, coaps+sctp-group)");
     }
 
     /** A server endpoint listening on {@code address}. */

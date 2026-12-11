@@ -21,8 +21,10 @@ public final class Main {
               coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
               coap-device transports
 
-            LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp (default: all).
-            URI schemes: coap (UDP), coap+tcp, coap+sctp, coaps (DTLS), coaps+tcp (TLS), coaps+sctp.
+            LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
+            (default: all)..
+            URI schemes: coap (UDP), coap+tcp, coap+sctp, coaps (DTLS), coaps+tcp (TLS), coaps+sctp,
+            coaps+sctp-group.
             --pki DIR holds DIR/NAME.pem and DIR/ca.crt (pki/make-pki.sh); NAME defaults to localhost.
             --port P: coap on P, coaps on P+1 (default 5683; 0 picks free ports).
             """;
@@ -180,7 +182,7 @@ public final class Main {
         String command;
         String host = "127.0.0.1";
         int port = 5683;
-        String transports = "udp,tcp,sctp,dtls,tls,dtls-sctp";
+        String transports = "udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp";
         Path pkiDir;
         String node = "localhost";
         URI uri;

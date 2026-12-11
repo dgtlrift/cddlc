@@ -15,7 +15,7 @@ cd examples/coap/java
 mvn package                                  # cddlc on PATH
 mvn package -Dcddlc=../../../target/debug/cddlc
 
-java -jar target/coap-device.jar transports  # udp yes, tcp yes, sctp no ..., dtls yes, tls yes, dtls-sctp no ...
+java -jar target/coap-device.jar transports  # udp yes, tcp yes, sctp no ..., dtls yes, tls yes, dtls-sctp no ..., dtls-group-sctp no ...
 
 ../pki/make-pki.sh /tmp/pki ca
 ../pki/make-pki.sh /tmp/pki node localhost 127.0.0.1
@@ -83,7 +83,7 @@ Californium endpoint for each:
 | `tcp` (`coap+tcp://`) | `TcpServerConnector` | `TcpClientConnector` |
 | `dtls` (`coaps://`) | Scandium `DTLSConnector`, `DTLS_CLIENT_AUTHENTICATION_MODE = NEEDED` | `DTLSConnector`, `CLIENT_ONLY` |
 | `tls` (`coaps+tcp://`) | `TlsServerConnector`, `TLS_CLIENT_AUTHENTICATION_MODE = NEEDED` | `TlsClientConnector` |
-| `sctp`, `dtls-sctp` | Californium has no SCTP connector: SKIP | |
+| `sctp`, `dtls-sctp`, `dtls-group-sctp` | Californium has no SCTP connector: SKIP | |
 
 Both ends present an X.509 certificate from `--pki DIR`
 ([`Pki.java`](src/main/java/example/coap/Pki.java) reads the PEM files with
