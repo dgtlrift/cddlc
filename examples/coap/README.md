@@ -71,16 +71,27 @@ A host needs:
 | `sctp` | `coap+sctp://` | clear text | none: this contract's scheme |
 | `dtls` | `coaps://` | mutual DTLS, X.509 | RFC 7252 §9, DTLS 1.2 (RFC 6347) |
 | `tls` | `coaps+tcp://` | mutual TLS, X.509 | RFC 8323 §9 |
-| `dtls-sctp` | `coaps+sctp://` | mutual DTLS over SCTP, with a group key | RFC 6083; to be defined, see below |
+| `dtls-group-sctp` | `coaps+sctp-group://` | mutual DTLS, then a group key, over SCTP multicast | experimental, see below |
 
 An app that can't do a transport says so (`<app> transports`) and the run
 reports SKIP with the reason. No CoAP library chosen so far has SCTP; Linux
 also needs the `sctp` kernel module (`modprobe sctp`) for it.
 
-**`dtls-sctp` is provisional.** CoAP over SCTP has no standard, and DTLS over
-SCTP (RFC 6083) isn't in the common CoAP stacks. What "group key" means here
-(a key shared by a group of nodes, as Group OSCORE has, or a pre-shared DTLS
-key) will be pinned down with the first app that supports SCTP.
+**`dtls-group-sctp` is experimental**, and no CoAP stack has it yet. It's
+mDTLS with a group key on SCTP, which stacks two technologies:
+
+1. **SCTP multicast.** SCTP is a unicast protocol; sending to a group needs an
+   experimental extension, such as the one in
+   [IEEE 5491182](https://ieeexplore.ieee.org/document/5491182).
+2. **Group DTLS.** Each member authenticates with mutual DTLS (X.509, the same
+   CA as the other secure transports). Members are defined in groups, and a
+   group shares one bulk encryption key, which protects the group's traffic.
+   Unlike plain DTLS over SCTP (RFC 6083), one record reaches every member.
+
+The scheme `coaps+sctp-group://` is this contract's. How the group key is
+distributed and rotated, and the scenario steps for group traffic (a
+notification to every member, a member that has left not reading it), are
+defined with the first app that implements it (dgtlrift/cddlc#368).
 
 ### Certificates
 
