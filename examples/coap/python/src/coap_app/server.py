@@ -153,7 +153,10 @@ class DeviceServer:
             self.contexts.append(ctx)
             h = f"[{host}]" if ":" in host else host
             self.uris.append(f"{t.scheme}://{h}:{port}")
-        self._sensor = asyncio.create_task(self._tick(tick_ms))
+        # The simulated sensor, when asked for (--tick-ms): off by default, so
+        # nothing but a client changes the readings.
+        if tick_ms > 0:
+            self._sensor = asyncio.create_task(self._tick(tick_ms))
 
     async def _tick(self, tick_ms: int) -> None:
         while True:

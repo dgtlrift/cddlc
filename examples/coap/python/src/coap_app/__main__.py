@@ -46,7 +46,7 @@ class Args:
         self.node = "localhost"
         self.uri: Optional[str] = None
         self.count = 3
-        self.tick_ms = 200
+        self.tick_ms = 0
         self.timeout = 10.0
         self.detach = False
         self.rest: list[str] = []

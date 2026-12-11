@@ -120,13 +120,22 @@ public final class Scenario {
         return null;
     }
 
-    /** Three notifications, each a SenML pack that decodes. */
+    /**
+     * Observe, then POST the readings fixture twice: three notifications (the
+     * registration's, then one per POST), each a pack that decodes, the last
+     * the fixture's bytes.
+     */
     private String observe() throws Exception {
-        var got = client.observe("/3303/0", 3, 15_000);
+        byte[] want = Senml.fixture("readings");
+        var got = client.observe("/3303/0", 3, 15_000,
+                () -> client.post("/3303/0", want, DeviceServer.SENML_CBOR));
         if (got.size() < 3) return "expected 3 notifications, got " + got.size();
         for (var r : got) {
             if (!r.code().equals("2.05")) return expect("2.05", r);
             SenmlPack.decode(r.payload());
+        }
+        if (!Arrays.equals(got.get(2).payload(), want)) {
+            return "expected the last notification " + hex(want) + ", got " + hex(got.get(2).payload());
         }
         return null;
     }

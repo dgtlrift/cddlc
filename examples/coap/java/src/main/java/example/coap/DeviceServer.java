@@ -58,8 +58,12 @@ public final class DeviceServer implements AutoCloseable {
             if (h.contains(":")) h = "[" + h + "]";
             uris.add(ep.getUri().getScheme() + "://" + h + ":" + a.getPort());
         }
-        // The simulated sensor: a new reading while someone observes.
-        sensor.scheduleAtFixedRate(readings::tick, tickMillis, tickMillis, TimeUnit.MILLISECONDS);
+        // The simulated sensor, when asked for (--tick-ms): a new reading
+        // every tick while someone observes. Off by default, so nothing but a
+        // client changes the readings.
+        if (tickMillis > 0) {
+            sensor.scheduleAtFixedRate(readings::tick, tickMillis, tickMillis, TimeUnit.MILLISECONDS);
+        }
     }
 
     /** Where it listens, one URI per transport: {@code coaps+tcp://127.0.0.1:41234}. */

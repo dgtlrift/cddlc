@@ -10,6 +10,7 @@ languages, transports and machines.
 |---|---|---|---|
 | Java | [`java/`](java/) | [Eclipse Californium](https://eclipse.dev/californium/) 3.14 (`org.eclipse.californium:californium-core`, `scandium`, `element-connector-tcp-netty`) | udp, tcp, dtls, tls |
 | Python | [`python/`](python/) | [aiocoap](https://aiocoap.readthedocs.io/) 0.4.17 (`pip install aiocoap`) | udp, tcp, tls |
+| Go | [`go/`](go/) | [go-coap](https://github.com/plgd-dev/go-coap) 3.9 and [pion/dtls](https://github.com/pion/dtls) 3.1 (`github.com/plgd-dev/go-coap/v3`) | udp, tcp, dtls, tls |
 
 The other languages follow (dgtlrift/cddlc#196 to #207); #195 records each
 one's library choice.
@@ -17,10 +18,11 @@ one's library choice.
 Every pair of these apps passes the scenario over every transport both
 support, on one machine and across two:
 
-| Server ↓ / client → | Java | Python |
-|---|---|---|
-| **Java** | udp, tcp, dtls, tls | udp, tcp, tls |
-| **Python** | udp, tcp, tls | udp, tcp, tls |
+| Server ↓ / client → | Java | Python | Go |
+|---|---|---|---|
+| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls |
+| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls |
+| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls |
 
 ## Running them
 
@@ -141,6 +143,17 @@ Running different stacks against each other shows where they differ:
 - **aiocoap's DTLS has no certificates.** It uses tinydtls with pre-shared
   keys only, so the Python app can't do mutual DTLS with X.509, and reports
   `dtls` as SKIP.
+- **Observations outlive their clients.** A client that ends without
+  cancelling its observation can stay registered for a while: over UDP until
+  a notification is rejected, over TCP until the server notices the closed
+  connection. aiocoap's client doesn't send a deregistration over TCP.
+  - With a timer-driven sensor, a server kept changing the readings for an
+    observer that had gone, and the next client's POST-then-GET saw a sensor
+    reading. So nothing changes the readings on a timer unless `--tick-ms`
+    asks for it, and the `observe` step makes its own notifications with
+    POSTs.
+  - A server shouldn't wait on a notification to a client that may have gone.
+    The Go app sends each one on its own goroutine.
 - **Map member order.** The generated encoders write members in schema order,
   in every language, so the fixtures are in that order, and a value comes back
   byte for byte from any server.
@@ -180,14 +193,15 @@ byte for byte.
   decoder's message as text. The stored value doesn't change.
 - A missing or wrong Content-Format: **4.15**. An Accept the resource can't
   produce: **4.06**.
-- The server starts with the `config-default` configuration. Its simulated
-  sensor adds a reading every 200 ms, but only while `/3303/0` is observed,
-  so a GET after a POST returns what was posted.
+- The server starts with the `config-default` configuration.
+- Only clients change the readings. `server --tick-ms N` turns on a simulated
+  sensor, which adds a reading every N ms while `/3303/0` is observed; it's
+  off by default, for the reason under "What the apps found".
 
 ### Command line
 
 ```
-<app> server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME]
+<app> server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]
 <app> client     --uri URI [--pki DIR] [--node NAME] get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
 <app> scenario   --uri URI [--pki DIR] [--node NAME]
 <app> loopback   [--transports LIST] [--pki DIR] [--node NAME]
@@ -216,7 +230,9 @@ What `scenario` and `loopback` run against a server, one line per step,
 5. `put-config content-format`: PUT with Content-Format 0 (text/plain): 4.15;
    unchanged.
 6. `post-readings`: POST `readings`, then GET: the same bytes.
-7. `observe`: three notifications, each a pack that decodes.
+7. `observe`: observe `/3303/0`, and after each notification but the last,
+   POST `readings`: three notifications (the registration's, then one per
+   POST), each a pack that decodes, the last `readings`' bytes.
 
 The scenario sets the configuration itself (step 2), so a server can serve
 any number of clients one after another.

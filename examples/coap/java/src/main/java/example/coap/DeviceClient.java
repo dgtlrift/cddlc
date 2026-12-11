@@ -93,8 +93,12 @@ public final class DeviceClient implements AutoCloseable {
         }
     }
 
-    /** The first {@code count} notifications of {@code path}'s observation, then cancels it. */
-    public List<Reply> observe(String path, int count, long waitMillis) throws Exception {
+    /**
+     * The first {@code count} notifications of {@code path}'s observation,
+     * then cancels it. After each notification but the last, {@code next} runs
+     * (the scenario POSTs there, so the next notification comes).
+     */
+    public List<Reply> observe(String path, int count, long waitMillis, Step next) throws Exception {
         LinkedBlockingQueue<Reply> got = new LinkedBlockingQueue<>();
         CoapClient c = client(path);
         CoapObserveRelation rel = c.observe(new CoapHandler() {
@@ -116,6 +120,7 @@ public final class DeviceClient implements AutoCloseable {
                 Reply r = left > 0 ? got.poll(left, TimeUnit.MILLISECONDS) : null;
                 if (r == null) break;
                 out.add(r);
+                if (out.size() < count && next != null) next.run();
             }
         } finally {
             rel.proactiveCancel();
@@ -123,6 +128,11 @@ public final class DeviceClient implements AutoCloseable {
             c.shutdown();
         }
         return out;
+    }
+
+    /** What runs between notifications. */
+    public interface Step {
+        void run() throws Exception;
     }
 
     @Override

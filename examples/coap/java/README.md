@@ -69,7 +69,7 @@ ways.
 
 **Observe:** `/3303/0` is observable (`setObservable(true)`), and each change
 calls `changed()`, which Californium turns into a notification for every
-observer. `Readings.tick()` is the simulated sensor: a real device reads its
+observer. `Readings.tick()` is the simulated sensor (`--tick-ms N`, off by default): a real device reads its
 sensor there, or wherever a new value arrives, stores it with `replace()` and
 calls `changed()`.
 

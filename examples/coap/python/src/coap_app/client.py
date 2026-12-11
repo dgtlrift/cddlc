@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import aiocoap
 from aiocoap import Code, Message
@@ -84,18 +84,34 @@ class DeviceClient:
         r = await self.get("/.well-known/core")
         return re.findall(r"<([^>]*)>", r.text())
 
-    async def observe(self, path: str, count: int, wait: float) -> list[Reply]:
-        """The first ``count`` notifications of ``path``'s observation, then cancels it."""
+    async def observe(
+        self,
+        path: str,
+        count: int,
+        wait: float,
+        between: Optional[Callable[[], Awaitable[object]]] = None,
+    ) -> list[Reply]:
+        """The first ``count`` notifications of ``path``'s observation, then
+        cancels it. After each notification but the last, ``between`` runs (the
+        scenario POSTs there, so the next notification comes)."""
         req = Message(code=Code.GET, uri=self.base + path, observe=0)
         pr = self.ctx.request(req)
         got: list[Reply] = []
 
+        async def next_one() -> None:
+            if len(got) < count and between is not None:
+                await between()
+
         async def collect() -> None:
             got.append(Reply.of(await pr.response))
+            await next_one()
+            if len(got) >= count:
+                return
             async for m in pr.observation:
-                if len(got) >= count:
-                    break
                 got.append(Reply.of(m))
+                if len(got) >= count:
+                    return
+                await next_one()
 
         try:
             await asyncio.wait_for(collect(), wait)

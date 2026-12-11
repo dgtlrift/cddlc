@@ -72,7 +72,7 @@ The server stores the decoded value and encodes it again for each GET.
 **Observe:** `Readings` is an aiocoap `ObservableResource`. Calling
 `updated_state()` sends a notification to every observer, and
 `update_observation_count()` tells it how many observers there are.
-`Readings.tick()` is the simulated sensor; a real device reads its sensor
+`Readings.tick()` is the simulated sensor (`--tick-ms N`, off by default); a real device reads its sensor
 there, or wherever a new value arrives.
 
 ## Transports

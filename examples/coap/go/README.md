@@ -1,0 +1,108 @@
+# CoAP reference application: Go
+
+A CoAP device service and client on [go-coap](https://github.com/plgd-dev/go-coap)
+v3.9 and [pion/dtls](https://github.com/pion/dtls) v3, with the types and
+CBOR codec cddlc generates from [`../schema/coap-device.cddl`](../schema/coap-device.cddl).
+It follows the [shared contract](../README.md): any other language's client
+works with its server, and its client with theirs.
+
+## Build and run
+
+Go 1.26 or later, which go-coap 3.9 needs: an older `go` with
+`GOTOOLCHAIN=auto` (the default) downloads it. You also need cddlc.
+
+```bash
+cd examples/coap/go
+./build.sh                                     # cddlc on PATH
+CDDLC=../../../target/debug/cddlc ./build.sh   # or a given cddlc
+
+./build/coap-device transports   # udp yes, tcp yes, sctp no ..., dtls yes, tls yes, ...
+
+../pki/make-pki.sh /tmp/pki ca
+../pki/make-pki.sh /tmp/pki node localhost 127.0.0.1
+./build/coap-device loopback --pki /tmp/pki
+
+./build/coap-device server --pki /tmp/pki      # coap :5683, coap+tcp :5683, coaps :5684, coaps+tcp :5684
+./build/coap-device client --uri coaps://localhost:5684 --pki /tmp/pki get-config
+./build/coap-device scenario --uri coap+tcp://other-host:5683
+```
+
+`build/coap-device` is one static binary, with the fixtures built into it, so
+it runs on any machine of its platform with nothing installed. Build it for
+another platform with `GOOS=linux GOARCH=arm64 ./build.sh`; `../run.sh` does
+that for each remote host, from the host's `uname`.
+
+## How the generated code comes in
+
+[`build.sh`](build.sh) runs cddlc first:
+
+```bash
+cddlc generate ../schema/coap-device.cddl --lang go --output build/generated
+```
+
+That writes the module `coap-device-cbor` (package `coapdevice`), and
+[`go.mod`](go.mod) points to it:
+
+```
+require coap-device-cbor v0.0.0
+replace coap-device-cbor => ./build/generated/coap-device-cbor
+```
+
+The app imports it as `model "coap-device-cbor"`. Each type has `Encode()`
+and `DecodeT(data)`; the CBOR is fxamacker/cbor's. Nothing generated is
+checked in; change the schema and rebuild. `go.sum` is checked in, covering
+the generated module's dependency too.
+
+[`senml.go`](senml.go) shows building a pack:
+
+- Members are named after the labels' rules in the schema: `BaseName` is `bn`
+  (-2), `Name` is `n` (0), `Value` is `v` (2).
+- An optional member is a pointer. A `number` member is `any`: an `int64`,
+  `uint64` or `float64`.
+- `senml-record`'s optional value choice is one struct per alternative, and
+  `NewSenmlRecordAlt2(SenmlRecordAlt2{...})` says which.
+
+## Handlers: CoAP to the codec
+
+[`server.go`](server.go) routes the contract's URIs with go-coap's
+`mux.Router`:
+
+| Request | Handling |
+|---|---|
+| GET | `acceptable()` checks Accept (4.06), then `pack.Encode()` / `config.Encode()` with Content-Format 112 / 60 |
+| PUT / POST | `supported()` checks Content-Format (4.15), then `DecodeSenmlPack()` / `DecodeDeviceConfig()` |
+| A decode error | `Decode...` returns an error (a `*DecodeError` saying where and why) for bytes that don't decode *and* for a value that breaks a constraint (`interval .le 3600`); `badRequest()` answers 4.00 with its message |
+| `/.well-known/core` | go-coap doesn't make it, so `wellKnownCore()` serves the links |
+
+**Observe:** go-coap leaves observations to the app.
+- **Register:** a GET with Observe 0 records the connection and token. A GET
+  with Observe 1, or the connection closing, removes them.
+- **Notify:** `replace()` stores a new pack and sends each observer a
+  notification with the next sequence number, each on its own goroutine. Over
+  UDP a confirmable notification waits for an acknowledgement, and a client
+  that has gone never sends one. A notification that fails drops its observer.
+- **Sensor:** `tick()` is the simulated sensor (`--tick-ms N`, off by default).
+  A real device reads its sensor there, or wherever a new value arrives.
+
+## Transports
+
+[`transports.go`](transports.go), [`server.go`](server.go), [`client.go`](client.go):
+
+| Transport | Server | Client |
+|---|---|---|
+| `udp` (`coap://`) | `net.NewListenUDP`, `udp.NewServer` | `udp.Dial` |
+| `tcp` (`coap+tcp://`) | `net.NewTCPListener`, `tcp.NewServer` | `tcp.Dial` |
+| `dtls` (`coaps://`) | `net.NewDTLSListener` with a pion `dtls.Config`, `dtls.NewServer` | `dtls.Dial` |
+| `tls` (`coaps+tcp://`) | `net.NewTLSListener`, `tcp.NewServer` | `tcp.Dial` with `options.WithTLS` |
+| `sctp`, `dtls-sctp`, `dtls-group-sctp` | go-coap has no SCTP transport: SKIP | |
+
+**Mutual authentication:**
+- Servers require the client's certificate: `ClientAuth:
+  RequireAndVerifyClientCert`, in both crypto/tls and pion/dtls.
+- Clients present theirs and check the server's against the URI's host
+  (`ServerName`).
+- TLS uses ALPN `coap` (RFC 8323 §4.2).
+- go-coap sends the CSM RFC 8323 asks for over TCP and TLS.
+
+A client connection gets no context: go-coap ends a connection when the
+context it was dialed with ends. Each request has its own timeout instead.

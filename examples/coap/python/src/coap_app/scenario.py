@@ -100,12 +100,19 @@ class Scenario:
         return None
 
     async def observe(self) -> Optional[str]:
-        """Three notifications, each a SenML pack that decodes."""
-        got = await self.client.observe("/3303/0", 3, 15)
+        """Observe, then POST the readings fixture twice: three notifications
+        (the registration's, then one per POST), each a pack that decodes, the
+        last the fixture's bytes."""
+        want = senml.fixture("readings")
+        got = await self.client.observe(
+            "/3303/0", 3, 15, lambda: self.client.post("/3303/0", want, SENML_CBOR)
+        )
         if len(got) < 3:
             return f"expected 3 notifications, got {len(got)}"
         for r in got:
             if r.code != "2.05":
                 return _expect("2.05", r)
             model.SenmlPack.decode(r.payload)
+        if got[2].payload != want:
+            return f"expected the last notification {want.hex()}, got {got[2].payload.hex()}"
         return None

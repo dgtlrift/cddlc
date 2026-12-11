@@ -24,7 +24,7 @@
 #   -o DIR        where the run's logs, certificates and results go
 #                 (default target/coap-run/<time>-<pid>)
 #   --no-build    use the apps as already built
-#   LANG...       the apps to run (default: every app this script knows: java python)
+#   LANG...       the apps to run (default: every app this script knows: java python go)
 #
 # Environment:
 #   CDDLC                  the cddlc the builds run (default: target/debug/cddlc,
@@ -51,7 +51,7 @@ set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-all_langs=(java python)
+all_langs=(java python go)
 
 scenarios="loopback,local,remote"
 transports="udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"
@@ -116,6 +116,18 @@ remote_needs_python() {
 }
 remote_setup_python() { echo "./build.sh libs"; }
 remote_python() { echo "./coap-device"; }
+
+# Go: go-coap. A static binary, built here for the host's platform
+# (host_goos and host_goarch, from its uname), so the host needs nothing.
+needs_go() { command -v go >/dev/null || echo "go (1.26 or later, or GOTOOLCHAIN=auto)"; }
+build_go() { CDDLC="$CDDLC" "$here/go/build.sh"; }
+app_go() { APP=("$here/go/build/coap-device"); }
+stage_go() {
+    (cd "$here/go" && CGO_ENABLED=0 GOOS="$host_goos" GOARCH="$host_goarch" \
+        go build -trimpath -o "$1/coap-device" .)
+}
+remote_needs_go() { echo "true"; }
+remote_go() { echo "./coap-device"; }
 
 # ── Results ───────────────────────────────────────────────────────────────────
 # results.tsv: scenario, server, client, transport, PASS/FAIL/SKIP, detail.
@@ -344,6 +356,13 @@ elif has "$scenarios" remote; then
             continue
         fi
         read -r here_ip _ there_ip _ <<<"$conn"
+        # The host's platform, for apps built here for it (Go).
+        read -r host_os host_arch <<<"$("${ssh_cmd[@]}" "$h" 'uname -s -m' 2>>"$hlog")"
+        host_goos="$(echo "${host_os:-Linux}" | tr 'A-Z' 'a-z')"
+        case "${host_arch:-x86_64}" in
+            x86_64|amd64) host_goarch=amd64 ;; aarch64|arm64) host_goarch=arm64 ;;
+            armv7l|armv6l) host_goarch=arm ;; i?86) host_goarch=386 ;; *) host_goarch="$host_arch" ;;
+        esac
         hostname_part="${h#*@}"
         here_name="here-$hid" there_name="host-$hid"
         "$here/pki/make-pki.sh" "$pki" node "$here_name" localhost 127.0.0.1 "$here_ip" "$(hostname)"
@@ -356,7 +375,11 @@ elif has "$scenarios" remote; then
         remote_ready=()
         for l in "${ready[@]}"; do
             mkdir -p "$stage/$l"
-            "stage_$l" "$stage/$l"
+            if ! "stage_$l" "$stage/$l" >>"$hlog" 2>&1; then
+                say "remote: $h: can't prepare $l for it (see $hlog)"
+                row remote "$l@${h#*@}" "$l" all FAIL "can't prepare the app for the host (see $hlog)"
+                continue
+            fi
             missing="$("${ssh_cmd[@]}" "$h" "$(remote_needs_$l)" 2>>"$hlog")"
             if [[ -n "$missing" ]]; then
                 say "remote: $h: $l skipped, missing $missing"
