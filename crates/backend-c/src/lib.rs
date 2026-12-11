@@ -31,6 +31,7 @@ impl Backend for CBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "C", true)?;
+        DCBOR.with(|d| d.set(opts.dcbor));
         if let Some(msg) = unsupported_recursion(module) {
             return Err(CodegenError::new(msg));
         }
@@ -212,6 +213,34 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("    return (int)len;");
     w.line("}");
     w.blank();
+    if !opts.dcbor {
+        // nanocbor writes a float in the shortest form that keeps its value
+        // (a float64 1.5 as a half); these keep the width the CDDL gives it,
+        // as the other languages do. dCBOR wants the shortest form.
+        for (name, ty, bits, head, n) in [
+            ("cddlc_fmt_float32", "float", "uint32_t", "0xfa", 4),
+            ("cddlc_fmt_float64", "double", "uint64_t", "0xfb", 8),
+        ] {
+            w.line(&format!(
+                "/* Writes a {}-bit float at that width. */",
+                n * 8
+            ));
+            w.line(&format!(
+                "static inline int {name}(nanocbor_encoder_t *enc, {ty} value)"
+            ));
+            w.line("{");
+            w.line(&format!(
+                "    union {{ {ty} f; {bits} u; }} v = {{ value }};"
+            ));
+            w.line(&format!("    uint8_t b[{}] = {{ {head} }};", n + 1));
+            w.line(&format!(
+                "    for (int i = 0; i < {n}; ++i) b[{n} - i] = (uint8_t)(v.u >> (8 * i));"
+            ));
+            w.line("    return cddlc_put_item(enc, b, sizeof b);");
+            w.line("}");
+            w.blank();
+        }
+    }
 
     // ── Error codes ───────────────────────────────────────────────────────────
     w.line("typedef enum {");
@@ -1601,15 +1630,26 @@ fn prim_choice_c(cs: &[TypeRef]) -> Option<Vec<Primitive>> {
     (alts.len() > 1).then_some(alts)
 }
 
+thread_local! {
+    /// Whether this generation is dCBOR (`--dcbor`): floats then take the
+    /// shortest form that keeps their value.
+    static DCBOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn c_encode_call(p: &Primitive, expr: &str) -> String {
     match p {
         Primitive::Bool => format!("nanocbor_fmt_bool(enc, {expr})"),
         Primitive::Null | Primitive::Undefined => "nanocbor_fmt_null(enc)".into(),
         Primitive::Uint => format!("nanocbor_fmt_uint(enc, {expr})"),
         Primitive::Int => format!("nanocbor_fmt_int(enc, {expr})"),
-        Primitive::Float32 => format!("nanocbor_fmt_float(enc, {expr})"),
-        Primitive::Float64 | Primitive::Float => format!("nanocbor_fmt_double(enc, {expr})"),
+        // A float16 is written as nanocbor shortens it: a half when exact.
         Primitive::Float16 => format!("nanocbor_fmt_float(enc, {expr})"),
+        Primitive::Float32 if DCBOR.with(|d| d.get()) => format!("nanocbor_fmt_float(enc, {expr})"),
+        Primitive::Float64 | Primitive::Float if DCBOR.with(|d| d.get()) => {
+            format!("nanocbor_fmt_double(enc, {expr})")
+        }
+        Primitive::Float32 => format!("cddlc_fmt_float32(enc, {expr})"),
+        Primitive::Float64 | Primitive::Float => format!("cddlc_fmt_float64(enc, {expr})"),
         Primitive::Bstr => format!("nanocbor_put_bstr(enc, {expr}.ptr, {expr}.len)"),
         // The encoded item, written back unchanged (dgtlrift/cddlc#178).
         Primitive::Any => format!("cddlc_put_item(enc, {expr}.ptr, {expr}.len)"),
