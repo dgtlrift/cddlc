@@ -196,7 +196,7 @@ jobs:
     # The CoAP reference applications (examples/coap/README.md): each one's
     # server and client in one process, then every server with every client,
     # over UDP, TCP, DTLS and TLS with mutual authentication. In the Java job,
-    # which also sets up Python and Go for it.
+    # which also sets up Python and Go for it; C builds libcoap from source.
     - if: matrix.lang == 'java'
       uses: actions/setup-python@v7
       with:
@@ -208,4 +208,4 @@ jobs:
         cache: false
     - name: CoAP reference applications
       if: matrix.lang == 'java'
-      run: examples/coap/run.sh -s loopback,local java python go
+      run: examples/coap/run.sh -s loopback,local java python go c

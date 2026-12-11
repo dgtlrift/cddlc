@@ -11,6 +11,7 @@ languages, transports and machines.
 | Java | [`java/`](java/) | [Eclipse Californium](https://eclipse.dev/californium/) 3.14 (`org.eclipse.californium:californium-core`, `scandium`, `element-connector-tcp-netty`) | udp, tcp, dtls, tls |
 | Python | [`python/`](python/) | [aiocoap](https://aiocoap.readthedocs.io/) 0.4.17 (`pip install aiocoap`) | udp, tcp, tls |
 | Go | [`go/`](go/) | [go-coap](https://github.com/plgd-dev/go-coap) 3.9 and [pion/dtls](https://github.com/pion/dtls) 3.1 (`github.com/plgd-dev/go-coap/v3`) | udp, tcp, dtls, tls |
+| C | [`c/`](c/) | [libcoap](https://libcoap.net/) 4.3.5b with OpenSSL (built by `build.sh`; apt `libcoap3-dev`) | udp, tcp, dtls, tls |
 
 The other languages follow (dgtlrift/cddlc#196 to #207); #195 records each
 one's library choice.
@@ -18,11 +19,12 @@ one's library choice.
 Every pair of these apps passes the scenario over every transport both
 support, on one machine and across two:
 
-| Server ↓ / client → | Java | Python | Go |
-|---|---|---|---|
-| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls |
-| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls |
-| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls |
+| Server ↓ / client → | Java | Python | Go | C |
+|---|---|---|---|---|
+| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls |
+| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls |
+| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls |
+| **C** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls |
 
 ## Running them
 
@@ -154,6 +156,17 @@ Running different stacks against each other shows where they differ:
     POSTs.
   - A server shouldn't wait on a notification to a client that may have gone.
     The Go app sends each one on its own goroutine.
+- **The C codec wrote floats at their shortest width.** NanoCBOR's float
+  writers shorten a value that fits, so `30.5` went out as a half float
+  (`f9 4fa0`) where the other languages write the double the schema's `float`
+  gives (`fb 403e…`). That broke the byte-for-byte checks, and for a
+  `float64` member it isn't even what the schema allows. cddlc's C backend
+  now writes each float at its width, as its C++ backend already did; dCBOR
+  keeps the shortest form.
+- **libcoap's certificate callback, built with `NDEBUG`.** libcoap 4.3.5b
+  fills in the certificate it gives the name-check callback inside an
+  `assert()`. In a Release build that's compiled out, and every DTLS and TLS
+  handshake failed. The C app builds libcoap without `-DNDEBUG`.
 - **Map member order.** The generated encoders write members in schema order,
   in every language, so the fixtures are in that order, and a value comes back
   byte for byte from any server.
