@@ -24,7 +24,7 @@
 #   -o DIR        where the run's logs, certificates and results go
 #                 (default target/coap-run/<time>-<pid>)
 #   --no-build    use the apps as already built
-#   LANG...       the apps to run (default: every app this script knows: java python go)
+#   LANG...       the apps to run (default: every app this script knows: java python go c)
 #
 # Environment:
 #   CDDLC                  the cddlc the builds run (default: target/debug/cddlc,
@@ -51,7 +51,7 @@ set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-all_langs=(java python go)
+all_langs=(java python go c)
 
 scenarios="loopback,local,remote"
 transports="udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"
@@ -128,6 +128,22 @@ stage_go() {
 }
 remote_needs_go() { echo "true"; }
 remote_go() { echo "./coap-device"; }
+
+# C: libcoap with OpenSSL. A host builds it from the generated code sent to it
+# (./build.sh app), and builds libcoap too if it hasn't one.
+c_tools='for t in cc cmake pkg-config curl; do command -v $t >/dev/null || echo $t; done; [ -e /usr/include/openssl/ssl.h ] || pkg-config --exists openssl || echo "OpenSSL headers (libssl-dev)"'
+needs_c() { bash -c "$c_tools"; }
+build_c() { CDDLC="$CDDLC" "$here/c/build.sh"; }
+app_c() { APP=("$here/c/build/coap-device"); }
+stage_c() {
+    tar -C "$here/c" --exclude=./build/cmake --exclude=./build/libcoap --exclude=./build/coap-device -cf - . \
+        | tar -C "$1" -xf -
+    mkdir -p "$1/fixtures"
+    cp "$here"/schema/fixtures/*.cbor "$1/fixtures/"
+}
+remote_needs_c() { echo "$c_tools"; }
+remote_setup_c() { echo "./build.sh app"; }
+remote_c() { echo "env COAP_FIXTURES=fixtures build/coap-device"; }
 
 # ── Results ───────────────────────────────────────────────────────────────────
 # results.tsv: scenario, server, client, transport, PASS/FAIL/SKIP, detail.
