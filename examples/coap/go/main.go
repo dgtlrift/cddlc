@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 
 const usage = `usage:
   coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]
+                         [--mcast GROUP:PORT --mcast-if IFACE]
   coap-device client     --uri URI [--pki DIR] [--node NAME] COMMAND
       get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
   coap-device scenario   --uri URI [--pki DIR] [--node NAME]
@@ -38,10 +40,10 @@ NAME defaults to localhost. --port P: coap on P, coaps on P+1 (default 5683;
 const capabilities = `server con yes
 server non yes
 server observe yes
-server dedup no no /stats resource yet
+server dedup yes
 server block yes
-server multicast no not yet: go-coap can serve a group (net.NewListenUDP and JoinGroup)
-server oscore no not yet: go-coap has OSCORE (net/oscore)
+server multicast yes
+server oscore yes
 client con no no load test yet
 client non no no load test yet
 client observe no no load test yet
@@ -64,6 +66,8 @@ type args struct {
 	tick       time.Duration
 	timeout    time.Duration
 	detach     bool
+	mcast      string
+	mcastIf    string
 	rest       []string
 	pki        *Pki
 }
@@ -114,6 +118,10 @@ func parse(argv []string) (*args, error) {
 		case "--timeout-ms":
 			n, err = num(&i)
 			a.timeout = time.Duration(n) * time.Millisecond
+		case "--mcast":
+			a.mcast, err = next(&i)
+		case "--mcast-if":
+			a.mcastIf, err = next(&i)
 		case "--detach":
 			a.detach = true
 		default:
@@ -220,7 +228,23 @@ func server(a *args) int {
 			serve = append(serve, t)
 		}
 	}
-	s, err := StartServer(a.host, a.port, serve, a.pki, a.tick)
+	proc, err := LoadOscore(a.pkiDir)
+	if err != nil {
+		return fail(err.Error())
+	}
+	var mc *Multicast
+	if a.mcast != "" {
+		group, err := net.ResolveUDPAddr("udp4", a.mcast)
+		if err != nil {
+			return fail("--mcast GROUP:PORT: " + err.Error())
+		}
+		iface, err := net.InterfaceByName(a.mcastIf)
+		if err != nil {
+			return fail("--mcast-if: " + err.Error())
+		}
+		mc = &Multicast{Group: group, Iface: iface}
+	}
+	s, err := StartServer(a.host, a.port, serve, a.pki, a.tick, proc, mc)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "coap-device:", err)
 		return 1
@@ -374,7 +398,7 @@ func loopback(a *args) int {
 			fmt.Printf("SKIP %s: %s\n", t.ID, why)
 			continue
 		}
-		s, err := StartServer("127.0.0.1", 0, []Transport{t}, a.pki, a.tick)
+		s, err := StartServer("127.0.0.1", 0, []Transport{t}, a.pki, a.tick, nil, nil)
 		if err != nil {
 			fmt.Printf("FAIL %s discover: %v\n", t.ID, err)
 			ok = false

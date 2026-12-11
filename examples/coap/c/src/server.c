@@ -24,6 +24,9 @@ struct server {
     unsigned tick_ms;
     uint64_t next_tick_ms;
     int64_t ticks;
+    /* Requests processed (/stats): libcoap answers a duplicate without
+     * calling the handler again. */
+    uint64_t posts, puts;
 };
 
 static uint64_t now_ms(void) {
@@ -164,6 +167,7 @@ static void post_readings(coap_resource_t *r, coap_session_t *session, const coa
         return;
     }
     s->pack = in;
+    s->posts++;
     respond(resp, COAP_RESPONSE_CODE_CHANGED, -1, NULL, 0);
     coap_resource_notify_observers(r, NULL);
 }
@@ -202,7 +206,22 @@ static void put_config(coap_resource_t *r, coap_session_t *session, const coap_p
         return;
     }
     s->config = in;
+    s->puts++;
     respond(resp, COAP_RESPONSE_CODE_CHANGED, -1, NULL, 0);
+}
+
+/* /stats: a device-stats map, for the load test's duplicate check. */
+static void get_stats(coap_resource_t *r, coap_session_t *session, const coap_pdu_t *req,
+                      const coap_string_t *query, coap_pdu_t *resp) {
+    server_t *s = coap_resource_get_userdata(r);
+    if (!acceptable(req, resp, CBOR)) return;
+    device_stats_t stats = {.posts = s->posts, .puts = s->puts};
+    bytes_t out;
+    nanocbor_encoder_t enc;
+    nanocbor_encoder_init(&enc, out.data, sizeof out.data);
+    coap_device_device_stats_encode(&enc, &stats);
+    out.len = nanocbor_encoded_len(&enc);
+    respond_body(r, session, req, query, resp, CBOR, &out);
 }
 
 /* ── Start-up ──────────────────────────────────────────────────────────────── */
@@ -238,7 +257,7 @@ static uint16_t free_port(const char *host, bool stream) {
 
 server_t *server_start(coap_context_t *ctx, const char *host, int base_port,
                        const transport_t **ts, size_t count, const pki_t *pki,
-                       char uris[][128], unsigned tick_ms) {
+                       char uris[][128], unsigned tick_ms, const char *mcast, const char *mcast_if) {
     server_t *s = calloc(1, sizeof *s);
     initial_pack(&s->pack);
     if (!fixture("config-default", &s->config)) {
@@ -248,7 +267,10 @@ server_t *server_start(coap_context_t *ctx, const char *host, int base_port,
     s->tick_ms = tick_ms;
     s->next_tick_ms = now_ms() + tick_ms;
 
-    s->readings = coap_resource_init(coap_make_str_const("3303/0"), 0);
+    /* COAP_RESOURCE_FLAGS_HAS_MCAST_SUPPORT: libcoap answers a request sent
+     * to a multicast group only for resources that say they take one. */
+    int flags = mcast ? COAP_RESOURCE_FLAGS_HAS_MCAST_SUPPORT : 0;
+    s->readings = coap_resource_init(coap_make_str_const("3303/0"), flags);
     coap_resource_set_userdata(s->readings, s);
     coap_register_request_handler(s->readings, COAP_REQUEST_GET, get_readings);
     coap_register_request_handler(s->readings, COAP_REQUEST_POST, post_readings);
@@ -257,13 +279,20 @@ server_t *server_start(coap_context_t *ctx, const char *host, int base_port,
     coap_add_attr(s->readings, coap_make_str_const("title"), coap_make_str_const("\"Temperature\""), 0);
     coap_add_resource(ctx, s->readings);
 
-    coap_resource_t *config = coap_resource_init(coap_make_str_const("config"), 0);
+    coap_resource_t *config = coap_resource_init(coap_make_str_const("config"), flags);
     coap_resource_set_userdata(config, s);
     coap_register_request_handler(config, COAP_REQUEST_GET, get_config);
     coap_register_request_handler(config, COAP_REQUEST_PUT, put_config);
     coap_add_attr(config, coap_make_str_const("ct"), coap_make_str_const("60"), 0);
     coap_add_attr(config, coap_make_str_const("title"), coap_make_str_const("\"Device configuration\""), 0);
     coap_add_resource(ctx, config);
+
+    coap_resource_t *stats = coap_resource_init(coap_make_str_const("stats"), flags);
+    coap_resource_set_userdata(stats, s);
+    coap_register_request_handler(stats, COAP_REQUEST_GET, get_stats);
+    coap_add_attr(stats, coap_make_str_const("ct"), coap_make_str_const("60"), 0);
+    coap_add_attr(stats, coap_make_str_const("title"), coap_make_str_const("\"Requests processed\""), 0);
+    coap_add_resource(ctx, stats);
 
     if (pki && pki->loaded) {
         coap_dtls_pki_t setup;
@@ -284,6 +313,26 @@ server_t *server_start(coap_context_t *ctx, const char *host, int base_port,
             return NULL;
         }
         snprintf(uris[i], 128, strchr(host, ':') ? "%s://[%s]:%u" : "%s://%s:%u", t->scheme, host, port);
+    }
+    if (mcast) {
+        /* The group (GROUP:PORT, --mcast): an endpoint on every address and
+         * the group's port, joined to the group on --mcast-if. Answers go out
+         * from the server's address (RFC 7252 §8.2). */
+        char group[64];
+        const char *colon = strrchr(mcast, ':');
+        coap_address_t any;
+        if (!colon || (size_t)(colon - mcast) >= sizeof group) {
+            fprintf(stderr, "coap-device: --mcast GROUP:PORT, got %s\n", mcast);
+            return NULL;
+        }
+        memcpy(group, mcast, (size_t)(colon - mcast));
+        group[colon - mcast] = 0;
+        if (!resolve("0.0.0.0", (uint16_t)atoi(colon + 1), SOCK_DGRAM, &any) ||
+            !coap_new_endpoint(ctx, &any, COAP_PROTO_UDP) ||
+            coap_join_mcast_group_intf(ctx, group, mcast_if) != 0) {
+            fprintf(stderr, "coap-device: can't serve multicast group %s on %s\n", mcast, mcast_if ? mcast_if : "?");
+            return NULL;
+        }
     }
     return s;
 }

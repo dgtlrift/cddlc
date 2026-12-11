@@ -9,7 +9,8 @@ import asyncio
 from typing import Optional
 
 import aiocoap
-from aiocoap import Code, Message, resource
+from aiocoap import Code, Message, credentials, resource
+from aiocoap.oscore_sitewrapper import OscoreSiteWrapper
 
 import coap_device as model
 
@@ -73,6 +74,7 @@ class Readings(resource.ObservableResource):
             return r
         try:
             self.pack = model.SenmlPack.decode(request.payload)
+            STATS["posts"] += 1
         except ValueError as e:
             return bad_request(e)
         self.updated_state()
@@ -87,6 +89,22 @@ class Readings(resource.ObservableResource):
         self.ticks += 1
         self.pack = senml.reading(self.ticks)
         self.updated_state()
+
+
+# Requests processed, for the load test's duplicate check: aiocoap's message
+# layer answers a duplicate without calling the handler again.
+STATS = {"posts": 0, "puts": 0}
+
+
+class Stats(resource.Resource):
+    """``/stats``: a ``device-stats`` map."""
+
+    ct = CBOR
+    title = "Requests processed"
+
+    async def render_get(self, request: Message) -> Message:
+        stats = model.DeviceStats(posts=STATS["posts"], puts=STATS["puts"])
+        return not_acceptable(request, CBOR) or Message(payload=stats.encode(), content_format=CBOR)
 
 
 class Config(resource.Resource):
@@ -111,6 +129,7 @@ class Config(resource.Resource):
             # decode() checks every constraint (interval .le 3600): a bad value
             # never reaches the device's state.
             self.config = model.DeviceConfig.decode(request.payload)
+            STATS["puts"] += 1
         except ValueError as e:
             return bad_request(e)
         return Message(code=Code.CHANGED)
@@ -127,6 +146,7 @@ class DeviceServer:
         )
         self.site.add_resource(["3303", "0"], self.readings)
         self.site.add_resource(["config"], Config())
+        self.site.add_resource(["stats"], Stats())
         self.contexts: list[aiocoap.Context] = []
         self.uris: list[str] = []
         self._sensor: Optional[asyncio.Task] = None
@@ -138,21 +158,42 @@ class DeviceServer:
         transports: list[Transport],
         pki: Optional[Pki],
         tick_ms: int,
+        oscore: Optional[credentials.CredentialsMap] = None,
+        multicast: Optional[tuple[str, int, str]] = None,
     ) -> None:
+        """With ``oscore`` contexts, requests may be OSCORE-protected (plain
+        ones still work); with ``multicast`` (group, port, interface), the
+        server also answers requests sent to that group."""
+        site = OscoreSiteWrapper(self.site, oscore) if oscore is not None else self.site
         for t in transports:
             port = base_port + t.port_offset if base_port else free_port(host, t.stream)
             # aiocoap's TLS server listens on the port it's given plus one (5683
             # becomes coaps' 5684), so it's given one less.
             bind_port = port - 1 if t.server == "tlsserver" else port
             ctx = await aiocoap.Context.create_server_context(
-                self.site,
+                site,
                 bind=(host, bind_port),
                 transports=[t.server],
                 _ssl_context=pki.server_context() if t.secure else None,
+                server_credentials=oscore,
             )
             self.contexts.append(ctx)
             h = f"[{host}]" if ":" in host else host
             self.uris.append(f"{t.scheme}://{h}:{port}")
+        if multicast is not None:
+            # A context on the group's port, every address, that joins the
+            # group on the interface; it answers from its own address
+            # (RFC 7252 §8.2).
+            group, port, iface = multicast
+            self.contexts.append(
+                await aiocoap.Context.create_server_context(
+                    site,
+                    bind=("::", port),
+                    transports=["udp6"],
+                    multicast=[(group, iface)],
+                    server_credentials=oscore,
+                )
+            )
         # The simulated sensor, when asked for (--tick-ms): off by default, so
         # nothing but a client changes the readings.
         if tick_ms > 0:

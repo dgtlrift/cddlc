@@ -506,16 +506,18 @@ public final class LoadTest {
     // ── OSCORE ───────────────────────────────────────────────────────────────
 
     /**
-     * First, a client whose key is wrong must be refused with a 4.xx; then the
-     * mix, every request and response protected, client i with Sender ID i+1.
+     * First, a client whose key is wrong must be refused: a 4.xx, or no answer
+     * at all, since RFC 8613 §8.2 says a server that can't decrypt a request
+     * "MUST stop processing" it and only "MAY" answer 4.00. Then the mix,
+     * every request and response protected, client i with Sender ID i+1.
      */
     private Result oscorePhase(String label, double maxErrorRate) throws Exception {
         String base = uri.toString();
         String refused;
-        try (DeviceClient bad = new DeviceClient(uri, pki, timeoutMillis, true, oscore.clientDb(base, clients, true))) {
+        try (DeviceClient bad = new DeviceClient(uri, pki, 3000, true, oscore.clientDb(base, clients, true))) {
             DeviceClient.Reply r = bad.get("/config", DeviceServer.CBOR);
-            refused = r.code().startsWith("4.") ? null
-                    : "a request with a wrong OSCORE key got " + r.code() + ", not 4.xx";
+            refused = r.code().startsWith("4.") || r.code().equals("timeout") ? null
+                    : "a request with a wrong OSCORE key got " + r.code() + ", not 4.xx or no answer";
         } catch (Exception e) {
             // Californium may refuse the unprotected error response itself.
             refused = null;

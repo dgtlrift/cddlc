@@ -7,15 +7,17 @@
 //! this is a small server on coap-lite, coap-rs's message layer: one
 //! function, `handle`, answers a request; UDP and DTLS only carry packets.
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, VecDeque};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use coap_lite::{CoapOption, MessageClass, MessageType, Packet, RequestType, ResponseType};
 use tokio::net::UdpSocket;
 use webrtc_util::conn::{Conn, Listener};
 
 use crate::model::{self, DeviceConfig, SenmlPack};
+use crate::oscore::{Oscore, Refusal};
 use crate::transports::{Kind, Pki, Transport};
 
 pub const SENML_CBOR: u32 = 112;
@@ -24,7 +26,17 @@ const LINK_FORMAT: u32 = 40;
 const TEXT_PLAIN: u32 = 0;
 
 const LINKS: &str =
-    "</3303/0>;ct=112;obs;title=\"Temperature\",</config>;ct=60;title=\"Device configuration\"";
+    "</3303/0>;ct=112;obs;title=\"Temperature\",</config>;ct=60;title=\"Device configuration\",\
+                     </stats>;ct=60;title=\"Requests processed\"";
+
+/// RFC 7252 §4.8.2: how long a Message ID can come back.
+const EXCHANGE_LIFETIME: Duration = Duration::from_secs(247);
+
+/// How many recent answers to keep for duplicates.
+const RECENT_MAX: usize = 65_536;
+
+/// Block2's size when the client doesn't ask for one: 1024 bytes (SZX 6).
+const DEFAULT_SZX: u32 = 6;
 
 /// Where a packet goes back to: a UDP peer, or a DTLS connection.
 #[derive(Clone)]
@@ -63,6 +75,18 @@ pub struct Device {
     seq: u32,
     ticks: i64,
     mid: u16,
+    /// Requests processed (/stats).
+    posts: u64,
+    puts: u64,
+    /// The answer to each recent request, by peer and Message ID: a
+    /// duplicate gets the same answer and isn't processed again (RFC 7252 §4.5).
+    recent: HashMap<(SocketAddr, u16), Option<Packet>>,
+    /// `recent`'s keys, oldest first, to forget them in order.
+    recent_order: VecDeque<(Instant, (SocketAddr, u16))>,
+    /// Block1 uploads in progress, by peer and path (RFC 7959 §2.5).
+    uploads: HashMap<(SocketAddr, String), Vec<u8>>,
+    /// OSCORE contexts, when the server has oscore.conf.
+    oscore: Option<Oscore>,
 }
 
 pub fn uint(v: u32) -> Vec<u8> {
@@ -135,7 +159,142 @@ impl Device {
             seq: 0,
             ticks: 0,
             mid: 1,
+            posts: 0,
+            puts: 0,
+            recent: HashMap::new(),
+            recent_order: VecDeque::new(),
+            uploads: HashMap::new(),
+            oscore: None,
         }
+    }
+
+    /// With OSCORE contexts: protected requests are unprotected for
+    /// `handle`, and their responses protected (plain requests still work).
+    pub fn with_oscore(mut self, oscore: Option<Oscore>) -> Self {
+        self.oscore = oscore;
+        self
+    }
+
+    /// The answer to a packet: duplicates first, then OSCORE, then
+    /// block-wise, then the request itself.
+    fn respond(&mut self, req: &Packet, peer: &Peer) -> (Option<Packet>, Vec<(Peer, Packet)>) {
+        let is_request = matches!(req.header.code, MessageClass::Request(_));
+        let key = (peer.addr(), req.header.message_id);
+        if is_request {
+            if let Some(answer) = self.recent.get(&key) {
+                return (answer.clone(), vec![]);
+            }
+        }
+        let (resp, notes) = match self.oscore.as_mut().and_then(|o| o.unprotect(req)) {
+            None => self.blockwise(req, peer),
+            Some(Err(refusal)) => {
+                let (code, why) = match refusal {
+                    Refusal::Unauthorized(w) => (ResponseType::Unauthorized, w),
+                    Refusal::BadRequest(w) => (ResponseType::BadRequest, w),
+                };
+                let mut r = self.reply_to(req);
+                set(&mut r, code, Some(TEXT_PLAIN), why.as_bytes().to_vec());
+                (Some(r), vec![])
+            }
+            Some(Ok((inner, ex))) => {
+                let (r, n) = self.blockwise(&inner, peer);
+                let protected = r.map(|r| self.oscore.as_ref().expect("contexts").protect(&r, &ex));
+                (protected, n)
+            }
+        };
+        if is_request {
+            // Forget answers older than EXCHANGE_LIFETIME, or the oldest
+            // beyond RECENT_MAX: a Message ID wraps after 65,536 requests
+            // from one peer anyway.
+            let now = Instant::now();
+            while let Some(&(t, k)) = self.recent_order.front() {
+                if now.duration_since(t) < EXCHANGE_LIFETIME && self.recent_order.len() < RECENT_MAX
+                {
+                    break;
+                }
+                self.recent_order.pop_front();
+                self.recent.remove(&k);
+            }
+            if self.recent.insert(key, resp.clone()).is_none() {
+                self.recent_order.push_back((now, key));
+            }
+        }
+        (resp, notes)
+    }
+
+    /// A response to `req`: a piggybacked ACK for a CON, else a NON.
+    fn reply_to(&mut self, req: &Packet) -> Packet {
+        let mut resp = Packet::new();
+        if req.header.get_type() == MessageType::Confirmable {
+            resp.header.set_type(MessageType::Acknowledgement);
+            resp.header.message_id = req.header.message_id;
+        } else {
+            resp.header.set_type(MessageType::NonConfirmable);
+            resp.header.message_id = self.next_mid();
+        }
+        resp.set_token(req.get_token().to_vec());
+        resp
+    }
+
+    /// Block-wise transfers (RFC 7959) around `handle`: a Block1 upload is
+    /// put back together before the request is handled, and a response
+    /// larger than a block, or to a request with Block2, goes out a block at
+    /// a time, in whatever size the client asks for (late negotiation too).
+    fn blockwise(&mut self, req: &Packet, peer: &Peer) -> (Option<Packet>, Vec<(Peer, Packet)>) {
+        let mut full = None;
+        let block1 = option_uint(req, CoapOption::Block1);
+        if let Some(b1) = block1 {
+            let (num, more, szx) = (b1 >> 4, b1 & 0x8 != 0, b1 & 0x7);
+            let size = 16usize << szx;
+            let key = (peer.addr(), path(req));
+            let buf = self.uploads.entry(key.clone()).or_default();
+            if num == 0 {
+                buf.clear();
+            }
+            if buf.len() != num as usize * size {
+                self.uploads.remove(&key);
+                let mut r = self.reply_to(req);
+                set(&mut r, ResponseType::RequestEntityIncomplete, None, vec![]);
+                return (Some(r), vec![]);
+            }
+            buf.extend_from_slice(&req.payload);
+            if more {
+                let mut r = self.reply_to(req);
+                r.header.code = MessageClass::Response(ResponseType::Continue);
+                r.add_option(CoapOption::Block1, uint(b1));
+                return (Some(r), vec![]);
+            }
+            let mut whole = req.clone();
+            whole.payload = self.uploads.remove(&key).unwrap_or_default();
+            whole.clear_option(CoapOption::Block1);
+            full = Some(whole);
+        }
+        let (resp, notes) = self.handle(full.as_ref().unwrap_or(req), peer);
+        let Some(mut resp) = resp else {
+            return (None, notes);
+        };
+        if let Some(b1) = block1 {
+            resp.add_option(CoapOption::Block1, uint(b1));
+        }
+        let block2 = option_uint(req, CoapOption::Block2);
+        let szx = block2.map(|b| b & 0x7).unwrap_or(DEFAULT_SZX).min(6);
+        let size = 16usize << szx;
+        if block2.is_some() || resp.payload.len() > size {
+            let num = block2.map(|b| b >> 4).unwrap_or(0) as usize;
+            let total = resp.payload.len();
+            let start = (num * size).min(total);
+            let end = (start + size).min(total);
+            let more = end < total;
+            resp.payload = resp.payload[start..end].to_vec();
+            resp.add_option(
+                CoapOption::Block2,
+                uint(((num as u32) << 4) | (u32::from(more) << 3) | szx),
+            );
+            if num == 0 {
+                resp.add_option(CoapOption::Size2, uint(total as u32));
+            }
+        }
+        (Some(resp), notes)
     }
 
     fn readings_payload(&self) -> Result<Vec<u8>, String> {
@@ -204,10 +363,26 @@ impl Device {
                         Err(why) => bad_request(&mut resp, why),
                         Ok(_) => {
                             self.pack = req.payload.clone();
+                            self.posts += 1;
                             set(&mut resp, ResponseType::Changed, None, vec![]);
                             notes = self.notifications();
                         }
                     }
+                }
+            }
+            ("/stats", RequestType::Get) => {
+                // A device-stats map, for the load test's duplicate check.
+                if acceptable(req, &mut resp, CBOR) {
+                    let stats = model::DeviceStats {
+                        posts: self.posts,
+                        puts: self.puts,
+                    };
+                    set(
+                        &mut resp,
+                        ResponseType::Content,
+                        Some(CBOR),
+                        model::encode(&stats),
+                    );
                 }
             }
             ("/config", RequestType::Get) => {
@@ -236,12 +411,13 @@ impl Device {
                         Err(why) => bad_request(&mut resp, why),
                         Ok(_) => {
                             self.config = req.payload.clone();
+                            self.puts += 1;
                             set(&mut resp, ResponseType::Changed, None, vec![]);
                         }
                     }
                 }
             }
-            ("/3303/0" | "/config" | "/.well-known/core", _) => {
+            ("/3303/0" | "/config" | "/stats" | "/.well-known/core", _) => {
                 set(&mut resp, ResponseType::MethodNotAllowed, None, vec![])
             }
             _ => set(&mut resp, ResponseType::NotFound, None, vec![]),
@@ -299,12 +475,32 @@ impl Device {
 
 pub type Shared = Arc<Mutex<Device>>;
 
+/// A UDP socket on 0.0.0.0:port that has joined `group` on `iface`.
+fn join_group(group: Ipv4Addr, port: u16, iface: &str) -> Result<UdpSocket, String> {
+    use socket2::{Domain, InterfaceIndexOrAddress, Protocol, Socket, Type};
+    let name = std::ffi::CString::new(iface).map_err(|e| e.to_string())?;
+    // SAFETY: if_nametoindex reads a NUL-terminated string and nothing else.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(format!("no interface {iface}"));
+    }
+    let sock =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+    sock.set_reuse_address(true).map_err(|e| e.to_string())?;
+    sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+        .map_err(|e| e.to_string())?;
+    sock.join_multicast_v4_n(&group, &InterfaceIndexOrAddress::Index(index))
+        .map_err(|e| format!("join {group} on {iface}: {e}"))?;
+    sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+    UdpSocket::from_std(sock.into()).map_err(|e| e.to_string())
+}
+
 /// Answers one packet from a peer, and sends what it causes.
 async fn serve_packet(device: &Shared, bytes: &[u8], peer: Peer) {
     let Ok(req) = Packet::from_bytes(bytes) else {
         return;
     };
-    let (resp, notes) = device.lock().unwrap().handle(&req, &peer);
+    let (resp, notes) = device.lock().unwrap().respond(&req, &peer);
     if let Some(r) = resp {
         peer.send(&r).await;
     }
@@ -321,8 +517,22 @@ pub async fn start(
     ts: &[Transport],
     pki: Option<&Pki>,
     tick_ms: u64,
+    multicast: Option<(Ipv4Addr, u16, &str)>,
 ) -> Result<Vec<String>, String> {
     let mut uris = vec![];
+    if let Some((group, port, iface)) = multicast {
+        // Every address, on the group's port, joined to the group on the
+        // interface; it answers from that socket (RFC 7252 §8.2).
+        let sock = join_group(group, port, iface)?;
+        let sock = Arc::new(sock);
+        let d = device.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                serve_packet(&d, &buf[..n], Peer::Udp(sock.clone(), from)).await;
+            }
+        });
+    }
     for t in ts {
         let port = if base_port == 0 {
             0

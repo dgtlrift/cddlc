@@ -106,3 +106,19 @@ the generated module's dependency too.
 
 A client connection gets no context: go-coap ends a connection when the
 context it was dialed with ends. Each request has its own timeout instead.
+
+## The server's side of the load test
+
+The server takes every phase of the contract's load test (`capabilities`):
+
+- **`/stats`:** counts the POSTs and PUTs it processed. go-coap answers a
+  duplicate CON itself and doesn't call the handler again.
+- **Multicast:** `--mcast GROUP:PORT --mcast-if IFACE` adds a UDP listener on
+  `:PORT` that joins the group (`UDPConn.JoinGroup`).
+- **OSCORE:** with `oscore.conf` in `--pki DIR`, [`oscore.go`](oscore.go)
+  builds an `oscore.Processor`, attached with `options.WithOSCORE`.
+  - It holds a context per client, and takes plain requests too
+    (`PlaintextAllowed`).
+  - go-coap refuses two contexts with one Sender Key, which is why the
+    contract gives the server a distinct Sender ID per client.
+  - A request it can't decrypt gets no answer, which RFC 8613 §8.2 allows.

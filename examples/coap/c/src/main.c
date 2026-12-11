@@ -11,6 +11,7 @@
 static const char USAGE[] =
     "usage:\n"
     "  coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]\n"
+    "                         [--mcast GROUP:PORT --mcast-if IFACE]\n"
     "  coap-device client     --uri URI [--pki DIR] [--node NAME] COMMAND\n"
     "      get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover\n"
     "  coap-device scenario   --uri URI [--pki DIR] [--node NAME]\n"
@@ -29,10 +30,10 @@ static const char CAPABILITIES[] =
     "server con yes\n"
     "server non yes\n"
     "server observe yes\n"
-    "server dedup no no /stats resource yet\n"
+    "server dedup no libcoap 4.3.5b runs the handler again for a duplicate CON request (RFC 7252 §4.5); fixed on develop (obgm/libcoap#1993)\n"
     "server block yes\n"
-    "server multicast no not yet: libcoap can join a group (coap_join_mcast_group_intf)\n"
-    "server oscore no not yet: libcoap has OSCORE (coap_context_oscore_server)\n"
+    "server multicast yes\n"
+    "server oscore no libcoap's server has one Sender ID for all its recipients (coap_new_oscore_recipient); the contract gives each client its own server Sender ID (RFC 8613 §3.3)\n"
     "client con no no load test yet\n"
     "client non no no load test yet\n"
     "client observe no no load test yet\n"
@@ -53,6 +54,8 @@ typedef struct {
     unsigned tick_ms;
     unsigned timeout_ms;
     bool detach;
+    const char *mcast;
+    const char *mcast_if;
     const char *rest[4];
     int nrest;
     pki_t pki;
@@ -76,6 +79,10 @@ static bool parse(int argc, char **argv, args_t *a) {
         } else if (s[0] == '-' && s[1] == '-' && !has) {
             fprintf(stderr, "coap-device: %s needs a value\n", s);
             return false;
+        } else if (!strcmp(s, "--mcast")) {
+            a->mcast = argv[++i];
+        } else if (!strcmp(s, "--mcast-if")) {
+            a->mcast_if = argv[++i];
         } else if (!strcmp(s, "--host")) {
             a->host = argv[++i];
         } else if (!strcmp(s, "--port")) {
@@ -157,7 +164,8 @@ static int cmd_server(args_t *a) {
     }
     coap_context_t *ctx = new_context();
     char uris[16][128];
-    server_t *s = server_start(ctx, a->host, a->port, serve, m, &a->pki, uris, a->tick_ms);
+    if (a->mcast && !a->mcast_if) return usage("--mcast needs --mcast-if IFACE");
+    server_t *s = server_start(ctx, a->host, a->port, serve, m, &a->pki, uris, a->tick_ms, a->mcast, a->mcast_if);
     if (!s) return 1;
     for (size_t i = 0; i < m; i++) printf("LISTEN %s\n", uris[i]);
     printf("READY\n");
@@ -276,7 +284,7 @@ static int cmd_loopback(args_t *a) {
         }
         coap_context_t *ctx = new_context();
         char uris[1][128], why[512];
-        server_t *s = server_start(ctx, "127.0.0.1", 0, &ts[i], 1, &a->pki, uris, 0);
+        server_t *s = server_start(ctx, "127.0.0.1", 0, &ts[i], 1, &a->pki, uris, 0, NULL, NULL);
         client_t *c = s ? client_open(ctx, uris[0], &a->pki, a->timeout_ms, why, sizeof why) : NULL;
         if (!c) {
             printf("FAIL %s discover: %s\n", ts[i]->id, s ? why : "the server didn't start");
@@ -296,7 +304,9 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage(NULL);
     if (!parse(argc, argv, &a)) return usage(NULL);
     coap_startup();
-    coap_set_log_level(COAP_LOG_WARN);
+    /* libcoap's own log: warnings, or COAP_LOG_LEVEL (0-8, 7 for debug). */
+    const char *level = getenv("COAP_LOG_LEVEL");
+    coap_set_log_level(level ? (coap_log_t)atoi(level) : COAP_LOG_WARN);
     coap_dtls_set_log_level(COAP_LOG_WARN);
     if (!a.command) return usage("no command");
     if (!strcmp(a.command, "transports")) {

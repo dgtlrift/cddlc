@@ -17,26 +17,32 @@ import org.eclipse.californium.oscore.OSCoreCtx;
  * <pre>
  * master_secret=&lt;hex&gt;
  * master_salt=&lt;hex&gt;
- * server_id=00
+ * server_id_base=80
  * clients=64
  * </pre>
  *
- * The server's Sender ID is {@code server_id}; client {@code i} (1 to
- * {@code clients}) has Sender ID {@code i}, one byte. Every client of a load
- * test has its own ID, so no two senders share a nonce. AES-CCM-16-64-128 and
- * HKDF-SHA-256, the defaults.
+ * Client {@code i} (1 to {@code clients}) has Sender ID {@code i}, one byte;
+ * the server's Sender ID toward it is {@code server_id_base + i}. Every Sender
+ * ID is distinct, as RFC 8613 §3.3 requires among contexts that share a master
+ * secret and salt, so no two contexts derive the same Sender Key.
+ * AES-CCM-16-64-128 and HKDF-SHA-256, the defaults.
  */
 public final class Oscore {
     private final byte[] masterSecret;
     private final byte[] masterSalt;
-    private final byte[] serverId;
+    private final int serverIdBase;
     private final int clients;
 
-    private Oscore(byte[] masterSecret, byte[] masterSalt, byte[] serverId, int clients) {
+    private Oscore(byte[] masterSecret, byte[] masterSalt, int serverIdBase, int clients) {
         this.masterSecret = masterSecret;
         this.masterSalt = masterSalt;
-        this.serverId = serverId;
+        this.serverIdBase = serverIdBase;
         this.clients = clients;
+    }
+
+    /** The server's Sender ID toward client {@code i}. */
+    private byte[] serverId(int i) {
+        return new byte[] {(byte) (serverIdBase + i)};
     }
 
     /** Null when there's no {@code DIR/oscore.conf}. */
@@ -51,7 +57,8 @@ public final class Oscore {
         }
         HexFormat hex = HexFormat.of();
         return new Oscore(hex.parseHex(kv.get("master_secret")), hex.parseHex(kv.getOrDefault("master_salt", "")),
-                hex.parseHex(kv.getOrDefault("server_id", "00")), Integer.parseInt(kv.getOrDefault("clients", "64")));
+                Integer.parseInt(kv.getOrDefault("server_id_base", "80"), 16),
+                Integer.parseInt(kv.getOrDefault("clients", "64")));
     }
 
     public int clients() {
@@ -66,7 +73,7 @@ public final class Oscore {
     /** A server's contexts: one per client ID. */
     public HashMapCtxDB serverDb() throws Exception {
         HashMapCtxDB db = new HashMapCtxDB();
-        for (int i = 1; i <= clients; i++) db.addContext(ctx(masterSecret, false, serverId, new byte[] {(byte) i}));
+        for (int i = 1; i <= clients; i++) db.addContext(ctx(masterSecret, false, serverId(i), new byte[] {(byte) i}));
         return db;
     }
 
@@ -78,7 +85,7 @@ public final class Oscore {
     public HashMapCtxDB clientDb(String uri, int id, boolean wrongSecret) throws Exception {
         byte[] secret = masterSecret.clone();
         if (wrongSecret) secret[0] ^= 0x5a;
-        OSCoreCtx c = ctx(secret, true, new byte[] {(byte) id}, serverId);
+        OSCoreCtx c = ctx(secret, true, new byte[] {(byte) id}, serverId(id));
         // A server remembers the sequence numbers it has seen from an ID, so
         // a later load test (another run, or another app's) mustn't start
         // over at 0: it starts from the clock, 10,000 numbers a second, above

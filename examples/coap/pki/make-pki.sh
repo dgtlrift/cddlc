@@ -2,9 +2,10 @@
 # Test certificates for CoAP over DTLS and TLS with mutual authentication.
 #
 #   make-pki.sh DIR ca                    a CA: DIR/ca.key, DIR/ca.crt
-#   make-pki.sh DIR oscore                an OSCORE (RFC 8613) context for the load test:
-#                                         DIR/oscore.conf, a master secret and salt, the
-#                                         server's Sender ID (00) and clients 1 to 64
+#   make-pki.sh DIR oscore                OSCORE (RFC 8613) contexts for the load test:
+#                                         DIR/oscore.conf, a master secret and salt, and
+#                                         clients 1 to 64: client i's Sender ID is i, the
+#                                         server's toward it is server_id_base + i
 #   make-pki.sh DIR node NAME [SAN...]    a node's key and certificate, signed by DIR's CA:
 #                                         DIR/NAME.key  its private key (PKCS #8, PEM)
 #                                         DIR/NAME.crt  its certificate (PEM)
@@ -20,7 +21,7 @@
 # Test use only: the certificates last 7 days and the keys aren't protected.
 set -euo pipefail
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [[ $# -ge 2 ]] || usage
 dir="$1" cmd="$2"; shift 2
 mkdir -p "$dir"
@@ -40,11 +41,13 @@ ca)
 oscore)
     [[ -s "$dir/oscore.conf" ]] && exit 0
     {
-        echo "# OSCORE (RFC 8613) test context: AES-CCM-16-64-128, HKDF-SHA-256."
-        echo "# Client i (1 to clients) has Sender ID i; the server has server_id."
+        echo "# OSCORE (RFC 8613) test contexts: AES-CCM-16-64-128, HKDF-SHA-256."
+        echo "# Client i (1 to clients) has Sender ID i, one byte; the server's Sender"
+        echo "# ID toward client i is server_id_base + i. Every Sender ID is distinct, as"
+        echo "# RFC 8613 §3.3 requires among contexts that share a master secret and salt."
         echo "master_secret=$(openssl rand -hex 16)"
         echo "master_salt=$(openssl rand -hex 8)"
-        echo "server_id=00"
+        echo "server_id_base=80"
         echo "clients=64"
     } >"$dir/oscore.conf"
     chmod 600 "$dir/oscore.conf"
