@@ -132,6 +132,11 @@ impl<'m> LowerCtx<'m> {
             }
         }
 
+        // An integer label named after its rule keeps its number's name when
+        // that rule's name is another member's too (`{ name: tstr, ? name => int }`
+        // with `name = 0`), so no struct has two members of one name.
+        self.unclash_label_names();
+
         // The keys of a map's other entries are text, integers, or a choice of
         // them (COSE's `* label => values` with `label = int / tstr`,
         // dgtlrift/cddlc#136); checked once every alias is lowered.
@@ -709,8 +714,8 @@ impl<'m> LowerCtx<'m> {
         // (`{ a: uint, * tstr => any }`, dgtlrift/cddlc#82).
         let mut fields = Vec::new();
         let mut computed = None;
-        for e in choices.iter().flat_map(|gc| gc.entries.iter()) {
-            let e = &self.literal_key(e);
+        for orig in choices.iter().flat_map(|gc| gc.entries.iter()) {
+            let e = &self.literal_key(orig);
             match &e.node.kind {
                 MemberKind::KeyValue { key, value, .. }
                     if matches!(key.node, cddlc_parser::MemberKey::Type(_)) =>
@@ -727,7 +732,9 @@ impl<'m> LowerCtx<'m> {
                     computed =
                         Some(self.lower_computed_entry(name, e, key_ty, &value.node, meta)?);
                 }
-                _ => fields.push(self.lower_member_entry(e, name)?),
+                // The entry as written: lower_member_entry resolves its key
+                // itself, and names an integer label after its rule.
+                _ => fields.push(self.lower_member_entry(orig, name)?),
             }
         }
         // A map holds a key at most once (RFC 8610 §3.5), so a member that may
@@ -1619,6 +1626,9 @@ impl<'m> LowerCtx<'m> {
         entry: &Spanned<cddlc_parser::MemberEntry>,
         rule_name: &str,
     ) -> Result<FieldDef, IrError> {
+        // A key that names a rule (`? base-name => tstr`, `base-name = -2`):
+        // an integer label is named after the rule (dgtlrift/cddlc#367).
+        let key_rule = key_rule_name(&entry.node);
         let entry = &self.literal_key(entry);
         let me = &entry.node;
 
@@ -1641,6 +1651,11 @@ impl<'m> LowerCtx<'m> {
             }
             MemberKind::KeyValue { key, value, .. } => {
                 let field_name: SmolStr = match &key.node {
+                    cddlc_parser::MemberKey::Value(Value::Uint(_) | Value::Int(_))
+                        if key_rule.is_some() =>
+                    {
+                        key_rule.clone().unwrap_or_default()
+                    }
                     cddlc_parser::MemberKey::Bareword(id) => id.0.clone(),
                     cddlc_parser::MemberKey::Value(Value::Text(s)) => s.as_str().into(),
                     cddlc_parser::MemberKey::Value(Value::Uint(n)) => format!("field_{n}").into(),
@@ -2089,6 +2104,8 @@ impl<'m> LowerCtx<'m> {
         subst: &HashMap<SmolStr, TypeRef>,
     ) -> Result<FieldDef, IrError> {
         let me = &entry.node;
+        // As in lower_member_entry, but not for a generic parameter.
+        let key_rule = key_rule_name(me).filter(|r| !subst.contains_key(r));
         let occurrence = self.lower_occurrence(
             me.occurrence.as_ref().map(|o| &o.node),
             rule_name,
@@ -2118,6 +2135,9 @@ impl<'m> LowerCtx<'m> {
                     }
                 };
                 let field_name: SmolStr = match &field_key {
+                    FieldKey::Uint(_) | FieldKey::Int(_) if key_rule.is_some() => {
+                        key_rule.clone().unwrap_or_default()
+                    }
                     FieldKey::Text(t) => t.clone(),
                     FieldKey::Uint(n) => format!("key_{n}").into(),
                     FieldKey::Int(n) => format!("key_neg{}", n.unsigned_abs()).into(),
@@ -2140,6 +2160,11 @@ impl<'m> LowerCtx<'m> {
             }
             MemberKind::KeyValue { key, value, .. } => {
                 let field_name: SmolStr = match &key.node {
+                    cddlc_parser::MemberKey::Value(Value::Uint(_) | Value::Int(_))
+                        if key_rule.is_some() =>
+                    {
+                        key_rule.clone().unwrap_or_default()
+                    }
                     cddlc_parser::MemberKey::Bareword(id) => id.0.clone(),
                     cddlc_parser::MemberKey::Value(Value::Text(s)) => s.as_str().into(),
                     _ => "field".into(),
@@ -3534,5 +3559,73 @@ fn bool_value_name(t2: &Type2) -> Option<bool> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The rule a member's key names, when the key is just that rule
+/// (`base-name => tstr`), with no generic arguments or operators.
+fn key_rule_name(me: &cddlc_parser::MemberEntry) -> Option<SmolStr> {
+    let MemberKind::KeyValue { key, .. } = &me.kind else {
+        return None;
+    };
+    let cddlc_parser::MemberKey::Type(t) = &key.node else {
+        return None;
+    };
+    let [t1] = t.choices.as_slice() else {
+        return None;
+    };
+    match &t1.node.base.node {
+        Type2::Typename { name, args } if args.is_empty() && t1.node.ops.is_empty() => {
+            Some(name.node.as_str().into())
+        }
+        _ => None,
+    }
+}
+
+/// The name an integer label had before members were named after its rule:
+/// `field_0`, `field_minus2`.
+fn numeric_label_name(key: &FieldKey) -> Option<SmolStr> {
+    match key {
+        FieldKey::Uint(n) => Some(format!("field_{n}").into()),
+        FieldKey::Int(n) if *n < 0 => Some(format!("field_minus{}", n.unsigned_abs()).into()),
+        FieldKey::Int(n) => Some(format!("field_{n}").into()),
+        _ => None,
+    }
+}
+
+/// A member name as the backends see it: `base-name`, `base_name` and
+/// `baseName` are one name.
+fn name_folded(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+impl LowerCtx<'_> {
+    fn unclash_label_names(&mut self) {
+        for (type_name, def) in self.output.iter_mut() {
+            let TypeDef::Struct(st) = def else { continue };
+            let folded: Vec<String> = st.fields.iter().map(|f| name_folded(&f.name)).collect();
+            for i in 0..st.fields.len() {
+                let Some(numeric) = numeric_label_name(&st.fields[i].key) else {
+                    continue;
+                };
+                if st.fields[i].name == numeric
+                    || !folded
+                        .iter()
+                        .enumerate()
+                        .any(|(j, n)| j != i && *n == folded[i])
+                {
+                    continue;
+                }
+                let old = std::mem::replace(&mut st.fields[i].name, numeric.clone());
+                if let Some(src) = self.sources.fields.shift_remove(&(type_name.clone(), old)) {
+                    self.sources
+                        .fields
+                        .insert((type_name.clone(), numeric), src);
+                }
+            }
+        }
     }
 }

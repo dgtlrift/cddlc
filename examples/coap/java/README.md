@@ -46,8 +46,9 @@ library.
 
 Two things about the generated types (see [`Senml.java`](src/main/java/example/coap/Senml.java)):
 
-- **Integer labels** name the member after the number: `field0` is `n` (0),
-  `fieldMinus2` is `bn` (-2), `field2` is `v` (2).
+- **Integer labels** are named after their rules in the schema
+  (`base-name = -2`): `baseName` is `bn` (-2), `name` is `n` (0), `value` is
+  `v` (2).
 - **`senml-record`'s optional value choice** becomes one record type per
   alternative: `SenmlRecord.Alt1` (no value) to `Alt5` (`vd`).
   `Senml.temperature(name, celsius, time)` shows building one.

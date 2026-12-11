@@ -561,6 +561,12 @@ A map member with an integer key (`? 1 => int`, as in COSE headers and CWT claim
 with that integer key in CBOR, in every backend. In JSON, where object keys are text, the key is
 its decimal text (`"1"`), and `cddlc validate` accepts it that way.
 
+The member is named after the rule that names its label, as SenML, IODEF and CWT write them:
+`? base-name => tstr` with `base-name = -2` is `base_name` (`baseName` in Java). A literal label
+is named after its number: `? 1 => int` is `field_1`, `? -2 => tstr` is `field_minus2`. So is a
+label whose rule's name another member of the map already has (`{ base_name: tstr, ? base-name => int }`).
+Earlier releases named every integer label after its number (dgtlrift/cddlc#367).
+
 A map with named members and other entries gets one more member, `extra` (or `extra_entries`
 when a member is already called `extra`), holding the other entries: a map from text key to
 value. Decoding puts every key that no named member has there; encoding writes them after the

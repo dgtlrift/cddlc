@@ -17,8 +17,9 @@ import example.coap.model.SenmlRecordAlt2;
  * type per alternative: {@code SenmlRecordAlt1} has no value,
  * {@code SenmlRecordAlt2} a numeric {@code v} (label 2), {@code Alt3} a string
  * {@code vs} (3), {@code Alt4} a boolean {@code vb} (4), {@code Alt5} data
- * {@code vd} (8). Members keyed by an integer label are named after it:
- * {@code fieldMinus2} is {@code bn} (-2), {@code field0} is {@code n} (0).
+ * {@code vd} (8). Members keyed by a label are named after the label's rule
+ * in the schema: {@code baseName} is {@code bn} (-2), {@code name} is
+ * {@code n} (0), {@code value} is {@code v} (2).
  */
 public final class Senml {
     private Senml() {}
