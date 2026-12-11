@@ -112,15 +112,18 @@ fn derive(secret: &[u8], salt: &[u8], id: &[u8], kind: &str, len: usize) -> Vec<
     out
 }
 
-/// The AEAD nonce (RFC 8613 §5.2): the ID's length, the ID padded to 7 bytes
-/// and the Partial IV padded to 5, XORed with the Common IV.
+/// The AEAD nonce (RFC 8613 §5.2): the Common IV, XORed with the ID's length
+/// (byte 0), the ID padded to 7 bytes (bytes 1 to 7) and the Partial IV padded
+/// to 5 (bytes 8 to 12). It starts from the Common IV, not a zeroed buffer, so
+/// no step of it is a fixed value.
 fn nonce(common_iv: &[u8; 13], id: &[u8], piv: &[u8]) -> [u8; 13] {
-    let mut n = [0u8; 13];
-    n[0] = id.len() as u8;
-    n[8 - id.len()..8].copy_from_slice(id);
-    n[13 - piv.len()..].copy_from_slice(piv);
-    for (b, iv) in n.iter_mut().zip(common_iv) {
-        *b ^= iv;
+    let mut n = *common_iv;
+    n[0] ^= id.len() as u8;
+    for (b, x) in n[8 - id.len()..8].iter_mut().zip(id) {
+        *b ^= x;
+    }
+    for (b, x) in n[13 - piv.len()..].iter_mut().zip(piv) {
+        *b ^= x;
     }
     n
 }
