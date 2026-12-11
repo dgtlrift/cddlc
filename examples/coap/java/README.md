@@ -81,10 +81,18 @@ Californium endpoint for each:
 | Transport | Server | Client |
 |---|---|---|
 | `udp` (`coap://`) | `UDPConnector` | `UDPConnector` on port 0 |
-| `tcp` (`coap+tcp://`) | `TcpServerConnector` | `TcpClientConnector` |
+| `tcp` (`coap+tcp://`) | `TcpServerConnector`, sending a CSM | `TcpClientConnector`, sending a CSM |
 | `dtls` (`coaps://`) | Scandium `DTLSConnector`, `DTLS_CLIENT_AUTHENTICATION_MODE = NEEDED` | `DTLSConnector`, `CLIENT_ONLY` |
-| `tls` (`coaps+tcp://`) | `TlsServerConnector`, `TLS_CLIENT_AUTHENTICATION_MODE = NEEDED` | `TlsClientConnector` |
+| `tls` (`coaps+tcp://`) | `TlsServerConnector`, `TLS_CLIENT_AUTHENTICATION_MODE = NEEDED`, sending a CSM | `TlsClientConnector`, sending a CSM |
 | `sctp`, `dtls-sctp`, `dtls-group-sctp` | Californium has no SCTP connector: SKIP | |
+
+**CSM:** RFC 8323 §5.3 has each end of a TCP or TLS connection send a
+Capabilities and Settings Message first, and treat a connection without one
+as an error. Californium 3.14 doesn't send one, so stacks that check, such as
+aiocoap (Python), abort the connection. [`Csm.java`](src/main/java/example/coap/Csm.java)
+subclasses the four connectors and adds a Netty handler that writes an empty
+CSM (`00 e1`: every setting at its default) when the connection comes up.
+Californium already ignores the CSM it receives.
 
 Both ends present an X.509 certificate from `--pki DIR`
 ([`Pki.java`](src/main/java/example/coap/Pki.java) reads the PEM files with

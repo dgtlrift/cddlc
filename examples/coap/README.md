@@ -9,9 +9,18 @@ languages, transports and machines.
 | Language | App | CoAP library | Transports |
 |---|---|---|---|
 | Java | [`java/`](java/) | [Eclipse Californium](https://eclipse.dev/californium/) 3.14 (`org.eclipse.californium:californium-core`, `scandium`, `element-connector-tcp-netty`) | udp, tcp, dtls, tls |
+| Python | [`python/`](python/) | [aiocoap](https://aiocoap.readthedocs.io/) 0.4.17 (`pip install aiocoap`) | udp, tcp, tls |
 
 The other languages follow (dgtlrift/cddlc#196 to #207); #195 records each
 one's library choice.
+
+Every pair of these apps passes the scenario over every transport both
+support, on one machine and across two:
+
+| Server ↓ / client → | Java | Python |
+|---|---|---|
+| **Java** | udp, tcp, dtls, tls | udp, tcp, tls |
+| **Python** | udp, tcp, tls | udp, tcp, tls |
 
 ## Running them
 
@@ -117,6 +126,24 @@ both server and client authentication, for 7 days. For the remote scenario,
    and itself one for the address the host sees it at.
 4. The host gets only its own key, its certificate, and the CA's certificate,
    alongside the apps; all of it is removed at the end of the run.
+
+### What the apps found
+
+Running different stacks against each other shows where they differ:
+
+- **Californium doesn't send a CSM.** RFC 8323 §5.3 says each end of a CoAP
+  over TCP or TLS connection sends a Capabilities and Settings Message first,
+  and treats a connection without one as an error. aiocoap does, so it
+  aborted every connection from or to Californium 3.14 ("No CSM received").
+  The Java app sends an empty CSM itself, from a Netty handler on Californium's
+  connectors (`java/.../Csm.java`); Californium already ignores the CSM it
+  receives.
+- **aiocoap's DTLS has no certificates.** It uses tinydtls with pre-shared
+  keys only, so the Python app can't do mutual DTLS with X.509, and reports
+  `dtls` as SKIP.
+- **Map member order.** The generated encoders write members in schema order,
+  in every language, so the fixtures are in that order, and a value comes back
+  byte for byte from any server.
 
 ## The contract
 

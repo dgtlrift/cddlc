@@ -12,10 +12,6 @@ import org.eclipse.californium.elements.UDPConnector;
 import org.eclipse.californium.elements.config.CertificateAuthenticationMode;
 import org.eclipse.californium.elements.config.Configuration;
 import org.eclipse.californium.elements.config.TcpConfig;
-import org.eclipse.californium.elements.tcp.netty.TcpClientConnector;
-import org.eclipse.californium.elements.tcp.netty.TcpServerConnector;
-import org.eclipse.californium.elements.tcp.netty.TlsClientConnector;
-import org.eclipse.californium.elements.tcp.netty.TlsServerConnector;
 import org.eclipse.californium.scandium.DTLSConnector;
 import org.eclipse.californium.scandium.config.DtlsConfig;
 import org.eclipse.californium.scandium.config.DtlsConfig.DtlsRole;
@@ -31,6 +27,8 @@ import org.eclipse.californium.scandium.dtls.x509.StaticNewAdvancedCertificateVe
  * <p>The secure transports authenticate both ends with X.509 certificates from
  * one CA (mutual TLS / DTLS): the server asks for the client's certificate and
  * the client checks the server's against the host in the URI.
+ *
+ * <p>Over TCP and TLS, both ends send a CSM first ({@link Csm}).
  */
 public enum Transport {
     UDP("udp", "coap", false, 0, null),
@@ -84,7 +82,7 @@ public enum Transport {
         Configuration config = Configs.standard();
         Connector connector = switch (this) {
             case UDP -> new UDPConnector(address, config);
-            case TCP -> new TcpServerConnector(address, config);
+            case TCP -> new Csm.TcpServer(address, config);
             case DTLS -> {
                 config.set(DtlsConfig.DTLS_ROLE, DtlsRole.SERVER_ONLY);
                 config.set(DtlsConfig.DTLS_CLIENT_AUTHENTICATION_MODE, CertificateAuthenticationMode.NEEDED);
@@ -92,7 +90,7 @@ public enum Transport {
             }
             case TLS -> {
                 config.set(TcpConfig.TLS_CLIENT_AUTHENTICATION_MODE, CertificateAuthenticationMode.NEEDED);
-                yield new TlsServerConnector(Pki.require(pki, this).sslContext(), address, config);
+                yield new Csm.TlsServer(Pki.require(pki, this).sslContext(), address, config);
             }
             default -> throw new UnsupportedOperationException(unsupported);
         };
@@ -105,14 +103,14 @@ public enum Transport {
         InetSocketAddress any = new InetSocketAddress(0);
         Connector connector = switch (this) {
             case UDP -> new UDPConnector(any, config);
-            case TCP -> new TcpClientConnector(config);
+            case TCP -> new Csm.TcpClient(config);
             case DTLS -> {
                 config.set(DtlsConfig.DTLS_ROLE, DtlsRole.CLIENT_ONLY);
                 yield dtls(config, any, Pki.require(pki, this));
             }
             case TLS -> {
                 SSLContext ssl = Pki.require(pki, this).sslContext();
-                yield new TlsClientConnector(ssl, config);
+                yield new Csm.TlsClient(ssl, config);
             }
             default -> throw new UnsupportedOperationException(unsupported);
         };

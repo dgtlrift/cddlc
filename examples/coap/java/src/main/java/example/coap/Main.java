@@ -14,7 +14,7 @@ import example.coap.model.SenmlPack;
 public final class Main {
     private static final String USAGE = """
             usage:
-              coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N]
+              coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]
               coap-device client     --uri URI [--pki DIR] [--node NAME] COMMAND
                   get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
               coap-device scenario   --uri URI [--pki DIR] [--node NAME]

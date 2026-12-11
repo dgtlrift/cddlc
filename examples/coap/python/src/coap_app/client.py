@@ -1,0 +1,107 @@
+"""The contract's client requests against one server URI (``coaps+tcp://host:port``)."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass
+from typing import Optional
+
+import aiocoap
+from aiocoap import Code, Message
+
+from .transports import Pki, by_scheme, use_client_certificate
+
+
+@dataclass
+class Reply:
+    """A response: its code (``2.05``), Content-Format and payload."""
+
+    code: str
+    format: int
+    payload: bytes
+
+    @classmethod
+    def of(cls, m: Message) -> "Reply":
+        cf = m.opt.content_format
+        return cls(code=m.code.dotted, format=-1 if cf is None else int(cf), payload=m.payload)
+
+    def text(self) -> str:
+        return self.payload.decode("utf-8", "replace")
+
+
+class DeviceClient:
+    def __init__(self, base: str, pki: Optional[Pki], timeout: float) -> None:
+        self.base = base.rstrip("/")
+        self.transport = by_scheme(base)
+        if self.transport.unsupported:
+            raise RuntimeError(self.transport.unsupported)
+        if self.transport.secure:
+            if pki is None:
+                raise ValueError(f"{self.transport.id} needs certificates: --pki DIR")
+            use_client_certificate(pki)
+        self.timeout = timeout
+        self.ctx: Optional[aiocoap.Context] = None
+
+    async def __aenter__(self) -> "DeviceClient":
+        self.ctx = await aiocoap.Context.create_client_context(transports=[self.transport.client])
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        if self.ctx:
+            await self.ctx.shutdown()
+
+    async def _send(
+        self,
+        code: Code,
+        path: str,
+        payload: bytes = b"",
+        fmt: Optional[int] = None,
+        accept: Optional[int] = None,
+    ) -> Reply:
+        req = Message(code=code, uri=self.base + path, payload=payload)
+        if fmt is not None:
+            req.opt.content_format = fmt
+        if accept is not None:
+            req.opt.accept = accept
+        try:
+            resp = await asyncio.wait_for(self.ctx.request(req).response, self.timeout)
+        except asyncio.TimeoutError:
+            return Reply("timeout", -1, b"")
+        return Reply.of(resp)
+
+    async def get(self, path: str, accept: Optional[int] = None) -> Reply:
+        return await self._send(Code.GET, path, accept=accept)
+
+    async def put(self, path: str, payload: bytes, fmt: Optional[int]) -> Reply:
+        return await self._send(Code.PUT, path, payload, fmt)
+
+    async def post(self, path: str, payload: bytes, fmt: Optional[int]) -> Reply:
+        return await self._send(Code.POST, path, payload, fmt)
+
+    async def discover(self) -> list[str]:
+        """The links in ``/.well-known/core``."""
+        r = await self.get("/.well-known/core")
+        return re.findall(r"<([^>]*)>", r.text())
+
+    async def observe(self, path: str, count: int, wait: float) -> list[Reply]:
+        """The first ``count`` notifications of ``path``'s observation, then cancels it."""
+        req = Message(code=Code.GET, uri=self.base + path, observe=0)
+        pr = self.ctx.request(req)
+        got: list[Reply] = []
+
+        async def collect() -> None:
+            got.append(Reply.of(await pr.response))
+            async for m in pr.observation:
+                if len(got) >= count:
+                    break
+                got.append(Reply.of(m))
+
+        try:
+            await asyncio.wait_for(collect(), wait)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if not pr.observation.cancelled:
+                pr.observation.cancel()
+        return got[:count]

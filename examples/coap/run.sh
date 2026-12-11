@@ -24,7 +24,7 @@
 #   -o DIR        where the run's logs, certificates and results go
 #                 (default target/coap-run/<time>-<pid>)
 #   --no-build    use the apps as already built
-#   LANG...       the apps to run (default: every app this script knows: java)
+#   LANG...       the apps to run (default: every app this script knows: java python)
 #
 # Environment:
 #   CDDLC                  the cddlc the builds run (default: target/debug/cddlc,
@@ -51,7 +51,7 @@ set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-all_langs=(java)
+all_langs=(java python)
 
 scenarios="loopback,local,remote"
 transports="udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"
@@ -80,10 +80,14 @@ has() { [[ ",$1," == *",$2,"* ]]; }
 say() { echo "coap: $*"; }
 
 # ── The apps ──────────────────────────────────────────────────────────────────
-# Each app has: needs_<lang> (prints what's missing), build_<lang>, app_<lang>
-# (sets APP to the command that runs it here), bundle_<lang> (the files a host
-# needs) and remote_<lang> (the command that runs the bundle there, from the
-# bundle's directory).
+# Each app has:
+#   needs_<lang>          prints what this machine is missing to build and run it
+#   build_<lang>          builds it
+#   app_<lang>            sets APP to the command that runs it here
+#   stage_<lang> DIR      copies what a host needs into DIR
+#   remote_needs_<lang>   a host command printing what the host is missing
+#   remote_setup_<lang>   (optional) a host command, run in DIR once it's copied
+#   remote_<lang>         the host command that runs it, from DIR
 
 needs_java() {
     command -v java >/dev/null || echo "java (a JDK 17 or later)"
@@ -91,9 +95,27 @@ needs_java() {
 }
 build_java() { (cd "$here/java" && mvn -q -B package -Dcddlc="$CDDLC"); }
 app_java() { APP=(java -jar "$here/java/target/coap-device.jar"); }
-bundle_java() { echo "$here/java/target/coap-device.jar"; }
-remote_java() { echo "java -jar coap-device.jar"; }
+stage_java() { cp "$here/java/target/coap-device.jar" "$1/"; }
 remote_needs_java() { echo "command -v java >/dev/null || echo 'java (17 or later)'"; }
+remote_java() { echo "java -jar coap-device.jar"; }
+
+# Python: aiocoap. The generated module and the fixtures go to a host as they
+# are; its own pip installs aiocoap and cbor2 there (cbor2 is compiled code).
+py_ok='import sys; sys.exit(sys.version_info < (3, 11))'
+needs_python() {
+    python3 -c "$py_ok" 2>/dev/null || echo "python3 (3.11 or later)"
+    python3 -m pip --version >/dev/null 2>&1 || echo "pip (python3 -m pip)"
+}
+build_python() { CDDLC="$CDDLC" "$here/python/build.sh"; }
+app_python() { APP=("$here/python/coap-device"); }
+stage_python() {
+    tar -C "$here/python" --exclude=./build/lib --exclude=__pycache__ -cf - . | tar -C "$1" -xf -
+}
+remote_needs_python() {
+    echo "python3 -c '$py_ok' 2>/dev/null || echo 'python3 (3.11 or later)'; python3 -m pip --version >/dev/null 2>&1 || echo 'pip (python3 -m pip)'"
+}
+remote_setup_python() { echo "./build.sh libs"; }
+remote_python() { echo "./coap-device"; }
 
 # ── Results ───────────────────────────────────────────────────────────────────
 # results.tsv: scenario, server, client, transport, PASS/FAIL/SKIP, detail.
@@ -334,7 +356,7 @@ elif has "$scenarios" remote; then
         remote_ready=()
         for l in "${ready[@]}"; do
             mkdir -p "$stage/$l"
-            cp $("bundle_$l") "$stage/$l/"
+            "stage_$l" "$stage/$l"
             missing="$("${ssh_cmd[@]}" "$h" "$(remote_needs_$l)" 2>>"$hlog")"
             if [[ -n "$missing" ]]; then
                 say "remote: $h: $l skipped, missing $missing"
@@ -348,6 +370,18 @@ elif has "$scenarios" remote; then
             row remote "@$h" - all FAIL "can't copy the apps (see $hlog)"
             continue
         fi
+        # Each app's own set-up on the host (Python: pip installs its libraries).
+        set_up=()
+        for l in "${remote_ready[@]}"; do
+            if declare -F "remote_setup_$l" >/dev/null &&
+                ! "${ssh_cmd[@]}" "$h" "cd $rdir/$l && $(remote_setup_$l)" >>"$hlog" 2>&1; then
+                say "remote: $h: $l's set-up failed (see $hlog)"
+                row remote "$l@${h#*@}" "$l" all FAIL "set-up on the host failed (see $hlog)"
+            else
+                set_up+=("$l")
+            fi
+        done
+        remote_ready=("${set_up[@]}")
 
         for l in "${remote_ready[@]}"; do
             # The host's server, with this machine's clients.
