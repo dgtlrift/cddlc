@@ -19,7 +19,16 @@ enum Expect {
     /// objects have text keys, dgtlrift/cddlc#136) and in the others
     /// (dgtlrift/cddlc#181).
     IntKeyedOthers,
+    /// A map with more than one member with a computed key: generates in CBOR
+    /// in the languages that hold one (`SEVERAL_RESTS`), and is refused,
+    /// naming dgtlrift/cddlc#136, in the others and in JSON when its keys are
+    /// integers.
+    SeveralRests,
 }
+
+/// The languages whose CBOR output holds a map with more than one member with
+/// a computed key (dgtlrift/cddlc#136); each backend's PR adds itself.
+const SEVERAL_RESTS: &[&str] = &[];
 
 /// The languages whose CBOR output holds a map's other entries with integer
 /// keys (dgtlrift/cddlc#136, #181).
@@ -35,7 +44,6 @@ struct Case {
 }
 
 const MAP_GROUP: &str = "a repeated group in a map";
-const COMPUTED_KEYS: &str = "a map with more than one member with a computed key";
 
 const CASES: &[Case] = &[
     // Its keys are rules that are literals (`iodef-version => text` with
@@ -114,7 +122,7 @@ const CASES: &[Case] = &[
     },
     Case {
         files: &["rfc/rfc9290.cddl"],
-        expect: Expect::Fails(COMPUTED_KEYS, 136),
+        expect: Expect::SeveralRests,
     },
     Case {
         files: &["rfc/rfc9321.cddl"],
@@ -161,8 +169,10 @@ const CASES: &[Case] = &[
         expect: Expect::Fails(MAP_GROUP, 135),
     },
     Case {
+        // `etime-framework`'s several computed keys lower (dgtlrift/cddlc#136);
+        // `etime-detailed` repeats a group socket in a map.
         files: &["rfc/rfc9581.cddl"],
-        expect: Expect::Fails(COMPUTED_KEYS, 136),
+        expect: Expect::Fails(MAP_GROUP, 135),
     },
     Case {
         files: &["rfc/rfc9594-error-handling.cddl"],
@@ -298,6 +308,24 @@ fn published_schemas() {
                             Err(e) if held => problems.push(format!("{name} ({lang}, {format}): {}", e.trim())),
                             Err(e) if e.contains(reason) => {}
                             Err(e) => problems.push(format!("{name} ({lang}, {format}): expected a refusal naming {reason}, got: {}", e.trim())),
+                        }
+                        let _ = std::fs::remove_dir_all(&out);
+                    }
+                }
+            }
+            Expect::SeveralRests => {
+                for lang in LANGS {
+                    for format in ["cbor", "json"] {
+                        let out = tmp.path().join(format!("{}-{lang}-{format}", case.files.len()));
+                        let held = format == "cbor"
+                            && !JSON_ONLY.contains(lang)
+                            && SEVERAL_RESTS.contains(lang);
+                        match generate(&files, lang, format, &out) {
+                            Ok(()) if held => {}
+                            Ok(()) => problems.push(format!("{name} ({lang}, {format}) now generates: add it to SEVERAL_RESTS")),
+                            Err(e) if held => problems.push(format!("{name} ({lang}, {format}): {}", e.trim())),
+                            Err(e) if e.contains("dgtlrift/cddlc#136") => {}
+                            Err(e) => problems.push(format!("{name} ({lang}, {format}): expected a refusal naming dgtlrift/cddlc#136, got: {}", e.trim())),
                         }
                         let _ = std::fs::remove_dir_all(&out);
                     }

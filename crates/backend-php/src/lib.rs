@@ -43,6 +43,7 @@ impl Backend for PhpBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "PHP", true)?;
+        cddlc_codegen::check_several_rests(module, "PHP", false)?;
         assign_class_names(module);
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });

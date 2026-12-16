@@ -39,7 +39,7 @@ fn references(module: &IrModule) -> HashMap<String, Vec<String>> {
                 for f in &s.fields {
                     walk(&f.ty, &mut out);
                 }
-                if let Some(r) = &s.rest {
+                for r in s.rest.iter().chain(&s.more_rests) {
                     walk(&r.key_ty, &mut out);
                     walk(&r.val_ty, &mut out);
                 }

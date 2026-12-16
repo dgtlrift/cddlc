@@ -833,11 +833,17 @@ and the test fails when one starts working, so the list stays current.
   warning. One that must appear twice or more (`2*3 tag`) is rejected (#184). A record's
   repeated member is a list (see above).
 - **Maps with named members and other entries** need text or integer keys (or a choice of
-  them) for the other entries; other key types there (`{ a: uint, * bstr => any }`), and
-  more than one member with a computed key, are rejected with an "unsupported" error (#136).
+  them) for the other entries; other key types there (`{ a: uint, * bstr => any }`) are
+  rejected with an "unsupported" error (#136).
   A key that is a rule or computation giving one literal (`iodef-version => text` with
   `iodef-version = 1`, `(X .plus 1) => int`) is that literal, not a computed key.
   Integer keys there are CBOR only (#136, #181).
+- **Several members with computed keys** (RFC 9581's
+  `{ uint => any, * (nint/text) => any, * uint => any }`): an entry no named member takes
+  goes to the first of them, in schema order, whose key type it matches and that still has
+  room for it; each must then have its fewest entries. `cddlc validate`, `cddlc sample`,
+  JSON Schema and zod handle them; code generation refuses them, naming #136, until each
+  language's backend holds them.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,

@@ -578,8 +578,9 @@ pub fn module_uses_any(m: &cddlc_ir::IrModule) -> bool {
         TypeDef::Struct(s) => {
             s.fields.iter().any(|f| has(&f.ty))
                 || s.rest
-                    .as_ref()
-                    .is_some_and(|r| has(&r.key_ty) || has(&r.val_ty))
+                    .iter()
+                    .chain(&s.more_rests)
+                    .any(|r| has(&r.key_ty) || has(&r.val_ty))
         }
         TypeDef::Enum(e) => e.variants.iter().any(|v| has(&v.ty)),
         TypeDef::Alias(a) => has(&a.ty),
@@ -757,9 +758,10 @@ pub fn map_with_non_text_rest(module: &cddlc_ir::IrModule) -> Option<&str> {
     module.types.values().find_map(|d| match d {
         cddlc_ir::TypeDef::Struct(s) => s
             .rest
-            .as_ref()
-            .filter(|r| !rest_keys_are_text(r, module))
-            .map(|_| s.name.as_str()),
+            .iter()
+            .chain(&s.more_rests)
+            .any(|r| !rest_keys_are_text(r, module))
+            .then_some(s.name.as_str()),
         _ => None,
     })
 }
@@ -788,6 +790,30 @@ pub fn check_rest_keys(
         )));
     }
     Ok(())
+}
+
+/// The first map with more than one member with a computed key
+/// (`{ * nint => any, * uint => any }`; dgtlrift/cddlc#136).
+pub fn map_with_several_rests(module: &cddlc_ir::IrModule) -> Option<&str> {
+    module.types.values().find_map(|d| match d {
+        cddlc_ir::TypeDef::Struct(s) if !s.more_rests.is_empty() => Some(s.name.as_str()),
+        _ => None,
+    })
+}
+
+/// Refuses a map with more than one member with a computed key for a backend
+/// that doesn't hold one yet (`ok` false; dgtlrift/cddlc#136).
+pub fn check_several_rests(
+    module: &cddlc_ir::IrModule,
+    lang: &str,
+    ok: bool,
+) -> Result<(), crate::CodegenError> {
+    match map_with_several_rests(module) {
+        Some(name) if !ok => Err(crate::CodegenError::new(format!(
+            "'{name}': the {lang} backend can't yet hold a map with more than one member with a computed key (dgtlrift/cddlc#136)"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Whether two choice alternatives are maps with the same members (keys,
@@ -854,7 +880,7 @@ pub fn rename_types(
             TypeDef::Struct(s) => {
                 s.name = new.clone();
                 s.fields.iter_mut().for_each(|f| fix(&mut f.ty, renames));
-                if let Some(r) = s.rest.as_mut() {
+                for r in s.rest.iter_mut().chain(s.more_rests.iter_mut()) {
                     fix(&mut r.key_ty, renames);
                     fix(&mut r.val_ty, renames);
                 }
@@ -1268,7 +1294,7 @@ fn inline_edges<'m>(name: &str, module: &'m cddlc_ir::IrModule) -> Vec<&'m str> 
             .fields
             .iter()
             .flat_map(|f| inline_refs(&f.ty))
-            .chain(s.rest.iter().flat_map(|r| {
+            .chain(s.rest.iter().chain(&s.more_rests).flat_map(|r| {
                 inline_refs(&r.key_ty)
                     .into_iter()
                     .chain(inline_refs(&r.val_ty))
@@ -1327,7 +1353,7 @@ pub fn inline_decl_order(module: &cddlc_ir::IrModule) -> Vec<smol_str::SmolStr> 
                 .iter()
                 .filter(|f| !is_indirect(n, &f.ty, module))
                 .flat_map(|f| inline_refs(&f.ty))
-                .chain(s.rest.iter().flat_map(|r| {
+                .chain(s.rest.iter().chain(&s.more_rests).flat_map(|r| {
                     inline_refs(&r.key_ty)
                         .into_iter()
                         .chain(inline_refs(&r.val_ty))

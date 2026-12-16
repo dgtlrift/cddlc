@@ -59,6 +59,7 @@ impl Backend for JavaBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Java", true)?;
+        cddlc_codegen::check_several_rests(module, "Java", false)?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let pkg = java_package_name(name, opts.namespace.as_deref());

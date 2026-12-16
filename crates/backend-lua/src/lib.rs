@@ -39,6 +39,7 @@ impl Backend for LuaBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Lua", true)?;
+        cddlc_codegen::check_several_rests(module, "Lua", false)?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let modname = lua_module_name(name, opts.namespace.as_deref());

@@ -424,6 +424,7 @@ impl Backend for RustBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Rust", true)?;
+        cddlc_codegen::check_several_rests(module, "Rust", false)?;
         NO_STD.with(|n| n.set(opts.no_std));
         // A member whose type is an inline choice holds any alternative, in
         // an enum of its own (dgtlrift/cddlc#146).

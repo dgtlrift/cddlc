@@ -311,6 +311,17 @@ fn map_schema(_module: &IrModule, s: &StructDef) -> J {
         out.set("required", J::Arr(required));
     }
     match &s.rest {
+        // Several members with computed keys: a value of any of theirs
+        // (dgtlrift/cddlc#136).
+        Some(_) if !s.more_rests.is_empty() => {
+            let vals: Vec<J> = s
+                .rest
+                .iter()
+                .chain(&s.more_rests)
+                .map(|r| type_schema(&r.val_ty))
+                .collect();
+            out.set("additionalProperties", J::obj().with("anyOf", J::Arr(vals)));
+        }
         Some(r) => {
             out.set("additionalProperties", type_schema(&r.val_ty));
             // At least one other entry beside the required members.

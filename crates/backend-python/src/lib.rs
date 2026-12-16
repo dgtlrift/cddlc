@@ -30,6 +30,7 @@ impl Backend for PythonBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Python", true)?;
+        cddlc_codegen::check_several_rests(module, "Python", false)?;
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
         let crate_dir = format!("{name}-{fmt_tag}");

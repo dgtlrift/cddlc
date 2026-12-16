@@ -1059,9 +1059,10 @@ fn mixed_map_limits() {
             "r = { a: uint, * bstr => any }\n",
             "other than text or integers",
         ),
+        // A second computed member's key is checked too (dgtlrift/cddlc#136).
         (
-            "r = { a: uint, * tstr => any, * int => any }\n",
-            "more than one member with a computed key",
+            "r = { a: uint, * tstr => any, * bstr => any }\n",
+            "other than text or integers",
         ),
     ] {
         let parsed = parse_cddl(src, PathBuf::from("test.cddl")).unwrap();
@@ -1572,4 +1573,48 @@ fn test_array_of_repeated_group_with_optional_member_unsupported() {
         err.contains("each repetition must have the same members"),
         "{err}"
     );
+}
+
+/// A map with several members with computed keys holds each one's entries:
+/// `extra`, `extra_2`, ..., in schema order (dgtlrift/cddlc#136).
+#[test]
+fn several_computed_members() {
+    let m = compile("r = { a: uint, * tstr => any, + int => uint }\n");
+    let Some(TypeDef::Struct(st)) = m.get("r") else {
+        panic!()
+    };
+    let rest = st.rest.as_ref().expect("rest");
+    assert_eq!(rest.name, "extra");
+    assert!(matches!(rest.key_ty, TypeRef::Primitive(Primitive::Tstr)));
+    assert_eq!(st.more_rests.len(), 1);
+    assert_eq!(st.more_rests[0].name, "extra_2");
+    assert!(matches!(
+        st.more_rests[0].key_ty,
+        TypeRef::Primitive(Primitive::Int)
+    ));
+    assert!(matches!(
+        st.more_rests[0].occurrence,
+        Occurrence::OneOrMore { .. }
+    ));
+    // A named member called `extra`: theirs are `extra_entries`, ...
+    let m = compile("r = { extra: uint, * tstr => any, * int => any }\n");
+    let Some(TypeDef::Struct(st)) = m.get("r") else {
+        panic!()
+    };
+    assert_eq!(st.rest.as_ref().unwrap().name, "extra_entries");
+    assert_eq!(st.more_rests[0].name, "extra_entries_2");
+}
+
+/// `nint` as an alternative is a negative integer, as it is alone
+/// (dgtlrift/cddlc#136).
+#[test]
+fn nint_alternative_keeps_its_sign() {
+    let m = compile("c = nint / tstr\n");
+    let Some(TypeDef::Enum(e)) = m.get("c") else {
+        panic!()
+    };
+    assert!(e.variants[0]
+        .constraints
+        .iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { max: Some(-1), .. })));
 }
