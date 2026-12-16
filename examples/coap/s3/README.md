@@ -76,7 +76,7 @@ coap-device s3-load     --uri URI [--clients N] [--seconds S] [--modes separate,
 
 ## Running it
 
-- **One machine** (also CI): `s3/local.sh` starts versitygw as the store, the
+- **One machine** (also CI, in the Java job): `s3/local.sh` starts versitygw as the store, the
   relay, a consumer and a gateway, then runs `s3-load`. It needs `versitygw`
   on `PATH` (or `VERSITYGW=`) and `java/target/coap-device.jar`.
 - **k3s with Rook/Ceph:** to come (#384). The pieces:
