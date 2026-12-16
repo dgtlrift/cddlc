@@ -3251,6 +3251,20 @@ impl LowerCtx<'_> {
                 },
                 _ => None,
             },
+            // A choice from a group of one member (`&(type: 0)`, RFC 9290's
+            // tunnel-7807) is that member's value.
+            Type2::EnumGroup(g) => match strip_parens(&g.node).choices.as_slice() {
+                [gc] => match gc.entries.as_slice() {
+                    [e] if e.node.occurrence.is_none() => match &e.node.kind {
+                        MemberKind::KeyValue { value, .. } => {
+                            self.const_value(&value.node, depth + 1)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -3601,6 +3615,20 @@ fn key_rule_name(me: &cddlc_parser::MemberEntry) -> Option<SmolStr> {
         Type2::Typename { name, args } if args.is_empty() && t1.node.ops.is_empty() => {
             Some(name.node.as_str().into())
         }
+        // `&(type: 0)`: named after its one member.
+        Type2::EnumGroup(g) if t1.node.ops.is_empty() => match g.node.choices.as_slice() {
+            [gc] => match gc.entries.as_slice() {
+                [e] => match &e.node.kind {
+                    MemberKind::KeyValue { key, .. } => match &key.node {
+                        cddlc_parser::MemberKey::Bareword(id) => Some(id.0.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
         _ => None,
     }
 }

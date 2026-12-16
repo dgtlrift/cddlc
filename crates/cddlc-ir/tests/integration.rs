@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use cddlc_ir::{
-    lower, AliasDef, Capacity, CborTag, Constraint, IrModule, LowerResult, Occurrence, Primitive,
-    TypeDef, TypeRef,
+    lower, AliasDef, Capacity, CborTag, Constraint, FieldKey, IrModule, LowerResult, Occurrence,
+    Primitive, TypeDef, TypeRef,
 };
 use cddlc_parser::parse_cddl;
 
@@ -1617,4 +1617,21 @@ fn nint_alternative_keeps_its_sign() {
         .constraints
         .iter()
         .any(|c| matches!(c, Constraint::ValueRangeInt { max: Some(-1), .. })));
+}
+
+/// A key that is a choice from a group of one member (`&(type: 0)`, RFC
+/// 9290's tunnel-7807) is that member's literal, named after it: not a
+/// computed key (dgtlrift/cddlc#136).
+#[test]
+fn one_member_choice_key_is_a_literal() {
+    let m = compile("t = { ? &(type: 0) => tstr, ? &(status: 1) => uint, * text => any }\n");
+    let Some(TypeDef::Struct(s)) = m.get("t") else {
+        panic!()
+    };
+    let keys: Vec<_> = s.fields.iter().map(|f| (f.name.as_str(), &f.key)).collect();
+    assert_eq!(
+        keys,
+        [("type", &FieldKey::Uint(0)), ("status", &FieldKey::Uint(1))]
+    );
+    assert!(s.rest.is_some() && s.more_rests.is_empty());
 }
