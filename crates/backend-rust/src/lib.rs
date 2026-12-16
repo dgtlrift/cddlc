@@ -861,6 +861,15 @@ fn rest_test_key(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptions
     }
 }
 
+/// An integer alternative's value: 0, or -1 for `nint` (dgtlrift/cddlc#136).
+fn int_variant_value(v: &EnumVariant) -> String {
+    if negative_only(&v.constraints) {
+        "-1i64".into()
+    } else {
+        "0i64".into()
+    }
+}
+
 /// Whether an integer's constraints allow only negative values (`nint`).
 fn negative_only(cs: &[Constraint]) -> bool {
     cs.iter()
@@ -2022,7 +2031,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, module: &
                     .strip_prefix("Variant")
                     .and_then(|s| s.parse::<i64>().ok())
                     .map(|n| format!("{n}i64"))
-                    .unwrap_or_else(|| "0i64".into()),
+                    .unwrap_or_else(|| int_variant_value(v)),
                 TypeRef::Primitive(Primitive::Bool) => "false".into(),
                 TypeRef::Primitive(
                     Primitive::Float | Primitive::Float32 | Primitive::Float64 | Primitive::Float16,
@@ -2330,12 +2339,46 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
                 if let TypeRef::Primitive(p) = &v.ty {
                     if is_integer(p) {
                         let vname = to_pascal_case(&v.name);
-                        w.line(&format!(
-                            "Ok({}::{}(d.{}()?))",
-                            enum_name,
-                            vname,
-                            decode_fn_for_primitive(p)
-                        ));
+                        // Within its range: `nint` is `n <= -1`
+                        // (dgtlrift/cddlc#136).
+                        let range: Vec<String> = v
+                            .constraints
+                            .iter()
+                            .flat_map(|c| match c {
+                                Constraint::ValueRangeInt {
+                                    min,
+                                    max,
+                                    inclusive,
+                                } => {
+                                    let hi = max.map(|h| {
+                                        if *inclusive {
+                                            format!("n <= {h}")
+                                        } else {
+                                            format!("n < {h}")
+                                        }
+                                    });
+                                    min.map(|l| format!("n >= {l}"))
+                                        .into_iter()
+                                        .chain(hi)
+                                        .collect()
+                                }
+                                _ => Vec::new(),
+                            })
+                            .collect();
+                        if range.is_empty() || !matches!(p, Primitive::Int) {
+                            w.line(&format!(
+                                "Ok({}::{}(d.{}()?))",
+                                enum_name,
+                                vname,
+                                decode_fn_for_primitive(p)
+                            ));
+                        } else {
+                            w.line(&format!("let n = d.{}()?;", decode_fn_for_primitive(p)));
+                            w.line(&format!(
+                                "if {} {{ Ok({enum_name}::{vname}(n)) }} else {{ Err(DecodeError::message(\"one of the alternatives\").at(_cddlc_p0)) }}",
+                                range.join(" && ")
+                            ));
+                        }
                         break;
                     }
                 }
@@ -3676,7 +3719,7 @@ fn emit_enum_roundtrip(
                     .strip_prefix("Variant")
                     .and_then(|s| s.parse::<i64>().ok())
                     .map(|n| format!("{n}i64"))
-                    .unwrap_or_else(|| "0i64".into());
+                    .unwrap_or_else(|| int_variant_value(v));
                 format!("{}::{}({})", type_name, vname, val)
             }
             TypeRef::Primitive(Primitive::Bool) => format!("{}::{}(false)", type_name, vname),
@@ -5043,7 +5086,7 @@ fn emit_enum_json(w: &mut IndentWriter, e: &EnumDef, _opts: &CodegenOptions, mod
                         let rt = primitive_to_rust(p, false);
                         let di = match p {
                             Primitive::Uint => "0u64".to_owned(),
-                            Primitive::Int => "0i64".to_owned(),
+                            Primitive::Int => int_variant_value(v),
                             Primitive::Bool => "false".to_owned(),
                             Primitive::Tstr => "String::new()".to_owned(),
                             Primitive::Bstr => "Vec::new()".to_owned(),
@@ -5519,7 +5562,9 @@ fn emit_enum_roundtrip_json(w: &mut IndentWriter, e: &EnumDef, module: &IrModule
                 format!("{}::{}({:?}.to_string())", type_name, vname, "hello")
             }
             TypeRef::Primitive(Primitive::Uint) => format!("{}::{}(0u64)", type_name, vname),
-            TypeRef::Primitive(Primitive::Int) => format!("{}::{}(0i64)", type_name, vname),
+            TypeRef::Primitive(Primitive::Int) => {
+                format!("{}::{}({})", type_name, vname, int_variant_value(v))
+            }
             TypeRef::Primitive(Primitive::Bool) => format!("{}::{}(false)", type_name, vname),
             TypeRef::Primitive(Primitive::Null) => format!("{}::{}", type_name, vname),
             // A variant of a map type (dgtlrift/cddlc#102).

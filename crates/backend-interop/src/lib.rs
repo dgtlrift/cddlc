@@ -850,9 +850,19 @@ fn write_variant(
             .ok()
             .map(|_| ()),
         TypeRef::Primitive(Primitive::Null) => enc.null().ok().map(|_| ()),
-        TypeRef::Primitive(Primitive::Uint | Primitive::Int) => {
-            encode_field_val(enc, &int_literal.unwrap_or(FieldVal::Uint(0)))
-        }
+        // A value in its range: `nint`'s is -1 (dgtlrift/cddlc#136).
+        TypeRef::Primitive(Primitive::Uint | Primitive::Int) => encode_field_val(
+            enc,
+            &int_literal.unwrap_or_else(|| {
+                match (
+                    v.constraints.is_empty(),
+                    valid_alias_val(&v.constraints, &v.ty),
+                ) {
+                    (false, val @ (FieldVal::Int(_) | FieldVal::Uint(_))) => val,
+                    _ => FieldVal::Uint(0),
+                }
+            }),
+        ),
         TypeRef::Primitive(Primitive::Bool) => enc.bool(false).ok().map(|_| ()),
         other => write_sample(enc, other, module, false, opts, depth + 1),
     }
