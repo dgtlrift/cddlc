@@ -214,3 +214,18 @@ jobs:
       # it holds up and every response decodes, not how fast (shared runners).
       if: matrix.lang == 'java'
       run: examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 java python go c rust
+    - name: CoAP → S3 pipeline
+      # The gateway, consumer and relay (examples/coap/s3/README.md) on
+      # versitygw, a light S3 server, then both response paths under load.
+      # Ceph runs it in k3s; here it's to show the pipeline works end to end.
+      if: matrix.lang == 'java'
+      env:
+        VGW_VERSION: 1.12.0
+        VGW_SHA256: de6ed467d5e2014d517be50025cfe5510501b3d13002bffb39b6eaf7f608388e
+      run: |
+        deb=versitygw_${VGW_VERSION}_linux_amd64.deb
+        curl -fsSL -o "$RUNNER_TEMP/$deb" "https://github.com/versity/versitygw/releases/download/v$VGW_VERSION/$deb"
+        echo "$VGW_SHA256  $RUNNER_TEMP/$deb" | sha256sum -c -
+        sudo dpkg -i "$RUNNER_TEMP/$deb"
+        examples/coap/s3/local.sh --seconds 3 -o "$RUNNER_TEMP/s3-logs" \
+          || { tail -n 40 "$RUNNER_TEMP"/s3-logs/*; exit 1; }
