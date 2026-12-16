@@ -260,3 +260,19 @@ pub(crate) fn checked_from_expr(
         checks.join(", ")
     )
 }
+
+/// A member's controls as Dart tests of `v`, its decoded value: whether a JSON
+/// item fits a record's member when matching by type (dgtlrift/cddlc#134).
+pub(crate) fn member_tests(
+    ty: &TypeRef,
+    constraints: &[Constraint],
+    module: &IrModule,
+) -> Vec<String> {
+    match base_primitive(ty, module) {
+        Some(p) => constraints
+            .iter()
+            .filter_map(|c| dart_check(c, p, "v"))
+            .collect(),
+        None => Vec::new(),
+    }
+}

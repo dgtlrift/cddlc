@@ -216,6 +216,69 @@ final class R
         return $out;
     }
 
+    /**
+     * Which items of a record each member takes, when the array's length
+     * doesn't say (dgtlrift/cddlc#134): in order, greedily, with backtracking,
+     * as CDDL matches a group. `$bounds`: each member's [fewest, most] (most
+     * null: no most). `$fit($m, $i)`: whether item `$i` is a value of member
+     * `$m`. Returns [counts, 0], or [null, the furthest item no member takes]
+     * (`$n` when there are too few).
+     *
+     * @param list<array{int, ?int}> $bounds
+     * @param callable(int, int): bool $fit
+     * @return array{?list<int>, int}
+     */
+    public static function match(array $bounds, int $n, callable $fit): array
+    {
+        $members = count($bounds);
+        $need = array_fill(0, $members + 1, 0);
+        for ($m = $members - 1; $m >= 0; $m--) {
+            $need[$m] = $need[$m + 1] + $bounds[$m][0];
+        }
+        if ($n < $need[0]) {
+            return [null, $n];
+        }
+        $memo = [];
+        $counts = array_fill(0, $members, 0);
+        $stuck = 0;
+        $fits = static function (int $m, int $i) use (&$memo, $fit, $n): bool {
+            $key = $m * ($n + 1) + $i;
+            if (!array_key_exists($key, $memo)) {
+                $memo[$key] = (bool) $fit($m, $i);
+            }
+            return $memo[$key];
+        };
+        $go = static function (int $m, int $i) use (&$go, &$counts, &$stuck, $fits, $bounds, $need, $members, $n): bool {
+            if ($m === $members) {
+                if ($i === $n) {
+                    return true;
+                }
+                $stuck = max($stuck, $i);
+                return false;
+            }
+            $cap = $n - $i - $need[$m + 1];
+            if ($bounds[$m][1] !== null) {
+                $cap = min($cap, $bounds[$m][1]);
+            }
+            $run = 0;
+            while ($run < $cap && $fits($m, $i + $run)) {
+                $run++;
+            }
+            if ($run < $bounds[$m][0]) {
+                $stuck = max($stuck, $i + $run);
+                return false;
+            }
+            for ($k = $run; $k >= $bounds[$m][0]; $k--) {
+                $counts[$m] = $k;
+                if ($go($m + 1, $i + $k)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        return $go(0, 0) ? [$counts, 0] : [null, $stuck];
+    }
+
     /** A map key's step: `.name`, `["a b"]`, or `[1]` for an integer key. */
     public static function keyStep(Item $key): string
     {

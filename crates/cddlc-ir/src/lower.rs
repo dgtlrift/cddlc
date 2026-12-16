@@ -1829,25 +1829,10 @@ impl<'m> LowerCtx<'m> {
             // dgtlrift/cddlc#134). One repeated member, with every other one
             // required, holds the items that are left (RFC 9171's `bundle =
             // [primary-block, * extension-block, payload-block]`). With more
-            // than one, or an optional member beside it, the length doesn't
-            // say which items are whose.
-            let repeated = st
-                .fields
-                .iter()
-                .filter(|f| f.occurrence.is_repeated())
-                .count();
-            let optional = st
-                .fields
-                .iter()
-                .filter(|f| matches!(f.occurrence, Occurrence::Optional))
-                .count();
-            if repeated > 1 || (repeated == 1 && optional > 0) {
-                return Err(IrError::Unsupported {
-                    rule:   name.into(),
-                    reason: "a record array can't repeat a member beside another repeated or optional one yet \
-                             (`[? a: uint, * tstr]`, dgtlrift/cddlc#134); use a separate array for the repeated part".into(),
-                });
-            }
+            // than one, or an optional member beside it (RFC 8990's
+            // `[MESSAGE_TYPE, session-id, ? initiator, * grasp-option]`), the
+            // length doesn't say which items are whose, and they're matched
+            // by type (`record_match`).
         }
         Ok(def)
     }

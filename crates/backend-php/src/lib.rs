@@ -1507,6 +1507,10 @@ fn emit_new_self(w: &mut IndentWriter, args: &[String]) {
 /// values, in order. Optional members come last: those set are written up to
 /// the first unset one, and one set after an unset one is an error.
 fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, t: &str) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_raw_matched(w, s, t);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_raw_repeated(w, s, ri, t);
         return;
@@ -1607,6 +1611,131 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, t: &str) {
             )
         };
         args.push(format!("{}: {expr}", php_prop(&f.name)));
+    }
+    emit_new_self(w, &args);
+    w.dedent();
+    w.line("}");
+}
+
+/// A record matched by type (dgtlrift/cddlc#134): every present item, in
+/// order; `R::match` says which items each member takes, an item fitting a
+/// member when it reads as the member's type and meets its controls.
+fn emit_record_raw_matched(w: &mut IndentWriter, s: &StructDef, t: &str) {
+    w.line(&format!(
+        "/** A {t} as an array item, its members in order. */"
+    ));
+    w.line("public static function toRaw(mixed $v): Rt\\Item");
+    w.line("{");
+    w.indent();
+    w.line("$v = self::validate($v);");
+    w.line("$a = [];");
+    for f in &s.fields {
+        let m = format!("$v->{}", php_prop(&f.name));
+        let at = format!("{t}.{}", f.name);
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "foreach ({m} as $x) {{ $a[] = {}; }}",
+                to_raw(&f.ty, "$x", &at)
+            ));
+        } else if f.occurrence.is_required() {
+            w.line(&format!("$a[] = {};", to_raw(&f.ty, &m, &at)));
+        } else {
+            w.line(&format!(
+                "if ({m} !== null) {{ $a[] = {}; }}",
+                to_raw(&f.ty, &m, &at)
+            ));
+        }
+    }
+    w.line(&format!("return {};", tagged(s.tagged, "R::array($a)")));
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    w.line(&format!(
+        "/** Reads a {t} from an array item, checking each member's kind and constraints. */"
+    ));
+    w.line("public static function fromRaw(Rt\\Item $raw): self");
+    w.line("{");
+    w.indent();
+    w.line(&format!(
+        "$a = R::asArray({}, {});",
+        untagged(s.tagged, t),
+        php_str(t)
+    ));
+    w.line("$fit = static function (int $m, int $i) use ($a): bool {");
+    w.indent();
+    w.line("try {");
+    w.indent();
+    w.line("switch ($m) {");
+    w.indent();
+    for (k, f) in s.fields.iter().enumerate() {
+        let at = format!("{t}.{}", f.name);
+        w.line(&format!("case {k}:"));
+        w.indent();
+        w.line(&format!("$x = {};", from_raw(&f.ty, "$a[$i]", &at)));
+        emit_checks(w, &f.ty, &f.constraints, "$x", &at, "''");
+        w.line("return true;");
+        w.dedent();
+    }
+    w.line("default:");
+    w.line("    return false;");
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("} catch (Rt\\CddlException) {");
+    w.line("    return false;");
+    w.line("}");
+    w.dedent();
+    w.line("};");
+    let bounds: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| match max {
+            Some(m) => format!("[{min}, {m}]"),
+            None => format!("[{min}, null]"),
+        })
+        .collect();
+    w.line(&format!(
+        "[$counts, $stuck] = R::match([{}], count($a), $fit);",
+        bounds.join(", ")
+    ));
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line("if ($counts === null) {");
+    w.indent();
+    w.line("if ($stuck >= count($a)) {");
+    w.line(&format!(
+        "    R::fail({}, 'expected at least {need} items, got ' . count($a));",
+        php_str(t)
+    ));
+    w.line("}");
+    w.line(&format!(
+        "R::step('[' . $stuck . ']', static fn () => R::fail({}, 'an item no member takes'));",
+        php_str(t)
+    ));
+    w.dedent();
+    w.line("}");
+    w.line("$pos = 0;");
+    let mut args = Vec::new();
+    for (k, f) in s.fields.iter().enumerate() {
+        let at = format!("{t}.{}", f.name);
+        let local = format!("$f{k}");
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "{local} = R::each(array_slice($a, $pos, $counts[{k}]), static fn (Rt\\Item $x) => {}, $pos);",
+                from_raw(&f.ty, "$x", &at)
+            ));
+        } else {
+            let read = step("'[' . $pos . ']'", &from_raw(&f.ty, "$a[$pos]", &at));
+            if f.occurrence.is_required() {
+                w.line(&format!("{local} = {read};"));
+            } else {
+                w.line(&format!("{local} = $counts[{k}] > 0 ? {read} : null;"));
+            }
+        }
+        w.line(&format!("$pos += $counts[{k}];"));
+        args.push(format!("{}: {local}", php_prop(&f.name)));
     }
     emit_new_self(w, &args);
     w.dedent();

@@ -275,6 +275,52 @@ public enum Cddl {
         return out
     }
 
+    /// Which items of a record each member takes, when the array's length
+    /// doesn't say (dgtlrift/cddlc#134): in order, greedily, with
+    /// backtracking, as CDDL matches a group. `bounds`: each member's fewest
+    /// and most items (nil: no most). `fit(m, i)`: whether item `i` is a value
+    /// of member `m`. Returns each member's count, or nil with the furthest
+    /// item no member takes (`n` when there are too few).
+    public static func match(_ bounds: [(Int, Int?)], _ n: Int, _ fit: (Int, Int) -> Bool) -> ([Int]?, Int) {
+        let members = bounds.count
+        var need = [Int](repeating: 0, count: members + 1)
+        for m in stride(from: members - 1, through: 0, by: -1) { need[m] = need[m + 1] + bounds[m].0 }
+        if n < need[0] { return (nil, n) }
+        var memo: [Int: Bool] = [:]
+        var counts = [Int](repeating: 0, count: members)
+        var stuck = 0
+        func fits(_ m: Int, _ i: Int) -> Bool {
+            let key = m * (n + 1) + i
+            if let r = memo[key] { return r }
+            let r = fit(m, i)
+            memo[key] = r
+            return r
+        }
+        func go(_ m: Int, _ i: Int) -> Bool {
+            if m == members {
+                if i == n { return true }
+                stuck = Swift.max(stuck, i)
+                return false
+            }
+            var cap = n - i - need[m + 1]
+            if let most = bounds[m].1 { cap = Swift.min(cap, most) }
+            var run = 0
+            while run < cap && fits(m, i + run) { run += 1 }
+            if run < bounds[m].0 {
+                stuck = Swift.max(stuck, i + run)
+                return false
+            }
+            var k = run
+            while k >= bounds[m].0 {
+                counts[m] = k
+                if go(m + 1, i + k) { return true }
+                k -= 1
+            }
+            return false
+        }
+        return go(0, 0) ? (counts, 0) : (nil, stuck)
+    }
+
     /// A map key's step: `.name`, `["a b"]`, or `[1]` for an integer key.
     public static func keyStep(_ key: CddlItem) -> String {
         switch key.kind {

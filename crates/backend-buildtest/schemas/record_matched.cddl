@@ -1,0 +1,17 @@
+; Reference schema: records whose items are matched to their members by type
+; (RFC 8610 §3.4). A repeated member beside an optional or another repeated
+; one means the array's length doesn't say which items are whose. They're
+; matched as CDDL matches a group: in order, greedily, with backtracking.
+
+; An optional member before a repeated one (RFC 8990's message-structure)
+message = [kind: uint, session: uint, ? initiator: bstr, * option: option]
+option = [code: uint, value: tstr]
+
+; The rest must still match: `a` gives way to `b`
+three = [? a: tstr, b: tstr, * c: uint]
+
+; Two repeated members around a separator
+split = [* left: uint, sep: tstr, + right: uint]
+
+; A member's controls decide whether an item fits it
+bounded = [1*2 a: uint, ? s: tstr, * b: uint .le 9]

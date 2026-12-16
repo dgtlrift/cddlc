@@ -375,6 +375,7 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
         }
     }
     w.blank();
+    emit_match_helper(&mut w, module);
 
     w.line(&format!("}} // namespace {ns}"));
     w.blank();
@@ -877,6 +878,225 @@ fn emit_cpp_repeat_check(w: &mut IndentWriter, f: &cddlc_ir::FieldDef, n: &str) 
             f.name
         ));
     }
+}
+
+/// `detail::match_record`: which items of a record each member takes, when
+/// the array's length doesn't say (dgtlrift/cddlc#134). It follows
+/// `cddlc_ir::match_record` step for step.
+const MATCH_HELPER: &str = r#"namespace detail {
+
+/// Which items of a record each member takes, when the array's length doesn't
+/// say (dgtlrift/cddlc#134): in order, greedily, with backtracking, as CDDL
+/// matches a group. bounds: each member's fewest and most items. fit(m, i):
+/// whether item i is a value of member m. False when no way fits, with `stuck`
+/// the furthest item no member takes (n when there are too few).
+template <class Fit>
+inline bool match_step(const std::size_t (*bounds)[2], std::size_t members, std::size_t n, Fit &fit,
+                       std::size_t *counts, std::size_t &stuck, std::size_t m, std::size_t i) {
+    if (m == members) {
+        if (i == n) return true;
+        if (i > stuck) stuck = i;
+        return false;
+    }
+    std::size_t after = 0;
+    for (std::size_t k = m + 1; k < members; k++) after += bounds[k][0];
+    std::size_t cap = n - i - after;
+    if (bounds[m][1] < cap) cap = bounds[m][1];
+    std::size_t run = 0;
+    while (run < cap && fit(m, i + run)) run++;
+    if (run < bounds[m][0]) {
+        if (i + run > stuck) stuck = i + run;
+        return false;
+    }
+    for (std::size_t k = run + 1; k-- > bounds[m][0];) {
+        counts[m] = k;
+        if (match_step(bounds, members, n, fit, counts, stuck, m + 1, i + k)) return true;
+    }
+    return false;
+}
+
+template <class Fit>
+inline bool match_record(const std::size_t (*bounds)[2], std::size_t members, std::size_t n, Fit fit,
+                         std::size_t *counts, std::size_t &stuck) {
+    std::size_t need = 0;
+    for (std::size_t k = 0; k < members; k++) need += bounds[k][0];
+    stuck = 0;
+    if (n < need) {
+        stuck = n;
+        return false;
+    }
+    return match_step(bounds, members, n, fit, counts, stuck, 0, 0);
+}
+
+} // namespace detail"#;
+
+/// The matcher, when a record in the module is matched by type
+/// (dgtlrift/cddlc#134).
+fn emit_match_helper(w: &mut IndentWriter, module: &IrModule) {
+    let any = module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::record_backtracks(s)));
+    if !any {
+        return;
+    }
+    for l in MATCH_HELPER.lines() {
+        if l.is_empty() {
+            w.blank();
+        } else {
+            w.line(l);
+        }
+    }
+    w.blank();
+}
+
+/// Each member's bounds as a C++ initializer for `detail::match_record`; a
+/// repeated member held in a fixed-size array takes at most its capacity.
+fn cpp_match_bounds(s: &StructDef, opts: &CodegenOptions, heap: bool) -> String {
+    let items: Vec<String> = s
+        .fields
+        .iter()
+        .zip(cddlc_codegen::record_member_bounds(s))
+        .map(|(f, (min, max))| {
+            let max = if f.occurrence.is_repeated() && !heap {
+                let cap = capacity_value(
+                    f.occurrence
+                        .capacity()
+                        .unwrap_or(&Capacity::Bounded(opts.max_array)),
+                    opts.max_array,
+                ) as u64;
+                format!("{}u", max.map_or(cap, |m| m.min(cap)))
+            } else {
+                max.map_or("SIZE_MAX".to_string(), |m| format!("{m}u"))
+            };
+            format!("{{{min}u, {max}}}")
+        })
+        .collect();
+    format!("{{{}}}", items.join(", "))
+}
+
+/// Reads a record matched by type (dgtlrift/cddlc#134): each member's trial
+/// reads an item from a copy of the array, then `detail::match_record` says
+/// how many items each member takes, and they're read in order.
+fn emit_cpp_record_decode_matched(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+    let n = s.fields.len();
+    let ctype = to_pascal_case(&s.name);
+    w.line("nanocbor_value_t arr;");
+    w.line("if (nanocbor_enter_array(dec, &arr) < 0) return -1;");
+    w.line("std::size_t count = 0;");
+    w.line("{ nanocbor_value_t probe = arr; while (!nanocbor_at_end(&probe)) { if (nanocbor_skip(&probe) < 0) return -1; count++; } }");
+    w.line("auto _try = [&](std::size_t m, std::size_t i) -> int {");
+    w.indent();
+    w.line("nanocbor_value_t it = arr;");
+    w.line("for (std::size_t k = 0; k < i; k++) if (nanocbor_skip(&it) < 0) return -1;");
+    w.line("switch (m) {");
+    for (k, f) in s.fields.iter().enumerate() {
+        w.line(&format!("case {k}: {{"));
+        w.indent();
+        let t = if f.occurrence.is_repeated() {
+            cpp_typeref(&f.ty, opts)
+        } else {
+            member_temp_type(s, f, opts)
+        };
+        w.line(&format!("{t} _v{{}};"));
+        emit_cpp_decode_field(w, &f.ty, "_v", &f.constraints, &f.name, "&it", opts);
+        w.line("(void)_v;");
+        w.line("return 0;");
+        w.dedent();
+        w.line("}");
+    }
+    w.line("default: return -1;");
+    w.line("}");
+    w.dedent();
+    w.line("};");
+    // A trial's failure isn't the decode's.
+    w.line("const std::size_t _depth = detail::depth();");
+    w.line("auto fit = [&](std::size_t m, std::size_t i) {");
+    w.line("    bool ok = _try(m, i) >= 0;");
+    w.line("    auto &s = detail::state();");
+    w.line("    s.steps.resize(_depth);");
+    w.line("    s.failed = false;");
+    w.line("    return ok;");
+    w.line("};");
+    w.line(&format!(
+        "static const std::size_t bounds[{n}][2] = {};",
+        cpp_match_bounds(s, opts, is_heap(opts))
+    ));
+    w.line(&format!("std::size_t counts[{n}];"));
+    w.line("std::size_t stuck = 0;");
+    w.line(&format!(
+        "if (!detail::match_record(bounds, {n}, count, fit, counts, stuck)) {{"
+    ));
+    w.indent();
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line(&format!(
+        "if (stuck >= count) {}",
+        cpp_fail(&format!("at least {need} items ({ctype})"))
+    ));
+    w.line("detail::enter_index(static_cast<long long>(stuck), \"item\");");
+    w.line(&cpp_fail(&format!("an item a member of {} takes", s.name)));
+    w.dedent();
+    w.line("}");
+    w.line("std::size_t _at = 0;");
+    for (k, f) in s.fields.iter().enumerate() {
+        let fname = cddlc_codegen::cpp_ident(&f.name);
+        if f.occurrence.is_repeated() {
+            if is_heap(opts) {
+                w.line(&format!("out.{fname}.resize(counts[{k}]);"));
+            } else {
+                w.line(&format!("out.{fname}_count = counts[{k}];"));
+            }
+            w.line(&format!("for (std::size_t i = 0; i < counts[{k}]; i++) {{"));
+            w.indent();
+            cpp_enter_index(w, "_at", &f.ty);
+            emit_cpp_decode_field(
+                w,
+                &f.ty,
+                &format!("out.{fname}[i]"),
+                &f.constraints,
+                &f.name,
+                "&arr",
+                opts,
+            );
+            cpp_leave(w);
+            w.line("_at++;");
+            w.dedent();
+            w.line("}");
+        } else if matches!(f.occurrence, Occurrence::Optional) {
+            w.line(&format!("if (counts[{k}]) {{"));
+            w.indent();
+            w.line(&format!("{} _v{{}};", member_temp_type(s, f, opts)));
+            cpp_enter_index(w, "_at", &f.ty);
+            emit_cpp_decode_field(w, &f.ty, "_v", &f.constraints, &f.name, "&arr", opts);
+            cpp_leave(w);
+            w.line("_at++;");
+            w.line(&format!("out.{fname} = std::move(_v);"));
+            w.dedent();
+            w.line("}");
+        } else {
+            cpp_enter_index(w, "_at", &f.ty);
+            emit_cpp_decode_field(
+                w,
+                &f.ty,
+                &format!("out.{fname}"),
+                &f.constraints,
+                &f.name,
+                "&arr",
+                opts,
+            );
+            cpp_leave(w);
+            w.line("_at++;");
+        }
+    }
+    w.line(&format!(
+        "if (!nanocbor_at_end(&arr)) {}",
+        cpp_fail(&format!("no more items ({ctype})"))
+    ));
+    w.line("nanocbor_leave_container(dec, &arr);");
+    w.line("return NANOCBOR_OK;");
 }
 
 /// Decode errors that say where and why (dgtlrift/cddlc#164): the header's
@@ -1590,7 +1810,27 @@ fn emit_encode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             // order; optional members come last, so one present after an absent
             // one can't be written.
             let record = s.encoding == cddlc_ir::StructEncoding::Array;
-            if record {
+            if record && cddlc_codegen::record_backtracks(s) {
+                // Matched by type (dgtlrift/cddlc#134): every present item,
+                // in order.
+                let mut len = format!(
+                    "{}u",
+                    fields.iter().filter(|f| f.occurrence.is_required()).count()
+                );
+                for f in &fields {
+                    if f.occurrence.is_repeated() {
+                        let n = repeat_len(f, "val", opts);
+                        emit_cpp_repeat_check(w, f, &n);
+                        len.push_str(&format!(" + {n}"));
+                    } else if !f.occurrence.is_required() {
+                        len.push_str(&format!(
+                            " + (val.{}.has_value() ? 1u : 0u)",
+                            cddlc_codegen::cpp_ident(&f.name)
+                        ));
+                    }
+                }
+                w.line(&format!("nanocbor_fmt_array(enc, {len});"));
+            } else if record {
                 for pair in opt_fields.windows(2) {
                     w.line(&format!(
                         "if (val.{}.has_value() && !val.{}.has_value()) return -1;",
@@ -1935,6 +2175,13 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     tag.0,
                     cpp_fail(&format!("tag {}", tag.0))
                 ));
+            }
+            if s.encoding == cddlc_ir::StructEncoding::Array && cddlc_codegen::record_backtracks(s)
+            {
+                emit_cpp_record_decode_matched(w, s, opts);
+                w.dedent();
+                w.line("}");
+                return;
             }
             if s.encoding == cddlc_ir::StructEncoding::Array {
                 // A record: the members' values in order; optional ones last.
@@ -3605,6 +3852,7 @@ fn emit_header_json_cpp(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("std::string b64url_encode(const std::vector<uint8_t>& data);");
     w.line("std::vector<uint8_t> b64url_decode(const std::string& s);");
     w.blank();
+    emit_match_helper(&mut w, module);
 
     // A type that holds itself again does so through a `Box`, declared
     // ahead (dgtlrift/cddlc#156).
@@ -4016,6 +4264,188 @@ fn cpp_json_from_val(ty: &TypeRef, expr: &str, opts: &CodegenOptions, module: &I
     }
 }
 
+/// Whether the JSON value `x` is of type `ty`, meeting its controls: a
+/// statement that returns false when it isn't, for a record matched by type
+/// (dgtlrift/cddlc#134). A named type is tried by decoding it.
+fn cpp_json_fits(
+    w: &mut IndentWriter,
+    ty: &TypeRef,
+    constraints: &[Constraint],
+    x: &str,
+    opts: &CodegenOptions,
+    module: &IrModule,
+) {
+    let checks = |w: &mut IndentWriter, get: &str, p: &Primitive| {
+        let cs: Vec<String> = constraints
+            .iter()
+            .filter_map(|c| cpp_constraint_check(c, "v", p))
+            .collect();
+        if !cs.is_empty() {
+            w.line(&format!("auto v = {get};"));
+            for c in cs {
+                w.line(&format!("if (!({c})) return false;"));
+            }
+        }
+    };
+    match ty {
+        TypeRef::Primitive(p) => match p {
+            Primitive::Bool => w.line(&format!("if (!{x}.is_boolean()) return false;")),
+            Primitive::Null | Primitive::Undefined => {
+                w.line(&format!("if (!{x}.is_null()) return false;"))
+            }
+            Primitive::Uint => {
+                w.line(&format!("if (!{x}.is_number_unsigned()) return false;"));
+                checks(w, &format!("{x}.get<uint64_t>()"), p);
+            }
+            Primitive::Int => {
+                w.line(&format!("if (!{x}.is_number_integer()) return false;"));
+                checks(w, &format!("{x}.get<int64_t>()"), p);
+            }
+            Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float => {
+                w.line(&format!("if (!{x}.is_number()) return false;"))
+            }
+            Primitive::Tstr => {
+                w.line(&format!("if (!{x}.is_string()) return false;"));
+                checks(w, &format!("{x}.get<std::string>()"), p);
+            }
+            Primitive::Bstr => w.line(&format!("if (!{x}.is_string()) return false;")),
+            Primitive::Any => {}
+        },
+        TypeRef::Named(_) => {
+            w.line(&format!(
+                "(void)({});",
+                cpp_json_from_val(ty, x, opts, module)
+            ));
+        }
+        TypeRef::Tagged(_, inner) => cpp_json_fits(w, inner, constraints, x, opts, module),
+        TypeRef::Choice(_) => {}
+    }
+}
+
+/// A record matched by type in JSON (dgtlrift/cddlc#134): every present item,
+/// in order; read with `detail::match_record`.
+fn emit_cpp_json_record_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    opts: &CodegenOptions,
+    module: &IrModule,
+) {
+    let ctype = to_pascal_case(&s.name);
+    let n = s.fields.len();
+    w.line(&format!("std::vector<uint8_t> {ctype}::encode() const {{"));
+    w.indent();
+    for f in s.fields.iter().filter(|f| f.occurrence.is_repeated()) {
+        let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
+        let len = format!("this->{}.size()", cddlc_codegen::cpp_ident(&f.name));
+        if min > 0 {
+            w.line(&format!(
+                "if ({len} < {min}) throw std::runtime_error({});",
+                q_lit(&format!("{ctype}.{}: needs at least {min} items", f.name))
+            ));
+        }
+        if let Some(max) = max {
+            w.line(&format!(
+                "if ({len} > {max}) throw std::runtime_error({});",
+                q_lit(&format!("{ctype}.{}: has more than {max} items", f.name))
+            ));
+        }
+    }
+    w.line("nlohmann::json j = nlohmann::json::array();");
+    for f in &s.fields {
+        let fname = cddlc_codegen::cpp_ident(&f.name);
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "for (const auto& v : this->{fname}) j.push_back({});",
+                cpp_json_to_val(&f.ty, "v", module)
+            ));
+        } else if matches!(f.occurrence, Occurrence::Optional) {
+            w.line(&format!(
+                "if (this->{fname}.has_value()) j.push_back({});",
+                cpp_json_to_val(&f.ty, &format!("this->{fname}.value()"), module)
+            ));
+        } else {
+            w.line(&format!(
+                "j.push_back({});",
+                cpp_json_to_val(&f.ty, &json_member(&s.name, f), module)
+            ));
+        }
+    }
+    w.line("auto s = j.dump();");
+    w.line("return std::vector<uint8_t>(s.begin(), s.end());");
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    w.line(&format!(
+        "{ctype} {ctype}::decode(const std::vector<uint8_t>& data) {{"
+    ));
+    w.indent();
+    w.line("auto j = nlohmann::json::parse(data.begin(), data.end());");
+    w.line(&format!(
+        "if (!j.is_array()) throw std::runtime_error({});",
+        q_lit(&format!("{ctype}: expected an array"))
+    ));
+    w.line("auto fit = [&](std::size_t m, std::size_t i) -> bool {");
+    w.indent();
+    w.line("const auto& x = j.at(i);");
+    w.line("try {");
+    w.indent();
+    w.line("switch (m) {");
+    for (k, f) in s.fields.iter().enumerate() {
+        w.line(&format!("case {k}: {{"));
+        w.indent();
+        cpp_json_fits(w, &f.ty, &f.constraints, "x", opts, module);
+        w.line("return true;");
+        w.dedent();
+        w.line("}");
+    }
+    w.line("default: return false;");
+    w.line("}");
+    w.dedent();
+    w.line("} catch (...) {");
+    w.line("    return false;");
+    w.line("}");
+    w.dedent();
+    w.line("};");
+    w.line(&format!(
+        "static const std::size_t bounds[{n}][2] = {};",
+        cpp_match_bounds(s, opts, true)
+    ));
+    w.line(&format!("std::size_t counts[{n}];"));
+    w.line("std::size_t stuck = 0;");
+    w.line(&format!(
+        "if (!detail::match_record(bounds, {n}, j.size(), fit, counts, stuck)) {{"
+    ));
+    w.line(&format!(
+        "    if (stuck >= j.size()) throw std::runtime_error({});",
+        q_lit(&format!("{ctype}: too few items"))
+    ));
+    w.line(&format!(
+        "    throw std::runtime_error({} + std::to_string(stuck) + {});",
+        q_lit(&format!("{ctype}: item ")),
+        q_lit(" is an item no member takes")
+    ));
+    w.line("}");
+    w.line(&format!("{ctype} out{{}};"));
+    w.line("std::size_t pos = 0;");
+    for (k, f) in s.fields.iter().enumerate() {
+        let fname = cddlc_codegen::cpp_ident(&f.name);
+        let conv = cpp_json_from_val(&f.ty, "j.at(pos++)", opts, module);
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "for (std::size_t r = 0; r < counts[{k}]; r++) out.{fname}.push_back({conv});"
+            ));
+        } else if matches!(f.occurrence, Occurrence::Optional) {
+            w.line(&format!("if (counts[{k}]) out.{fname} = {conv};"));
+        } else {
+            w.line(&format!("out.{fname} = {conv};"));
+        }
+    }
+    w.line("return out;");
+    w.dedent();
+    w.line("}");
+}
+
 fn emit_cpp_json_impl(
     w: &mut IndentWriter,
     def: &TypeDef,
@@ -4023,6 +4453,9 @@ fn emit_cpp_json_impl(
     module: &IrModule,
 ) {
     match def {
+        TypeDef::Struct(s) if cddlc_codegen::record_backtracks(s) => {
+            emit_cpp_json_record_matched(w, s, opts, module);
+        }
         // A record with a repeated member (`[primary, * extension, payload]`):
         // its items go inline, and the array's length says how many there
         // are (dgtlrift/cddlc#134).

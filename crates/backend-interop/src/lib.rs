@@ -303,6 +303,14 @@ fn collect_vectors(module: &IrModule, opts: &CodegenOptions) -> Vec<TestVector> 
                 if let Some(v) = encode_struct(s, module, "explicit values", true, opts) {
                     vecs.push(v);
                 }
+                // A record matched by type: every member there, each repeated
+                // one twice, so each language's matcher has items to assign
+                // (dgtlrift/cddlc#134).
+                if cddlc_codegen::record_backtracks(s) {
+                    if let Some(v) = encode_record_full(s, module, opts) {
+                        vecs.push(v);
+                    }
+                }
             }
             TypeDef::Enum(e) => {
                 for v in &e.variants {
@@ -338,6 +346,31 @@ type Enc<'a> = Encoder<&'a mut Vec<u8>>;
 /// Nesting depth past which a vector can't be built (a recursive schema).
 const MAX_SAMPLE_DEPTH: usize = 4;
 
+/// A record matched by type with every member there: each optional member,
+/// and two items of each repeated one (fewer when it takes fewer). Kept only
+/// when `cddlc validate` takes it as the record.
+fn encode_record_full(
+    s: &StructDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) -> Option<TestVector> {
+    let mut buf = Vec::new();
+    let field_values = {
+        let mut enc = Encoder::new(&mut buf);
+        write_struct_with(&mut enc, s, module, true, opts, 0, true)?
+    };
+    let value = cddlc_validate::cbor::decode(&buf).ok()?;
+    cddlc_validate::validate(module, Some(&s.name), &value).ok()?;
+    Some(TestVector {
+        cddl_name: s.name.to_string(),
+        shape: VectorShape::Struct,
+        type_name: to_pascal_case(&s.name),
+        description: "every member present".into(),
+        cbor_bytes: buf,
+        fields: field_values,
+    })
+}
+
 fn encode_struct(
     s: &StructDef,
     module: &IrModule,
@@ -370,10 +403,33 @@ fn write_struct(
     opts: &CodegenOptions,
     depth: usize,
 ) -> Option<Vec<FieldValue>> {
+    write_struct_with(enc, s, module, explicit, opts, depth, false)
+}
+
+/// [`write_struct`], or with `full`, a record with every member there: its
+/// optional members, and two items of each repeated one (fewer when it takes
+/// fewer).
+fn write_struct_with(
+    enc: &mut Enc,
+    s: &StructDef,
+    module: &IrModule,
+    explicit: bool,
+    opts: &CodegenOptions,
+    depth: usize,
+    full: bool,
+) -> Option<Vec<FieldValue>> {
+    let reps = |occ: &Occurrence| -> u64 {
+        let (min, max) = cddlc_codegen::repeat_bounds(occ);
+        if full {
+            min.max(2).min(max.unwrap_or(u64::MAX))
+        } else {
+            min
+        }
+    };
     let mut fields: Vec<&FieldDef> = s
         .fields
         .iter()
-        .filter(|f| !matches!(f.occurrence, Occurrence::Optional))
+        .filter(|f| full || !matches!(f.occurrence, Occurrence::Optional))
         .collect();
     if opts.dcbor {
         fields.sort_by(|a, b| cddlc_codegen::dcbor_key_order(a, b));
@@ -396,7 +452,7 @@ fn write_struct(
             .iter()
             .map(|f| {
                 if f.occurrence.is_repeated() {
-                    cddlc_codegen::repeat_bounds(&f.occurrence).0
+                    reps(&f.occurrence)
                 } else {
                     1
                 }
@@ -424,7 +480,7 @@ fn write_struct(
             }
         }
         if record && f.occurrence.is_repeated() {
-            for _ in 0..cddlc_codegen::repeat_bounds(&f.occurrence).0 {
+            for _ in 0..reps(&f.occurrence) {
                 match member_value(f, explicit) {
                     Some(val) => encode_field_val(enc, &val)?,
                     None => write_sample(enc, &f.ty, module, explicit, opts, depth + 1)?,
@@ -433,6 +489,9 @@ fn write_struct(
             continue;
         }
         match member_value(f, explicit) {
+            // An optional member's value isn't asserted: harnesses check
+            // required ones.
+            Some(val) if !f.occurrence.is_required() => encode_field_val(enc, &val)?,
             Some(val) => {
                 encode_field_val(enc, &val)?;
                 field_values.push(FieldValue {

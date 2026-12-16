@@ -1176,6 +1176,10 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
 /// values, in order. Optional members come last: those present are written up
 /// to the first absent one, and one set after an absent one is an error.
 fn emit_record_raw(w: &mut IndentWriter, _cx: &Cx, s: &StructDef, t: &str) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_raw_matched(w, s, t);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_raw_repeated(w, s, ri, t);
         return;
@@ -1305,6 +1309,134 @@ fn emit_lua_repeat_check(
             "if {n} > {max} then R.fail({at}, \"has more than {max} items, got \" .. {n}{item}) end"
         ));
     }
+}
+
+/// A record matched by type (dgtlrift/cddlc#134): every present item, in
+/// order; `R.match` says which items each member takes, an item fitting a
+/// member when it reads as the member's type and meets its controls.
+fn emit_record_raw_matched(w: &mut IndentWriter, s: &StructDef, t: &str) {
+    w.line(&format!(
+        "--- A {t} as an array item, its members in order."
+    ));
+    w.line(&format!("function M.{t}.to_raw(v)"));
+    w.indent();
+    w.line(&format!("M.{t}.validate(v)"));
+    for f in s.fields.iter().filter(|f| f.occurrence.is_repeated()) {
+        emit_lua_repeat_check(w, t, f, &format!("#v.{}", lua_member_name(&f.name)), None);
+    }
+    w.line("local a = {}");
+    for f in &s.fields {
+        let m = format!("v.{}", lua_member_name(&f.name));
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "for _, x in ipairs({m}) do a[#a + 1] = {} end",
+                to_raw(&f.ty, "x")
+            ));
+        } else if f.occurrence.is_required() {
+            w.line(&format!("a[#a + 1] = {}", to_raw(&f.ty, &m)));
+        } else {
+            w.line(&format!(
+                "if {m} ~= nil then a[#a + 1] = {} end",
+                to_raw(&f.ty, &m)
+            ));
+        }
+    }
+    match s.tagged {
+        Some(tag) => w.line(&format!(
+            "return R.tag({}, R.array(a))",
+            lua_int(tag.0 as i128)
+        )),
+        None => w.line("return R.array(a)"),
+    }
+    w.dedent();
+    w.line("end");
+    w.blank();
+
+    w.line(&format!(
+        "--- Reads a {t} from an array item, checking each member's type and constraints."
+    ));
+    w.line(&format!("function M.{t}.from_raw(raw)"));
+    w.indent();
+    let raw = match s.tagged {
+        Some(tag) => format!("R.untag(raw, {}, {})", lua_int(tag.0 as i128), lua_str(t)),
+        None => "raw".into(),
+    };
+    w.line(&format!("local a = R.as_array({raw}, {})", lua_str(t)));
+    w.line("local tries = {");
+    w.indent();
+    for f in &s.fields {
+        let at = format!("{t}.{}", f.name);
+        w.line("function(x)");
+        w.indent();
+        w.line(&format!("local m = {}", from_raw(&f.ty, "x", &at)));
+        emit_checks(w, &f.ty, &f.constraints, "m", &at);
+        w.dedent();
+        w.line("end,");
+    }
+    w.dedent();
+    w.line("}");
+    let bounds: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| match max {
+            Some(m) => format!("{{ {min}, {m} }}"),
+            None => format!("{{ {min}, nil }}"),
+        })
+        .collect();
+    w.line(&format!(
+        "local counts, stuck = R.match({{ {} }}, #a, function(m, i) return (pcall(tries[m], a[i])) end)",
+        bounds.join(", ")
+    ));
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line("if not counts then");
+    w.indent();
+    w.line("if stuck > #a then");
+    w.line(&format!(
+        "  R.fail({}, \"expected at least {need} items, got \" .. #a, R.whole[a], \"at least {need} items\")",
+        lua_str(t)
+    ));
+    w.line("end");
+    w.line(&format!(
+        "R.fail({}, \"item \" .. stuck .. \" is an item no member takes\", a[stuck], {})",
+        lua_str(t),
+        lua_str(&format!("an item a member of {} takes", s.name))
+    ));
+    w.dedent();
+    w.line("end");
+    w.line(&format!("local v = setmetatable({{}}, M.{t})"));
+    w.line("local pos = 0");
+    for (k, f) in s.fields.iter().enumerate() {
+        let m = format!("v.{}", lua_member_name(&f.name));
+        let at = format!("{t}.{}", f.name);
+        let c = format!("counts[{}]", k + 1);
+        if f.occurrence.is_repeated() {
+            w.line(&format!("{m} = {{}}"));
+            w.line(&format!(
+                "for r = 1, {c} do {m}[r] = {} end",
+                from_raw(&f.ty, "a[pos + r]", &at)
+            ));
+            w.line(&format!("pos = pos + {c}"));
+        } else if f.occurrence.is_required() {
+            emit_read_checked(w, f, &m, &from_raw(&f.ty, "a[pos + 1]", &at), &at);
+            w.line("pos = pos + 1");
+        } else {
+            emit_optional_read(
+                w,
+                f,
+                &format!("{c} > 0"),
+                &m,
+                &from_raw(&f.ty, "a[pos + 1]", &at),
+                &at,
+            );
+            w.line(&format!("pos = pos + {c}"));
+        }
+    }
+    w.line(&format!("M.{t}.validate(v)"));
+    w.line("return v");
+    w.dedent();
+    w.line("end");
 }
 
 /// A record with a repeated member (`[primary, * extension, payload]`): the

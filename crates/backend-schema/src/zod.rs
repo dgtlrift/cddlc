@@ -458,6 +458,18 @@ fn record_schema(cx: &Cx, s: &StructDef) -> String {
         .filter(|f| f.occurrence.is_required())
         .count();
     let total = s.fields.len();
+    // Matched by type (dgtlrift/cddlc#134): checked by length only.
+    if cddlc_codegen::record_backtracks(s) {
+        let bounds = cddlc_codegen::record_member_bounds(s);
+        let mut t = format!(
+            "z.array(z.unknown()).min({})",
+            bounds.iter().map(|b| b.0).sum::<u64>()
+        );
+        if let Some(max) = bounds.iter().map(|b| b.1).sum::<Option<u64>>() {
+            t.push_str(&format!(".max({max})"));
+        }
+        return t;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         let rf = &s.fields[ri];
         if ri + 1 == total {

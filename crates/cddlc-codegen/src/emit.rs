@@ -597,7 +597,7 @@ pub fn module_uses_any(m: &cddlc_ir::IrModule) -> bool {
 /// record whose optional members, if any, all come last, where reading in
 /// order until the array ends does the same.
 pub fn record_optionals_before(s: &cddlc_ir::StructDef) -> Option<Vec<usize>> {
-    if s.encoding != cddlc_ir::StructEncoding::Array {
+    if s.encoding != cddlc_ir::StructEncoding::Array || cddlc_ir::record_backtracks(s) {
         return None;
     }
     let middle = s
@@ -625,12 +625,32 @@ pub fn record_optionals_before(s: &cddlc_ir::StructDef) -> Option<Vec<usize>> {
 /// A record's repeated member (`[primary, * extension, payload]`), if it has
 /// one: its index. Every other member is required, so an array of `n` items
 /// holds `n - (members - 1)` of its items, inline, where it stands
-/// (dgtlrift/cddlc#134).
+/// (dgtlrift/cddlc#134). `None` for a record matched by type
+/// ([`record_backtracks`]).
 pub fn record_repeated(s: &cddlc_ir::StructDef) -> Option<usize> {
-    if s.encoding != cddlc_ir::StructEncoding::Array {
+    if s.encoding != cddlc_ir::StructEncoding::Array || cddlc_ir::record_backtracks(s) {
         return None;
     }
     s.fields.iter().position(|f| f.occurrence.is_repeated())
+}
+
+/// Whether a record's items are matched to its members by type: it repeats a
+/// member beside an optional or another repeated one (RFC 8990's
+/// `[MESSAGE_TYPE, session-id, ? initiator, * grasp-option]`), so the array's
+/// length doesn't say which items are whose (dgtlrift/cddlc#134). Its decoder
+/// follows `cddlc_ir::match_record`: in order, greedily, with backtracking,
+/// each member taking the items that decode as its type.
+pub fn record_backtracks(s: &cddlc_ir::StructDef) -> bool {
+    cddlc_ir::record_backtracks(s)
+}
+
+/// Each member's bounds, `(min, max)`, for `match_record`: a required member
+/// takes one item, an optional one zero or one, a repeated one its bounds.
+pub fn record_member_bounds(s: &cddlc_ir::StructDef) -> Vec<(u64, Option<u64>)> {
+    s.fields
+        .iter()
+        .map(|f| cddlc_ir::member_bounds(&f.occurrence))
+        .collect()
 }
 
 /// How many items a repeated member may have: at least `min`, and at most

@@ -816,10 +816,18 @@ and the test fails when one starts working, so the list stays current.
   optional members, in order. An optional member can be set only if every optional member
   before it is set.
 - **A repeated member of a record** (`[primary, * extension, payload]`, RFC 9171's `bundle`)
-  holds its items inline, where it stands, as a list. Every other member must be required,
-  so the array's length says how many items it has; its bounds (`+`, `n*m`) are checked when
-  encoding and decoding. A repeated member beside an optional or another repeated one
-  (`[type, ? initiator, * option]`, RFC 8990) is rejected as unsupported (#134).
+  holds its items inline, where it stands, as a list. When every other member is required,
+  the array's length says how many items it has; its bounds (`+`, `n*m`) are checked when
+  encoding and decoding.
+- **Records matched by type** (#134): a record with a repeated member beside an optional
+  one or another repeated one (`[type, ? initiator, * option]`, RFC 8990) can't be read
+  by length alone. Its items are matched to members as CDDL matches a group: in order,
+  each member taking as many items as fit it (an item fits when it decodes as the
+  member's type and meets its controls), backing off when the members after it can't
+  match the rest. `[? a: tstr, b: tstr, * c: uint]` reads `["x", 1]` as no `a`, `b` "x"
+  and `c` [1]. Encoding writes every present item in order, with no constraint on which
+  optional members are set. `cddlc validate` matches the same way. The JSON Schema and zod
+  output check only such a record's length.
 - **A map member that may repeat** (`{ * tag: tstr }`): a map holds a key once (RFC 8610 §3.5),
   so it's optional, and one that must appear (`+ tag`, `1*3 tag`) is required, each with a
   warning. One that must appear twice or more (`2*3 tag`) is rejected (#184). A record's

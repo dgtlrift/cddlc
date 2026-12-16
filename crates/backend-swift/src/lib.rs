@@ -1710,6 +1710,10 @@ fn emit_map_items(
 /// order. Optional members come last: those set are written up to the first
 /// unset one, and one set after an unset one is an error.
 fn emit_record_items(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str, props: &[String]) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_items_matched(w, cx, s, t, props);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_items_repeated(w, cx, s, ri, t, props);
         return;
@@ -1818,6 +1822,147 @@ fn emit_record_items(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str, prop
         w.line(&format!("let f{i}: {ty} = {}", e.tr()));
         args.push(format!("{}: f{i}", props[i]));
     }
+    emit_validated(w, t, &format!("{t}({})", args.join(", ")));
+    w.dedent();
+    w.line("}");
+}
+
+/// A record matched by type (dgtlrift/cddlc#134): every present item, in
+/// order; `Cddl.match` says which items each member takes, an item fitting a
+/// member when it reads as the member's type and meets its controls.
+fn emit_record_items_matched(
+    w: &mut IndentWriter,
+    cx: &Cx,
+    s: &StructDef,
+    t: &str,
+    props: &[String],
+) {
+    w.line(&format!(
+        "/// A {t} as an array item, its members in order."
+    ));
+    w.line(&format!(
+        "public static func toItem(_ v: {t}) throws -> CddlItem {{"
+    ));
+    w.indent();
+    w.line(&format!("try {t}.validate(v)"));
+    w.line("var a: [CddlItem] = []");
+    for (f, p) in s.fields.iter().zip(props) {
+        let m = format!("v.{p}");
+        let at = format!("{t}.{}", f.name);
+        if f.occurrence.is_repeated() {
+            let e = to_item(cx, &f.ty, "x", &at);
+            w.line(&format!(
+                "for x in {m} {{ {} }}",
+                stmt(e.t, &format!("a.append({})", e.s))
+            ));
+        } else if f.occurrence.is_required() {
+            let e = to_item(cx, &f.ty, &m, &at);
+            w.line(&stmt(e.t, &format!("a.append({})", e.s)));
+        } else {
+            let e = to_item(cx, &f.ty, "x", &at);
+            w.line(&format!(
+                "if let x = {m} {{ {} }}",
+                stmt(e.t, &format!("a.append({})", e.s))
+            ));
+        }
+    }
+    w.line(&format!("return {}", tagged(s.tagged, "Cddl.array(a)")));
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    w.line(&format!(
+        "/// Reads a {t} from an array item, checking each member's kind and constraints."
+    ));
+    w.line(&format!(
+        "public static func fromItem(_ raw: CddlItem) throws -> {t} {{"
+    ));
+    w.indent();
+    w.line(&format!(
+        "let a = try Cddl.asArray({}, {})",
+        untagged(s.tagged, t).s,
+        swift_str(t)
+    ));
+    w.line("func fit(_ m: Int, _ i: Int) -> Bool {");
+    w.indent();
+    w.line("do {");
+    w.indent();
+    w.line("switch m {");
+    for (k, f) in s.fields.iter().enumerate() {
+        let at = format!("{t}.{}", f.name);
+        w.line(&format!("case {k}:"));
+        w.indent();
+        let e = from_item(cx, &f.ty, &E::n("a[i]"), &at);
+        w.line(&format!("let x: {} = {}", cx.swift_type(&f.ty), e.tr()));
+        for l in checks_block(cx, &f.ty, &f.constraints, "x", &at, "\"\"") {
+            w.line(l.trim_start());
+        }
+        w.line("_ = x");
+        w.dedent();
+    }
+    w.line("default: return false");
+    w.line("}");
+    w.line("return true");
+    w.dedent();
+    w.line("} catch {");
+    w.line("    return false");
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    let bounds: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| match max {
+            Some(m) => format!("({min}, {m})"),
+            None => format!("({min}, nil)"),
+        })
+        .collect();
+    w.line(&format!(
+        "let (matched, stuck) = Cddl.match([{}], a.count, fit)",
+        bounds.join(", ")
+    ));
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line("guard let counts = matched else {");
+    w.line(&format!(
+        "    if stuck >= a.count {{ try Cddl.fail({}, \"expected at least {need} items, got \\(a.count)\") }}",
+        swift_str(t)
+    ));
+    w.line(&format!(
+        "    try Cddl.step(\"[\\(stuck)]\") {{ try Cddl.fail({}, \"an item no member takes\") }}",
+        swift_str(t)
+    ));
+    w.line("}");
+    w.line("var pos = 0");
+    let mut args = Vec::new();
+    for (k, f) in s.fields.iter().enumerate() {
+        let at = format!("{t}.{}", f.name);
+        let ty = cx.member_type(&f.ty, &f.occurrence);
+        let e = if f.occurrence.is_repeated() {
+            E::t(format!(
+                "Cddl.each(Array(a[pos..<(pos + counts[{k}])]), first: pos, {})",
+                from_item(cx, &f.ty, &E::n("$0"), &at).closure()
+            ))
+        } else {
+            step("\"[\\(pos)]\"", &from_item(cx, &f.ty, &E::n("a[pos]"), &at))
+        };
+        if f.occurrence.is_required() {
+            w.line(&format!("let f{k}: {ty} = {}", e.tr()));
+            w.line("pos += 1");
+        } else if f.occurrence.is_repeated() {
+            w.line(&format!("let f{k}: {ty} = {}", e.tr()));
+            w.line(&format!("pos += counts[{k}]"));
+        } else {
+            w.line(&format!(
+                "let f{k}: {ty} = counts[{k}] > 0 ? {} : nil",
+                e.tr()
+            ));
+            w.line(&format!("pos += counts[{k}]"));
+        }
+        args.push(format!("{}: f{k}", props[k]));
+    }
+    w.line("_ = pos");
     emit_validated(w, t, &format!("{t}({})", args.join(", ")));
     w.dedent();
     w.line("}");

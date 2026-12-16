@@ -606,6 +606,10 @@ fn emit_header(w: &mut IndentWriter, module: &IrModule, opts: &CodegenOptions) {
         emit_any_item(w, opts);
     }
 
+    if module_matches_records(module) {
+        emit_match_fn(w);
+    }
+
     // Error types, in a module of their own so a rule of the same name
     // (WebDriver BiDi's `ErrorCode`) can't collide with them; re-exported at
     // the crate root unless a schema type takes the name (dgtlrift/cddlc#149).
@@ -1003,6 +1007,12 @@ fn emit_record_encode(
     opts: &CodegenOptions,
     module: &IrModule,
 ) {
+    // A record matched by type: every member's items go inline, in order,
+    // and decoding works out which are whose (dgtlrift/cddlc#134).
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_encode_matched(w, s, opts, module);
+        return;
+    }
     // A repeated member's items go inline, where it stands; every other
     // member is required (dgtlrift/cddlc#134).
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
@@ -1070,6 +1080,55 @@ fn emit_record_encode(
     }
 }
 
+/// A record matched by type (dgtlrift/cddlc#134): the members' items, in
+/// order, each repeated member's inline.
+fn emit_record_encode_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    opts: &CodegenOptions,
+    module: &IrModule,
+) {
+    let required = s
+        .fields
+        .iter()
+        .filter(|f| f.occurrence.is_required())
+        .count();
+    w.line(&format!("let mut len = {required}u64;"));
+    for f in &s.fields {
+        let fname = field_ident(&f.name);
+        if f.occurrence.is_repeated() {
+            w.line("{");
+            w.indent();
+            w.line(&format!("let n = self.{fname}.len() as u64;"));
+            emit_repeat_check(w, s, f, "n", "EncodeError");
+            w.line("len += n;");
+            w.dedent();
+            w.line("}");
+        } else if !f.occurrence.is_required() {
+            w.line(&format!("if self.{fname}.is_some() {{ len += 1; }}"));
+        }
+    }
+    w.line("e.array(len)?;");
+    for f in &s.fields {
+        let access = format!("self.{}", field_ident(&f.name));
+        if f.occurrence.is_repeated() {
+            w.line(&format!("for v in {access}.iter() {{"));
+            w.indent();
+            emit_encode_typeref(w, &f.ty, "(*v)", opts, Some(module));
+            w.dedent();
+            w.line("}");
+        } else if f.occurrence.is_required() {
+            emit_encode_value(w, &f.ty, &access, &f.occurrence, opts, Some(module));
+        } else {
+            w.line(&format!("if let Some(ref v) = {access} {{"));
+            w.indent();
+            emit_encode_typeref(w, &f.ty, "(*v)", opts, Some(module));
+            w.dedent();
+            w.line("}");
+        }
+    }
+}
+
 /// Fails unless a repeated member's item count, `n`, is within its bounds.
 fn emit_repeat_check(w: &mut IndentWriter, s: &StructDef, f: &FieldDef, n: &str, err: &str) {
     let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
@@ -1095,6 +1154,10 @@ fn emit_record_decode(
     opts: &CodegenOptions,
     module: &IrModule,
 ) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_decode_matched(w, s, opts, module);
+        return;
+    }
     w.line("let len = d.array()?;");
     w.line("let mut i = 0u64;");
     w.line("fn more(d: &mut Decoder<'_>, len: Option<u64>, i: u64) -> Result<bool, DecodeError> {");
@@ -1250,6 +1313,236 @@ fn emit_record_decode(
     }
     w.dedent();
     w.line("})");
+}
+
+/// The bounds of each member of a record matched by type, as a Rust array
+/// literal of `(min, max)` for `cddlc_match`.
+fn match_bounds_literal(s: &StructDef) -> String {
+    let items: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| match max {
+            Some(x) => format!("({min}u64, Some({x}u64))"),
+            None => format!("({min}u64, None)"),
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Reads a record matched by type (dgtlrift/cddlc#134): `cddlc_match` works
+/// out how many items each member takes, trying an item as a member's type on
+/// a copy of the decoder, then the items are read in order.
+fn emit_record_decode_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    opts: &CodegenOptions,
+    module: &IrModule,
+) {
+    w.line("let len = d.array()?;");
+    w.line("let count = match len {");
+    w.indent();
+    w.line("Some(n) => n,");
+    w.line("None => { let mut p = d.clone(); let mut c = 0u64; while p.datatype()? != minicbor::data::Type::Break { p.skip()?; c += 1; } c }");
+    w.dedent();
+    w.line("};");
+    // Where each item starts: kept, or found by skipping without an allocator.
+    if opts.no_std {
+        w.line("let item_at = |i: u64| -> Result<usize, DecodeError> { let mut t = d.clone(); for _ in 0..i { t.skip()?; } Ok(t.position()) };");
+    } else {
+        w.line("let mut cddlc_at: Vec<usize> = Vec::new();");
+        w.line("{ let mut p = d.clone(); for _ in 0..count { cddlc_at.push(p.position()); p.skip()?; } }");
+        w.line(
+            "let item_at = |i: u64| -> Result<usize, DecodeError> { Ok(cddlc_at[i as usize]) };",
+        );
+    }
+    w.line(&format!("let mut counts = [0u64; {}];", s.fields.len()));
+    w.line("let matched = {");
+    w.indent();
+    w.line("let base = d.clone();");
+    w.line("let mut fit = |m: usize, i: u64| -> bool {");
+    w.indent();
+    w.line("let Ok(at) = item_at(i) else { return false };");
+    w.line("let mut t = base.clone();");
+    w.line("t.set_position(at);");
+    w.line("let d = &mut t;");
+    w.line("(|| -> Result<(), DecodeError> {");
+    w.indent();
+    w.line("match m {");
+    w.indent();
+    for (k, f) in s.fields.iter().enumerate() {
+        let decode_expr = decode_expr_for_in_module(&f.ty, opts, Some(module));
+        // The item's type, as the member holds it, so a no-std
+        // fixed-capacity value knows its capacity.
+        let sized = sized_for(&f.constraints, opts);
+        let elem = typeref_to_rust(member_alias(&f.ty, module, &sized), &sized);
+        w.line(&format!("{k} => {{"));
+        w.indent();
+        w.line(&format!(
+            "let _cddlc_pv = d.position(); let val: {elem} = {decode_expr};"
+        ));
+        emit_field_validation(
+            w,
+            &f.constraints,
+            &checked_value(&f.ty, "val", Some(module)),
+            &f.name,
+        );
+        w.line("let _ = val;");
+        w.dedent();
+        w.line("}");
+    }
+    w.line("_ => {}");
+    w.dedent();
+    w.line("}");
+    w.line("Ok(())");
+    w.dedent();
+    w.line("})().is_ok()");
+    w.dedent();
+    w.line("};");
+    w.line(&format!(
+        "cddlc_match(&{}, count, &mut fit, &mut counts)",
+        match_bounds_literal(s)
+    ));
+    w.dedent();
+    w.line("};");
+    w.line("if let Err(at) = matched {");
+    w.indent();
+    w.line("if at >= count {");
+    w.indent();
+    w.line(&format!(
+        "return Err(DecodeError::message(\"{}: too few items\").at(_cddlc_p0));",
+        s.name
+    ));
+    w.dedent();
+    w.line("}");
+    w.line(&format!(
+        "return Err(DecodeError::message(\"{}: an item no member takes\").at(item_at(at)?));",
+        s.name
+    ));
+    w.dedent();
+    w.line("}");
+    for (k, f) in s.fields.iter().enumerate() {
+        let local = field_local(&f.name);
+        let decode_expr = decode_expr_for_in_module(&f.ty, opts, Some(module));
+        let read = |w: &mut IndentWriter| {
+            w.line(&format!(
+                "let _cddlc_pv = d.position(); let val = {decode_expr};"
+            ));
+            emit_field_validation(
+                w,
+                &f.constraints,
+                &checked_value(&f.ty, "val", Some(module)),
+                &f.name,
+            );
+        };
+        if f.occurrence.is_repeated() {
+            let heapless = opts.no_std;
+            w.line(&format!(
+                "let mut {local} = {}::new();",
+                if heapless { "heapless::Vec" } else { "Vec" }
+            ));
+            w.line(&format!("for _ in 0..counts[{k}] {{"));
+            w.indent();
+            read(w);
+            if heapless {
+                w.line(&format!(
+                    "{local}.push(val).map_err(|_| DecodeError::message(\"{}: '{}' has more items than its capacity\"))?;",
+                    s.name, f.name
+                ));
+            } else {
+                w.line(&format!("{local}.push(val);"));
+            }
+            w.dedent();
+            w.line("}");
+        } else if f.occurrence.is_required() {
+            w.line(&format!("let {local} = {{"));
+            w.indent();
+            read(w);
+            w.line("val");
+            w.dedent();
+            w.line("};");
+        } else {
+            w.line(&format!("let {local} = if counts[{k}] == 1 {{"));
+            w.indent();
+            read(w);
+            w.line("Some(val)");
+            w.dedent();
+            w.line("} else { None };");
+        }
+    }
+    w.line("if len.is_none() { d.skip()?; }");
+    w.line("Ok(Self {");
+    w.indent();
+    for f in &s.fields {
+        let local = field_local(&f.name);
+        let value = match (is_boxed(&s.name, &f.ty, module), f.occurrence.is_required()) {
+            _ if f.occurrence.is_repeated() => local,
+            (true, true) => format!("Box::new({local})"),
+            (true, false) => format!("{local}.map(Box::new)"),
+            (false, _) => local,
+        };
+        w.line(&format!("{}: {value},", field_ident(&f.name)));
+    }
+    w.dedent();
+    w.line("})");
+}
+
+/// `cddlc_match`: which items of a record each member takes, when the array's
+/// length doesn't say (dgtlrift/cddlc#134). It follows `cddlc_ir::match_record`
+/// step for step, without allocating, so no-std builds have it too.
+fn emit_match_fn(w: &mut IndentWriter) {
+    for l in [
+        "/// Which items of a record each member takes, when the array's length",
+        "/// doesn't say: in order, greedily, with backtracking, as CDDL matches a",
+        "/// group (RFC 8610). `bounds`: each member's `(min, max)` items. `fit(m, i)`:",
+        "/// whether item `i` decodes as member `m`. `Err` holds the furthest item no",
+        "/// member takes (`n` when there are too few).",
+        "#[doc(hidden)]",
+        "pub fn cddlc_match(bounds: &[(u64, Option<u64>)], n: u64, fit: &mut dyn FnMut(usize, u64) -> bool, counts: &mut [u64]) -> Result<(), u64> {",
+        "    let need: u64 = bounds.iter().map(|b| b.0).sum();",
+        "    if n < need { return Err(n); }",
+        "    let mut stuck = 0u64;",
+        "    if cddlc_match_step(0, 0, bounds, n, fit, counts, &mut stuck) { Ok(()) } else { Err(stuck) }",
+        "}",
+        "",
+        "fn cddlc_match_step(m: usize, i: u64, bounds: &[(u64, Option<u64>)], n: u64, fit: &mut dyn FnMut(usize, u64) -> bool, counts: &mut [u64], stuck: &mut u64) -> bool {",
+        "    if m == bounds.len() {",
+        "        if i == n { return true; }",
+        "        if i > *stuck { *stuck = i; }",
+        "        return false;",
+        "    }",
+        "    let (min, max) = bounds[m];",
+        "    let after: u64 = bounds[m + 1..].iter().map(|b| b.0).sum();",
+        "    let room = n - i - after;",
+        "    let cap = match max { Some(x) if x < room => x, _ => room };",
+        "    let mut run = 0u64;",
+        "    while run < cap && fit(m, i + run) { run += 1; }",
+        "    if run < min {",
+        "        if i + run > *stuck { *stuck = i + run; }",
+        "        return false;",
+        "    }",
+        "    let mut k = run;",
+        "    loop {",
+        "        counts[m] = k;",
+        "        if cddlc_match_step(m + 1, i + k, bounds, n, fit, counts, stuck) { return true; }",
+        "        if k == min { return false; }",
+        "        k -= 1;",
+        "    }",
+        "}",
+    ] {
+        if l.is_empty() {
+            w.blank();
+        } else {
+            w.line(l);
+        }
+    }
+    w.blank();
+}
+
+/// Whether any record in the module is matched by type (dgtlrift/cddlc#134).
+fn module_matches_records(module: &IrModule) -> bool {
+    module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::record_backtracks(s)))
 }
 
 fn emit_struct_decode(
@@ -3612,6 +3905,9 @@ fn emit_module_json(module: &IrModule, opts: &CodegenOptions) -> String {
         emit_bits_check(&mut w, module);
         w.blank();
     }
+    if module_matches_records(module) {
+        emit_match_fn(&mut w);
+    }
 
     w.line("/// Byte strings (`bstr`), in the form each serde format expects.");
     w.line("///");
@@ -4080,6 +4376,11 @@ fn emit_record_json_impls(
         .filter(|f| f.occurrence.is_required())
         .count();
 
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_json_matched(w, s, &ty, &members, required, module);
+        return;
+    }
+
     w.line(&format!("impl Serialize for {ty} {{"));
     w.indent();
     w.line("fn serialize<CddlcS: serde::Serializer>(&self, serializer: CddlcS) -> Result<CddlcS::Ok, CddlcS::Error> {");
@@ -4285,6 +4586,181 @@ fn emit_record_json_impls(
     ));
     w.dedent();
     w.line("}");
+    let names: Vec<_> = s.fields.iter().map(|f| field_ident(&f.name)).collect();
+    w.line(&format!("Ok({ty} {{ {} }})", names.join(", ")));
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    w.line("deserializer.deserialize_seq(CddlcVisitor)");
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+}
+
+/// A record matched by type in JSON (dgtlrift/cddlc#134): written as the
+/// members' items in order; read into a list of values first, then matched
+/// with `cddlc_match`, an item fitting a member when it reads as the member's
+/// type and meets its controls.
+fn emit_record_json_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    ty: &str,
+    members: &[(&FieldDef, String, Option<String>)],
+    required: usize,
+    module: &IrModule,
+) {
+    w.line(&format!("impl Serialize for {ty} {{"));
+    w.indent();
+    w.line("fn serialize<CddlcS: serde::Serializer>(&self, serializer: CddlcS) -> Result<CddlcS::Ok, CddlcS::Error> {");
+    w.indent();
+    w.line("#[allow(unused_imports)]");
+    w.line("use serde::ser::{Error as _, SerializeSeq};");
+    w.line(&format!("let mut len = {required}usize;"));
+    for (f, _, _) in members {
+        let fname = field_ident(&f.name);
+        if f.occurrence.is_repeated() {
+            w.line("{");
+            w.indent();
+            w.line(&format!("let n = self.{fname}.len();"));
+            emit_repeat_check_json(w, s, f, "n", "CddlcS::Error");
+            w.line("len += n;");
+            w.dedent();
+            w.line("}");
+        } else if !f.occurrence.is_required() {
+            w.line(&format!("if self.{fname}.is_some() {{ len += 1; }}"));
+        }
+    }
+    w.line("let mut seq = serializer.serialize_seq(Some(len))?;");
+    for (f, _, wrapper) in members {
+        let access = format!("self.{}", field_ident(&f.name));
+        let elem = |v: &str| match wrapper {
+            Some(wr) => format!("&{wr}({v}.clone())"),
+            None => v.to_owned(),
+        };
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "for v in &{access} {{ seq.serialize_element({})?; }}",
+                elem("v")
+            ));
+        } else if f.occurrence.is_required() {
+            let v = match wrapper {
+                Some(wr) => format!("&{wr}({access}.clone())"),
+                None => format!("&{access}"),
+            };
+            w.line(&format!("seq.serialize_element({v})?;"));
+        } else {
+            w.line(&format!(
+                "if let Some(v) = &{access} {{ seq.serialize_element({})?; }}",
+                elem("v")
+            ));
+        }
+    }
+    w.line("seq.end()");
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    w.line(&format!("impl<'de> Deserialize<'de> for {ty} {{"));
+    w.indent();
+    w.line("fn deserialize<CddlcD: serde::Deserializer<'de>>(deserializer: CddlcD) -> Result<Self, CddlcD::Error> {");
+    w.indent();
+    w.line("struct CddlcVisitor;");
+    w.line("impl<'de> serde::de::Visitor<'de> for CddlcVisitor {");
+    w.indent();
+    w.line(&format!("type Value = {ty};"));
+    w.line("fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {");
+    w.indent();
+    w.line(&format!("f.write_str(\"the record {}, an array\")", s.name));
+    w.dedent();
+    w.line("}");
+    w.line("fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {");
+    w.indent();
+    w.line("use serde::de::Error as _;");
+    w.line("let mut items = Vec::new();");
+    w.line("while let Some(v) = seq.next_element::<serde_json::Value>()? { items.push(v); }");
+    w.line("let n = items.len() as u64;");
+    w.line(&format!("let mut counts = [0u64; {}];", s.fields.len()));
+    w.line("let matched = {");
+    w.indent();
+    w.line("let mut fit = |m: usize, i: u64| -> bool {");
+    w.indent();
+    w.line("let item = &items[i as usize];");
+    w.line("match m {");
+    w.indent();
+    for (k, (f, inner, wrapper)) in members.iter().enumerate() {
+        let (read_ty, unwrap) = match wrapper {
+            Some(wr) => (wr.clone(), ".0"),
+            None => (inner.clone(), ""),
+        };
+        let checks: Vec<String> = f
+            .constraints
+            .iter()
+            .filter_map(|c| constraint_to_rust_check(c, &checked_value(&f.ty, "val", Some(module))))
+            .collect();
+        let ok = match checks.as_slice() {
+            [] => "let _ = val; true".to_owned(),
+            [one] => one.clone(),
+            many => many
+                .iter()
+                .map(|c| format!("({c})"))
+                .collect::<Vec<_>>()
+                .join(" && "),
+        };
+        w.line(&format!(
+            "{k} => serde_json::from_value::<{read_ty}>(item.clone()).map(|v| {{ let val = v{unwrap}; {ok} }}).unwrap_or(false),"
+        ));
+    }
+    w.line("_ => false,");
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("};");
+    w.line(&format!(
+        "cddlc_match(&{}, n, &mut fit, &mut counts)",
+        match_bounds_literal(s)
+    ));
+    w.dedent();
+    w.line("};");
+    w.line("if let Err(at) = matched {");
+    w.indent();
+    w.line(&format!(
+        "if at >= n {{ return Err(A::Error::custom(\"{}: too few items\")); }}",
+        s.name
+    ));
+    w.line(&format!(
+        "return Err(A::Error::custom(\"{}: an item no member takes\"));",
+        s.name
+    ));
+    w.dedent();
+    w.line("}");
+    w.line("let mut items = items.into_iter();");
+    for (k, (f, inner, wrapper)) in members.iter().enumerate() {
+        let local = field_ident(&f.name);
+        let (read_ty, unwrap) = match wrapper {
+            Some(wr) => (wr.clone(), ".0"),
+            None => (inner.clone(), ""),
+        };
+        let take = format!(
+            "serde_json::from_value::<{read_ty}>(items.next().ok_or_else(|| A::Error::custom(\"{}: missing item '{}'\"))?).map_err(A::Error::custom)?{unwrap}",
+            s.name, f.name
+        );
+        if f.occurrence.is_repeated() {
+            w.line(&format!("let mut {local} = Vec::new();"));
+            w.line(&format!(
+                "for _ in 0..counts[{k}] {{ {local}.push({take}); }}"
+            ));
+        } else if f.occurrence.is_required() {
+            w.line(&format!("let {local} = {take};"));
+        } else {
+            w.line(&format!(
+                "let {local} = if counts[{k}] == 1 {{ Some({take}) }} else {{ None }};"
+            ));
+        }
+    }
     let names: Vec<_> = s.fields.iter().map(|f| field_ident(&f.name)).collect();
     w.line(&format!("Ok({ty} {{ {} }})", names.join(", ")));
     w.dedent();

@@ -30,12 +30,14 @@ pub mod error;
 pub mod lower;
 pub mod lower_constraints;
 pub mod prelude;
+pub mod record_match;
 pub mod regexp_dfa;
 pub mod subst;
 pub mod types;
 
 pub use error::{IrError, IrWarning, IrWarningKind, LowerResult};
 pub use lower::lower;
+pub use record_match::{match_record, member_bounds, record_backtracks};
 pub use types::{
     AliasDef, ArrayDef, Capacity, CborTag, Constraint, EnumDef, EnumVariant, FieldDef, FieldKey,
     IrModule, LiteralValue, MapDef, MapRest, Occurrence, Primitive, SourceRef, Sources, StructDef,

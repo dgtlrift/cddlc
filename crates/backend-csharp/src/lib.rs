@@ -300,6 +300,7 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     if opts.is_json() {
         emit_json_helpers(&mut w);
     } else {
+        let matched = module_matches_records(module);
         for l in CS_DECODE_ERROR.lines() {
             if l.is_empty() {
                 w.blank();
@@ -308,7 +309,17 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
             }
         }
         w.blank();
-        emit_cbor_helpers(&mut w);
+        emit_cbor_helpers(&mut w, matched);
+    }
+    if module_matches_records(module) {
+        for l in CS_MATCH.lines() {
+            if l.is_empty() {
+                w.blank();
+            } else {
+                w.line(l);
+            }
+        }
+        w.blank();
     }
 
     // Emit each type
@@ -571,6 +582,10 @@ fn cs_key_write(key: &cddlc_ir::FieldKey) -> String {
 }
 
 fn emit_record_cbor(w: &mut IndentWriter, s: &StructDef, type_name: &str, opts: &CodegenOptions) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_cbor_matched(w, s, type_name, opts);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_cbor_repeated(w, s, ri, type_name, opts);
         return;
@@ -759,6 +774,228 @@ fn emit_cs_repeat_check(
             ))
         ));
     }
+}
+
+/// A record matched by type, in CBOR (dgtlrift/cddlc#134): every present
+/// item, in order. Each member's trial reads an item from a copy of the
+/// array's encoding; `CddlMatch_.Match` says which items each member takes,
+/// and they're read in order.
+fn emit_record_cbor_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    type_name: &str,
+    opts: &CodegenOptions,
+) {
+    w.line("public void Encode(CborWriter writer)");
+    w.line("{");
+    w.indent();
+    let mut len = s
+        .fields
+        .iter()
+        .filter(|f| f.occurrence.is_required())
+        .count()
+        .to_string();
+    for f in &s.fields {
+        let p = to_pascal_case(&f.name);
+        if f.occurrence.is_repeated() {
+            emit_cs_repeat_check(
+                w,
+                type_name,
+                f,
+                &format!("this.{p}.Count"),
+                "InvalidOperationException",
+            );
+            len.push_str(&format!(" + this.{p}.Count"));
+        } else if !f.occurrence.is_required() {
+            len.push_str(&format!(" + (this.{p} is not null ? 1 : 0)"));
+        }
+    }
+    if let Some(tag) = s.tagged {
+        w.line(&format!("writer.WriteTag((CborTag){});", tag.0));
+    }
+    w.line(&format!("writer.WriteStartArray({len});"));
+    for f in &s.fields {
+        let expr = format!("this.{}", to_pascal_case(&f.name));
+        if f.occurrence.is_repeated() {
+            w.line(&format!("foreach (var item in {expr})"));
+            w.line("{");
+            w.indent();
+            emit_cs_encode_typeref(w, &f.ty, "item", opts);
+            w.dedent();
+            w.line("}");
+        } else if matches!(f.occurrence, Occurrence::Optional) {
+            w.line(&format!("if ({expr} is not null)"));
+            w.line("{");
+            w.indent();
+            emit_cs_encode_typeref(w, &f.ty, &cs_present_expr(&f.ty, &expr, opts), opts);
+            w.dedent();
+            w.line("}");
+        } else {
+            emit_cs_encode_value(w, &f.ty, &expr, &f.occurrence, opts);
+        }
+    }
+    w.line("writer.WriteEndArray();");
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    // Whether a reader's next item is a value of member m.
+    w.line("static bool FitMember(CborReader reader, int m)");
+    w.line("{");
+    w.indent();
+    w.line("switch (m)");
+    w.line("{");
+    w.indent();
+    for (k, f) in s.fields.iter().enumerate() {
+        w.line(&format!("case {k}:"));
+        w.line("{");
+        w.indent();
+        let ty = cs_field_type(&f.ty, &Occurrence::Required, opts);
+        let def = cs_default_value(&f.ty, &Occurrence::Required, opts);
+        w.line(&format!("{ty} v = {def};"));
+        emit_cs_decode_field(
+            w,
+            &f.ty,
+            "v",
+            &f.constraints,
+            &f.name,
+            &Occurrence::Required,
+            opts,
+        );
+        w.line("return true;");
+        w.dedent();
+        w.line("}");
+    }
+    w.line("default: return false;");
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    w.line(&format!(
+        "public static {type_name} FromCbor(byte[] data) => Cddl_.Decode(data, \"{type_name}\", Decode);"
+    ));
+    w.blank();
+    w.line(&format!(
+        "public static {type_name} Decode(CborReader reader)"
+    ));
+    w.line("{");
+    w.indent();
+    if let Some(tag) = s.tagged {
+        w.line("var tag = reader.ReadTag();");
+        w.line(&format!(
+            "if ((ulong)tag != {0}) throw Cddl_.Fail(\"tag {0}\");",
+            tag.0
+        ));
+    }
+    for f in &s.fields {
+        let ty = cs_field_type(&f.ty, &f.occurrence, opts);
+        let local = cs_local(&f.name);
+        let def = cs_default_value(&f.ty, &f.occurrence, opts);
+        w.line(&format!("{ty} {local} = {def};"));
+    }
+    w.line("var encoded = reader.ReadEncodedValue();");
+    w.line("var mode = reader.ConformanceMode;");
+    w.line("var probe = new CborReader(encoded, mode);");
+    w.line("probe.ReadStartArray();");
+    w.line("int count = 0;");
+    w.line("while (probe.PeekState() != CborReaderState.EndArray) { probe.SkipValue(); count++; }");
+    w.line("var counts = CddlMatch_.Match(");
+    w.line(&format!("    {},", cs_match_bounds(s)));
+    w.line("    count,");
+    w.line("    (m, i) => Cddl_.Fits(() =>");
+    w.line("    {");
+    w.line("        var r = new CborReader(encoded, mode);");
+    w.line("        r.ReadStartArray();");
+    w.line("        for (int k = 0; k < i; k++) r.SkipValue();");
+    w.line("        return FitMember(r, m);");
+    w.line("    }),");
+    w.line("    out int stuck);");
+    w.line("reader = new CborReader(encoded, mode);");
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line("if (counts is null)");
+    w.line("{");
+    w.indent();
+    w.line(&format!(
+        "if (stuck >= count) throw Cddl_.Fail({});",
+        q_lit(&format!("at least {need} items ({type_name})"))
+    ));
+    w.line(&format!(
+        "throw Cddl_.Fail({}, $\"[{{stuck}}]\");",
+        q_lit(&format!("an item a member of {} takes", s.name))
+    ));
+    w.dedent();
+    w.line("}");
+    w.line("reader.ReadStartArray();");
+    w.line("int read = 0;");
+    for (k, f) in s.fields.iter().enumerate() {
+        let local = cs_local(&f.name);
+        if f.occurrence.is_repeated() {
+            w.line(&format!("for (int r = 0; r < counts[{k}]; r++)"));
+            w.line("{");
+            w.indent();
+            cs_enter(w, "$\"[{read}]\"", &f.ty);
+            let ty = cs_field_type(&f.ty, &Occurrence::Required, opts);
+            let def = cs_default_value(&f.ty, &Occurrence::Required, opts);
+            w.line(&format!("{ty} item = {def};"));
+            emit_cs_decode_field(
+                w,
+                &f.ty,
+                "item",
+                &f.constraints,
+                &f.name,
+                &Occurrence::Required,
+                opts,
+            );
+            w.line(&format!("{local}.Add(item);"));
+            cs_leave(w);
+            w.line("read++;");
+            w.dedent();
+            w.line("}");
+        } else {
+            let opt = matches!(f.occurrence, Occurrence::Optional);
+            if opt {
+                w.line(&format!("if (counts[{k}] > 0)"));
+                w.line("{");
+                w.indent();
+            }
+            cs_enter(w, "$\"[{read}]\"", &f.ty);
+            emit_cs_decode_field(
+                w,
+                &f.ty,
+                &local,
+                &f.constraints,
+                &f.name,
+                &f.occurrence,
+                opts,
+            );
+            cs_leave(w);
+            w.line("read++;");
+            if opt {
+                w.dedent();
+                w.line("}");
+            }
+        }
+    }
+    w.line("reader.ReadEndArray();");
+    w.line(&format!("return new {type_name}"));
+    w.line("{");
+    w.indent();
+    for f in &s.fields {
+        w.line(&format!(
+            "{} = {},",
+            to_pascal_case(&f.name),
+            cs_local(&f.name)
+        ));
+    }
+    w.dedent();
+    w.line("};");
+    w.dedent();
+    w.line("}");
 }
 
 /// A record with a repeated member (`[primary, * extension, payload]`), in
@@ -993,6 +1230,193 @@ fn emit_record_json_repeated(
     w.line("}");
 }
 
+/// The JSON value kind a primitive's value has, as a C# condition on `x`;
+/// None when any will do, or a named type, whose decoding checks it
+/// (dgtlrift/cddlc#134).
+fn cs_json_kind_test(ty: &TypeRef, x: &str) -> Option<String> {
+    match cs_base(ty) {
+        TypeRef::Primitive(p) => match p {
+            Primitive::Tstr | Primitive::Bstr => {
+                Some(format!("{x}.ValueKind == JsonValueKind.String"))
+            }
+            Primitive::Uint
+            | Primitive::Int
+            | Primitive::Float16
+            | Primitive::Float32
+            | Primitive::Float64
+            | Primitive::Float => Some(format!("{x}.ValueKind == JsonValueKind.Number")),
+            Primitive::Bool => Some(format!(
+                "({x}.ValueKind == JsonValueKind.True || {x}.ValueKind == JsonValueKind.False)"
+            )),
+            Primitive::Null | Primitive::Undefined => {
+                Some(format!("{x}.ValueKind == JsonValueKind.Null"))
+            }
+            Primitive::Any => None,
+        },
+        _ => None,
+    }
+}
+
+/// A record matched by type, in JSON (dgtlrift/cddlc#134): every present item,
+/// in order; `CddlMatch_.Match` says which items each member takes, an item
+/// fitting a member when it reads as the member's type and meets its controls.
+fn emit_record_json_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    type_name: &str,
+    opts: &CodegenOptions,
+) {
+    w.line(&format!(
+        "public sealed class {type_name}JsonConverter : JsonConverter<{type_name}>"
+    ));
+    w.line("{");
+    w.indent();
+    // Whether a JSON value is a value of member m.
+    w.line("static bool FitMember(JsonElement x, int m)");
+    w.line("{");
+    w.indent();
+    w.line("switch (m)");
+    w.line("{");
+    w.indent();
+    for (k, f) in s.fields.iter().enumerate() {
+        w.line(&format!("case {k}:"));
+        w.line("{");
+        w.indent();
+        if let Some(test) = cs_json_kind_test(&f.ty, "x") {
+            w.line(&format!("if (!({test})) return false;"));
+        }
+        if !matches!(
+            cs_base(&f.ty),
+            TypeRef::Primitive(Primitive::Null | Primitive::Undefined)
+        ) {
+            w.line(&format!(
+                "var v = {};",
+                cs_json_from_element(&f.ty, "x", opts)
+            ));
+            emit_cs_validation(w, &f.constraints, "v", &f.name, &f.ty, opts);
+        }
+        w.line("return true;");
+        w.dedent();
+        w.line("}");
+    }
+    w.line("default: return false;");
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line(&format!(
+        "public override {type_name} Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)"
+    ));
+    w.line("{");
+    w.indent();
+    w.line("using var doc = JsonDocument.ParseValue(ref reader);");
+    w.line("var a = doc.RootElement;");
+    w.line("if (a.ValueKind != JsonValueKind.Array)");
+    w.line(&format!(
+        "    throw new JsonException({});",
+        q_lit(&format!("{type_name}: expected an array"))
+    ));
+    w.line("int n = a.GetArrayLength();");
+    w.line(&format!(
+        "var counts = CddlMatch_.Match({}, n, (m, i) =>",
+        cs_match_bounds(s)
+    ));
+    w.line("{");
+    w.line("    try { return FitMember(a[i], m); }");
+    w.line("    catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException");
+    w.line("                              or OverflowException or JsonValidationException) { return false; }");
+    w.line("}, out int stuck);");
+    w.line("if (counts is null)");
+    w.line(&format!(
+        "    throw new JsonException(stuck >= n ? {} : $\"{type_name}: item {{stuck}} is an item no member takes\");",
+        q_lit(&format!("{type_name}: too few items"))
+    ));
+    w.line("int pos = 0;");
+    for (k, f) in s.fields.iter().enumerate() {
+        let local = cs_local(&f.name);
+        let ty = cs_field_type(&f.ty, &f.occurrence, opts);
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "var {local} = {};",
+                cs_default_value(&f.ty, &f.occurrence, opts).trim()
+            ));
+            w.line(&format!(
+                "for (int r = 0; r < counts[{k}]; r++) {local}.Add({});",
+                cs_json_from_element(&f.ty, "a[pos++]", opts)
+            ));
+        } else if matches!(f.occurrence, Occurrence::Optional) {
+            if cs_optional_nil(&f.ty, &f.occurrence) {
+                w.line(&format!(
+                    "{ty} {local} = counts[{k}] > 0 ? DBNull.Value : null;"
+                ));
+            } else {
+                w.line(&format!(
+                    "{ty} {local} = counts[{k}] > 0 ? ({ty}){} : null;",
+                    cs_json_from_element(&f.ty, "a[pos]", opts)
+                ));
+            }
+            w.line(&format!("pos += counts[{k}];"));
+        } else {
+            w.line(&format!(
+                "var {local} = {};",
+                cs_json_from_element(&f.ty, "a[pos++]", opts)
+            ));
+        }
+    }
+    w.line(&format!("return new {type_name}"));
+    w.line("{");
+    w.indent();
+    for f in &s.fields {
+        w.line(&format!(
+            "{} = {},",
+            to_pascal_case(&f.name),
+            cs_local(&f.name)
+        ));
+    }
+    w.dedent();
+    w.line("};");
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line(&format!(
+        "public override void Write(Utf8JsonWriter writer, {type_name} value, JsonSerializerOptions options)"
+    ));
+    w.line("{");
+    w.indent();
+    for f in s.fields.iter().filter(|f| f.occurrence.is_repeated()) {
+        emit_cs_repeat_check(
+            w,
+            type_name,
+            f,
+            &format!("value.{}.Count", to_pascal_case(&f.name)),
+            "JsonException",
+        );
+    }
+    w.line("writer.WriteStartArray();");
+    for f in &s.fields {
+        let expr = format!("value.{}", to_pascal_case(&f.name));
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "foreach (var item in {expr}) {}",
+                cs_json_write_stmt(&f.ty, "item", opts)
+            ));
+        } else if matches!(f.occurrence, Occurrence::Optional) {
+            w.line(&format!(
+                "if ({expr} is not null) {}",
+                cs_json_write_stmt(&f.ty, &cs_present_expr(&f.ty, &expr, opts), opts)
+            ));
+        } else {
+            w.line(&cs_json_write_stmt(&f.ty, &expr, opts));
+        }
+    }
+    w.line("writer.WriteEndArray();");
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+}
+
 /// System.Text.Json writes a class as an object, so a record gets a converter:
 /// a JSON array of its members' values, in order, optional ones at the end
 /// left off when absent.
@@ -1002,6 +1426,10 @@ fn emit_record_json_converter(
     type_name: &str,
     opts: &CodegenOptions,
 ) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_json_matched(w, s, type_name, opts);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_json_repeated(w, s, ri, type_name, opts);
         return;
@@ -2939,8 +3367,8 @@ public sealed class CborDecodeException : CborContentException
 /// Helpers the generated CBOR code calls: reading a null or undefined as a
 /// value, a tagged value, and an inline choice (each alternative is tried on
 /// the encoded item in turn).
-fn emit_cbor_helpers(w: &mut IndentWriter) {
-    for l in [
+fn emit_cbor_helpers(w: &mut IndentWriter, matched: bool) {
+    let lines = [
         "internal static class Cddl_",
         "{",
         "    public static object? ReadNull(CborReader reader) { reader.ReadNull(); return null; }",
@@ -3241,10 +3669,112 @@ fn emit_cbor_helpers(w: &mut IndentWriter) {
         "        }",
         "    }",
         "}",
-    ] {
-        if l.is_empty() { w.blank(); } else { w.line(l); }
+    ];
+    let (close, body) = lines.split_last().expect("lines");
+    for l in body {
+        if l.is_empty() {
+            w.blank();
+        } else {
+            w.line(l);
+        }
     }
+    if matched {
+        // A record's trial leaves the path as it was (dgtlrift/cddlc#134).
+        for l in [
+            "",
+            "    /// <summary>Whether <paramref name=\"f\"/> reads its item, for a record matched by",
+            "    /// type (dgtlrift/cddlc#134); the path is left as it was.</summary>",
+            "    public static bool Fits(Func<bool> f)",
+            "    {",
+            "        int depth = Steps.Count;",
+            "        try { return f(); }",
+            "        catch (Exception e) when (IsDecodeError(e)) { return false; }",
+            "        finally",
+            "        {",
+            "            Steps.RemoveRange(depth, Steps.Count - depth);",
+            "            Expects.RemoveRange(depth, Expects.Count - depth);",
+            "        }",
+            "    }",
+        ] {
+            if l.is_empty() { w.blank(); } else { w.line(l); }
+        }
+    }
+    w.line(close);
     w.blank();
+}
+
+/// `CddlMatch_.Match`: which items of a record each member takes, when the
+/// array's length doesn't say (dgtlrift/cddlc#134). It follows
+/// `cddlc_ir::match_record` step for step.
+const CS_MATCH: &str = r#"/// <summary>Which items of a record each member takes, when the array's length
+/// doesn't say (dgtlrift/cddlc#134): in order, greedily, with backtracking, as
+/// CDDL matches a group.</summary>
+internal static class CddlMatch_
+{
+    /// <summary><paramref name="bounds"/>: each member's fewest and most items (-1: no
+    /// most). <paramref name="fit"/>(m, i): whether item i is a value of member m.
+    /// Returns each member's count, or null with <paramref name="stuck"/> the furthest
+    /// item no member takes (n when there are too few).</summary>
+    public static int[]? Match(int[][] bounds, int n, Func<int, int, bool> fit, out int stuck)
+    {
+        int members = bounds.Length;
+        var need = new int[members + 1];
+        for (int m = members - 1; m >= 0; m--) need[m] = need[m + 1] + bounds[m][0];
+        stuck = 0;
+        if (n < need[0]) { stuck = n; return null; }
+        var memo = new Dictionary<(int, int), bool>();
+        var counts = new int[members];
+        int far = 0;
+        bool Fits(int m, int i)
+        {
+            if (!memo.TryGetValue((m, i), out var r)) { r = fit(m, i); memo[(m, i)] = r; }
+            return r;
+        }
+        bool Go(int m, int i)
+        {
+            if (m == members)
+            {
+                if (i == n) return true;
+                far = Math.Max(far, i);
+                return false;
+            }
+            int cap = n - i - need[m + 1];
+            if (bounds[m][1] >= 0) cap = Math.Min(cap, bounds[m][1]);
+            int run = 0;
+            while (run < cap && Fits(m, i + run)) run++;
+            if (run < bounds[m][0])
+            {
+                far = Math.Max(far, i + run);
+                return false;
+            }
+            for (int k = run; k >= bounds[m][0]; k--)
+            {
+                counts[m] = k;
+                if (Go(m + 1, i + k)) return true;
+            }
+            return false;
+        }
+        bool ok = Go(0, 0);
+        stuck = far;
+        return ok ? counts : null;
+    }
+}"#;
+
+/// Whether any record in the module is matched by type (dgtlrift/cddlc#134).
+fn module_matches_records(module: &IrModule) -> bool {
+    module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::record_backtracks(s)))
+}
+
+/// Each member's bounds as a C# initializer for `CddlMatch_.Match`.
+fn cs_match_bounds(s: &StructDef) -> String {
+    let items: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| format!("new[] {{ {min}, {} }}", max.map_or(-1i64, |m| m as i64)))
+        .collect();
+    format!("new[] {{ {} }}", items.join(", "))
 }
 
 // ── Decode helpers ────────────────────────────────────────────────────────────
