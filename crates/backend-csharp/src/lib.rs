@@ -850,9 +850,10 @@ fn emit_record_cbor_matched(
         w.line(&format!("case {k}:"));
         w.line("{");
         w.indent();
+        // `default!`, not the type's default: in a type's own code, a member
+        // named after a type (`Option` in `Message`) hides it.
         let ty = cs_field_type(&f.ty, &Occurrence::Required, opts);
-        let def = cs_default_value(&f.ty, &Occurrence::Required, opts);
-        w.line(&format!("{ty} v = {def};"));
+        w.line(&format!("{ty} v = default!;"));
         emit_cs_decode_field(
             w,
             &f.ty,
@@ -940,8 +941,7 @@ fn emit_record_cbor_matched(
             w.indent();
             cs_enter(w, "$\"[{read}]\"", &f.ty);
             let ty = cs_field_type(&f.ty, &Occurrence::Required, opts);
-            let def = cs_default_value(&f.ty, &Occurrence::Required, opts);
-            w.line(&format!("{ty} item = {def};"));
+            w.line(&format!("{ty} item = default!;"));
             emit_cs_decode_field(
                 w,
                 &f.ty,
