@@ -30,7 +30,9 @@ impl Backend for PythonBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Python", true)?;
-        cddlc_codegen::check_several_rests(module, "Python", false)?;
+        // In CBOR (dgtlrift/cddlc#136); JSON's text keys would all go to the
+        // first member.
+        cddlc_codegen::check_several_rests(module, "Python (JSON)", !opts.is_json())?;
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
         let crate_dir = format!("{name}-{fmt_tag}");
@@ -409,6 +411,18 @@ def _other_key(decode: Any, value: Any, at: str, type_name: str) -> Any:
         raise DecodeError(at, f"no other members ({type_name})", _diag(value)) from None
 
 
+_NO_KEY = object()
+
+
+def _try_key(decode: Any) -> Any:
+    """A key as a member with a computed key reads it, or `_NO_KEY` when that
+    member's key type doesn't take it (dgtlrift/cddlc#136)."""
+    try:
+        return decode()
+    except DecodeError:
+        return _NO_KEY
+
+
 def _in_group(decode: Any, at: str, base: int) -> Any:
     """A repeated group's members, read as a record: an error at `at[base][m]`
     is at `at[base + m]`, the member's index in the array (dgtlrift/cddlc#318)."""
@@ -700,8 +714,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             Occurrence::Required => w.line(&format!("{fname}: {py_type}")),
         }
     }
-    // The map's other entries (dgtlrift/cddlc#82).
-    if let Some(r) = &s.rest {
+    // The map's other entries (dgtlrift/cddlc#82); with several members
+    // with computed keys, each one's (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         w.line("# The map's other entries.");
         w.line(&format!(
             "{}: dict[{}, {}] = field(default_factory=dict)",
@@ -768,7 +783,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             }
         }
     }
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let rname = py_field(&r.name);
         w.line(&format!("for key, value in self.{rname}.items():"));
         w.indent();
@@ -871,7 +886,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         }
         args.push(format!("{fname}={local}"));
     }
-    if let Some(r) = &s.rest {
+    if !s.more_rests.is_empty() {
+        emit_routed_rests(w, s, &class_name, opts, &mut args);
+    } else if let Some(r) = &s.rest {
         let rname = py_field(&r.name);
         let named: Vec<String> = s.fields.iter().map(|f| py_key(&f.key, opts)).collect();
         // A key of another type is a member the type doesn't have
@@ -895,6 +912,76 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     emit_encode_decode(w, &class_name);
 
     w.dedent();
+}
+
+/// The other entries of a map with several members with computed keys
+/// (dgtlrift/cddlc#136): each goes to the first member, in schema order, that
+/// has room and whose key type reads its key; each member must then have its
+/// fewest entries.
+fn emit_routed_rests(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    class_name: &str,
+    opts: &CodegenOptions,
+    args: &mut Vec<String>,
+) {
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    for r in &rests {
+        w.line(&format!("f_{}: dict[Any, Any] = {{}}", py_field(&r.name)));
+    }
+    let named: Vec<String> = s.fields.iter().map(|f| py_key(&f.key, opts)).collect();
+    w.line("for key, value in raw.items():");
+    w.indent();
+    if !named.is_empty() {
+        w.line(&format!(
+            "if key in ({}{}):",
+            named.join(", "),
+            if named.len() == 1 { "," } else { "" }
+        ));
+        w.indent();
+        w.line("continue");
+        w.dedent();
+    }
+    w.line("at_k = at + _seg(key)");
+    for r in &rests {
+        let local = format!("f_{}", py_field(&r.name));
+        let room = match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => format!("len({local}) < {max} and "),
+            None => String::new(),
+        };
+        w.line(&format!(
+            "if {room}(k := _try_key(lambda: {})) is not _NO_KEY:",
+            py_from_raw(&r.key_ty, "key", "at_k", opts)
+        ));
+        w.indent();
+        w.line(&format!(
+            "{local}[k] = {}",
+            py_from_raw(&r.val_ty, "value", "at_k", opts)
+        ));
+        w.line("continue");
+        w.dedent();
+    }
+    w.line(&format!(
+        "raise DecodeError(at_k, \"no other members ({class_name})\", _diag(value))"
+    ));
+    w.dedent();
+    for r in &rests {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            let local = format!("f_{}", py_field(&r.name));
+            w.line(&format!("if len({local}) < {min}:"));
+            w.indent();
+            w.line(&format!(
+                "raise DecodeError(at, \"at least {min} entries for '{}' ({class_name})\", _diag(raw))",
+                r.name
+            ));
+            w.dedent();
+        }
+    }
+    for r in &rests {
+        let name = py_field(&r.name);
+        args.push(format!("{name}=f_{name}"));
+    }
 }
 
 /// A record's `_to_raw` / `_from_raw` (RFC 8610 §3.4): a list of the members'
@@ -1543,10 +1630,35 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
             w.dedent();
         }
         if let Some(v) = int_payload {
+            // Within its range: `nint` is `raw <= -1` (dgtlrift/cddlc#136).
+            let range: Vec<String> = v
+                .constraints
+                .iter()
+                .flat_map(|c| match c {
+                    Constraint::ValueRangeInt { min, max, inclusive } => {
+                        let hi = max.map(|h| {
+                            if *inclusive {
+                                format!("raw <= {h}")
+                            } else {
+                                format!("raw < {h}")
+                            }
+                        });
+                        min.map(|l| format!("raw >= {l}")).into_iter().chain(hi).collect()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            if !range.is_empty() {
+                w.line(&format!("if {}:", range.join(" and ")));
+                w.indent();
+            }
             w.line(&format!(
                 "return cls(kind={}, value=raw)",
                 q_lit(&to_pascal_case(&v.name))
             ));
+            if !range.is_empty() {
+                w.dedent();
+            }
         }
         w.dedent();
     }
@@ -1785,7 +1897,18 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
     let class_name = to_pascal_case(&a.name);
     let inner_ty = py_typeref(&a.ty, opts);
 
-    w.line("@dataclass");
+    // One over a number, text or bytes can key a dict: the other entries of
+    // a map (`* label => any` with `label = nint`; dgtlrift/cddlc#136).
+    if matches!(
+        a.ty,
+        TypeRef::Primitive(
+            Primitive::Uint | Primitive::Int | Primitive::Tstr | Primitive::Bstr | Primitive::Bool
+        )
+    ) {
+        w.line("@dataclass(unsafe_hash=True)");
+    } else {
+        w.line("@dataclass");
+    }
     w.line(&format!("class {class_name}:"));
     w.indent();
     not_a_test(w, &class_name);
@@ -2890,9 +3013,18 @@ fn py_struct_value(
             format!("{}={v}", py_field(&f.name))
         })
         .collect();
-    // One other entry in the explicit value, or when the map needs one.
-    if let Some(r) = &s.rest {
-        if explicit || matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
+    // One other entry in the explicit value, or when the map needs one. With
+    // several members with computed keys, another gets one only when it needs
+    // one: an earlier member might take it back (dgtlrift/cddlc#136).
+    for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        let wanted = if i == 0 {
+            explicit
+                || matches!(r.occurrence, Occurrence::OneOrMore { .. })
+                || (!s.more_rests.is_empty() && cddlc_ir::member_bounds(&r.occurrence).0 > 0)
+        } else {
+            cddlc_ir::member_bounds(&r.occurrence).0 > 0
+        };
+        if wanted {
             let v = py_value(
                 &r.val_ty,
                 &Occurrence::Required,
@@ -3020,6 +3152,10 @@ fn py_value(
                 TypeRef::Primitive(Primitive::Bstr | Primitive::Any),
             ) => return format!("b\"\\x00\" * {n}"),
             (Constraint::ValueRangeInt { min: Some(lo), .. }, _) => return lo.to_string(),
+            // `nint`: the nearest to zero it allows.
+            (Constraint::ValueRangeInt { max: Some(hi), .. }, _) if *hi < 0 => {
+                return hi.to_string()
+            }
             (Constraint::ValueRangeUint { min: Some(lo), .. }, _) => return lo.to_string(),
             // A float in its range (dgtlrift/cddlc#343).
             (Constraint::ValueRangeF64 { min: Some(lo), .. }, _) => return py_float(*lo),
