@@ -126,6 +126,70 @@ public final class Cddl {
         }
     }
 
+    /**
+     * Which items of a record each member takes, when the array's length
+     * doesn't say (dgtlrift/cddlc#134): in order, greedily, with backtracking,
+     * as CDDL matches a group. {@code bounds}: each member's fewest and most
+     * items (-1: no most). {@code fit}: whether item {@code i} decodes as
+     * member {@code m}. Returns each member's count, then -1; or, when no
+     * assignment fits, the furthest item no member takes ({@code n} when there
+     * are too few) in the last slot.
+     */
+    public static int[] match(int[][] bounds, int n, java.util.function.BiPredicate<Integer, Integer> fit) {
+        int[] out = new int[bounds.length + 1];
+        int need = 0;
+        for (int[] b : bounds) need += b[0];
+        if (n < need) {
+            out[bounds.length] = n;
+            return out;
+        }
+        java.util.Map<Long, Boolean> memo = new java.util.HashMap<>();
+        java.util.function.BiPredicate<Integer, Integer> fits = (m, i) -> {
+            long key = ((long) m << 32) | i;
+            Boolean v = memo.get(key);
+            if (v == null) {
+                v = fit.test(m, i);
+                memo.put(key, v);
+            }
+            return v;
+        };
+        int[] stuck = {0};
+        boolean ok = matchStep(0, 0, bounds, n, fits, out, stuck);
+        out[bounds.length] = ok ? -1 : stuck[0];
+        return out;
+    }
+
+    private static boolean matchStep(int m, int i, int[][] bounds, int n,
+            java.util.function.BiPredicate<Integer, Integer> fits, int[] counts, int[] stuck) {
+        if (m == bounds.length) {
+            if (i == n) return true;
+            stuck[0] = Math.max(stuck[0], i);
+            return false;
+        }
+        int after = 0;
+        for (int k = m + 1; k < bounds.length; k++) after += bounds[k][0];
+        int cap = n - i - after;
+        if (bounds[m][1] >= 0 && bounds[m][1] < cap) cap = bounds[m][1];
+        int run = 0;
+        while (run < cap && fits.test(m, i + run)) run++;
+        if (run < bounds[m][0]) {
+            stuck[0] = Math.max(stuck[0], i + run);
+            return false;
+        }
+        for (int k = run; k >= bounds[m][0]; k--) {
+            counts[m] = k;
+            if (matchStep(m + 1, i + k, bounds, n, fits, counts, stuck)) return true;
+        }
+        return false;
+    }
+
+    /** A record's item that no member takes, at {@code $[i]}. */
+    public static DecodeError unmatched(int i, String want, Object v) {
+        DecodeError e = new DecodeError(want, diag(v));
+        e.path = "$[" + i + "]";
+        return e;
+    }
+
     /** A repeated group's members, read as one record: an error at its member
      *  {@code [m]} is at {@code [base + m]}, the member's index in the array. */
     public static <T> T inGroup(int base, java.util.function.Supplier<T> f) {

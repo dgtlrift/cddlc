@@ -34,8 +34,6 @@ struct Case {
     expect: Expect,
 }
 
-const RECORD: &str =
-    "a record array can't repeat a member beside another repeated or optional one yet";
 const MAP_GROUP: &str = "a repeated group in a map";
 const COMPUTED_KEYS: &str = "a map with more than one member with a computed key";
 
@@ -52,11 +50,11 @@ const CASES: &[Case] = &[
     },
     Case {
         files: &["rfc/rfc8990.cddl"],
-        expect: Expect::Fails(RECORD, 134),
+        expect: Expect::Ok,
     },
     Case {
         files: &["rfc/rfc8990-cleaned.cddl"],
-        expect: Expect::Fails(RECORD, 134),
+        expect: Expect::Ok,
     },
     Case {
         files: &["rfc/rfc9052.cddl"],

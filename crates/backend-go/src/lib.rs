@@ -1307,6 +1307,11 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
     w.blank();
     // Tables (`{ * tstr => uint }`) bring their own helpers.
     let tables = module.types.values().any(|d| matches!(d, TypeDef::Map(_)));
+    // Records matched by type (dgtlrift/cddlc#134).
+    let matched = module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::record_backtracks(s)));
     // Maps with other entries write them in key order.
     let rests = module
         .types
@@ -1420,6 +1425,15 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
              }}"
         );
         for line in [""].into_iter().chain(any_helper.lines()) {
+            if line.is_empty() {
+                w.blank()
+            } else {
+                w.line(line)
+            }
+        }
+    }
+    if matched {
+        for line in [""].into_iter().chain(MATCH_HELPER.lines()) {
             if line.is_empty() {
                 w.blank()
             } else {
@@ -2436,6 +2450,10 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
 /// members' values, in order. Optional members come last: those present are
 /// written up to the first absent one, and one set after an absent one is an error.
 fn emit_record_marshal(w: &mut IndentWriter, s: &StructDef, name: &str, opts: &CodegenOptions) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_marshal_matched(w, s, name, opts);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_marshal_repeated(w, s, ri, name, opts);
         return;
@@ -2712,6 +2730,171 @@ fn emit_record_marshal_repeated(
                 &item["items[".len()..item.len() - 1]
             );
             emit_decode_member(w, &s.name, f, &item, &field, &at);
+        }
+    }
+    w.line("if err := out.Validate(); err != nil {");
+    w.line("    return err");
+    w.line("}");
+    w.line("*v = out");
+    w.line("return nil");
+    w.dedent();
+    w.line("}");
+    w.blank();
+}
+
+/// A record matched by type (dgtlrift/cddlc#134): the members' items in
+/// order, each repeated member's inline; read with `matchRecord`, an item
+/// fitting a member when it decodes as the member's type and meets its
+/// controls.
+fn emit_record_marshal_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    name: &str,
+    opts: &CodegenOptions,
+) {
+    w.line(&format!(
+        "// {} writes v as a {} array, members in order.",
+        marshal_name(opts),
+        format_name(opts)
+    ));
+    w.line(&format!(
+        "func (v {name}) {}() ([]byte, error) {{",
+        marshal_name(opts)
+    ));
+    w.indent();
+    w.line("if err := v.Validate(); err != nil {");
+    w.line("    return nil, err");
+    w.line("}");
+    for f in s.fields.iter().filter(|f| is_repeated(&f.occurrence)) {
+        emit_go_repeat_check(
+            w,
+            name,
+            f,
+            &format!("len(v.{})", go_field_name(&f.name)),
+            "nil, ",
+        );
+    }
+    w.line("var e mapEncoder");
+    for f in &s.fields {
+        let field = format!("v.{}", go_field_name(&f.name));
+        let key = go_str(&f.name);
+        if is_repeated(&f.occurrence) {
+            w.line(&format!("for _, x := range {field} {{"));
+            w.line(&format!("    e.put({key})({})", enc_expr(&f.ty, "x")));
+            w.line("}");
+        } else if f.occurrence.is_required() {
+            w.line(&format!(
+                "e.put({key})({})",
+                enc_expr(&f.ty, &req_value(&s.name, f, &field))
+            ));
+        } else {
+            w.line(&format!("if {field} != nil {{"));
+            w.line(&format!(
+                "    e.put({key})({})",
+                enc_expr(&f.ty, &format!("*{field}"))
+            ));
+            w.line("}");
+        }
+    }
+    let tag = if opts.is_json() { None } else { s.tagged };
+    return_encoded(w, tag, "e.finishArray()");
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    w.line(&format!(
+        "// {} reads v from a {} array, checking each member's type and constraints.",
+        unmarshal_name(opts),
+        format_name(opts)
+    ));
+    w.line(&format!(
+        "func (v *{name}) {}(data []byte) error {{",
+        unmarshal_name(opts)
+    ));
+    w.indent();
+    untag_input(w, tag, name);
+    w.line(&format!("items, err := decodeArray(r, {})", go_str(name)));
+    w.line("if err != nil {");
+    w.line("    return err");
+    w.line("}");
+    // Whether item i decodes as member m's type and meets its controls.
+    w.line("fit := func(m, i int) bool {");
+    w.indent();
+    w.line("return func() error {");
+    w.indent();
+    w.line("switch m {");
+    for (k, f) in s.fields.iter().enumerate() {
+        w.line(&format!("case {k}:"));
+        w.indent();
+        w.line(&format!("var x {}", go_type(&f.ty)));
+        emit_decode(w, &f.ty, "items[i]", "x", "\"\"");
+        emit_checks(w, &f.ty, &f.constraints, "x", "\"\"");
+        w.line("_ = x");
+        w.dedent();
+    }
+    w.line("}");
+    w.line("return nil");
+    w.dedent();
+    w.line("}() == nil");
+    w.dedent();
+    w.line("}");
+    let bounds: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| format!("{{{min}, {}}}", max.map_or(-1, |x| x as i64)))
+        .collect();
+    w.line(&format!(
+        "counts, stuck := matchRecord([][2]int{{{}}}, len(items), fit)",
+        bounds.join(", ")
+    ));
+    w.line("if counts == nil {");
+    w.indent();
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line("if stuck >= len(items) {");
+    w.line(&format!(
+        "    return &DecodeError{{Path: \"$\", Expected: {}, Found: diag(r)}}",
+        go_str(&format!("at least {need} items ({name})"))
+    ));
+    w.line("}");
+    w.line(&format!(
+        "return &DecodeError{{Path: fmt.Sprintf(\"$[%d]\", stuck), Expected: {}, Found: diag(items[stuck])}}",
+        go_str(&format!("an item a member of {name} takes"))
+    ));
+    w.dedent();
+    w.line("}");
+    w.line(&format!("var out {name}"));
+    w.line("i := 0");
+    for (k, f) in s.fields.iter().enumerate() {
+        let field = format!("out.{}", go_field_name(&f.name));
+        let at = "fmt.Sprintf(\"[%d]\", i)";
+        if is_repeated(&f.occurrence) {
+            w.line(&format!(
+                "{field} = make([]{}, 0, counts[{k}])",
+                go_type(&f.ty)
+            ));
+            w.line(&format!("for j := 0; j < counts[{k}]; j++ {{"));
+            w.indent();
+            w.line(&format!("var x {}", go_type(&f.ty)));
+            emit_decode(w, &f.ty, "items[i]", "x", at);
+            emit_checks(w, &f.ty, &f.constraints, "x", at);
+            w.line(&format!("{field} = append({field}, x)"));
+            w.line("i++");
+            w.dedent();
+            w.line("}");
+        } else if f.occurrence.is_required() {
+            emit_decode_member(w, &s.name, f, "items[i]", &field, at);
+            w.line("i++");
+        } else {
+            w.line(&format!("if counts[{k}] == 1 {{"));
+            w.indent();
+            w.line(&format!("var x {}", go_type(&f.ty)));
+            emit_decode(w, &f.ty, "items[i]", "x", at);
+            w.line(&format!("{field} = &x"));
+            w.line("i++");
+            w.dedent();
+            w.line("}");
         }
     }
     w.line("if err := out.Validate(); err != nil {");
@@ -3457,6 +3640,75 @@ fn rest_key_go(r: &cddlc_ir::MapRest) -> String {
         go_type(&r.key_ty)
     }
 }
+
+const MATCH_HELPER: &str = r#"// matchRecord works out which items of a record each member takes, when the
+// array's length doesn't say (dgtlrift/cddlc#134): in order, greedily, with
+// backtracking, as CDDL matches a group. bounds holds each member's fewest
+// and most items (-1: no most); fit(m, i) says whether item i decodes as
+// member m. It returns each member's count, or nil and the furthest item no
+// member takes (n when there are too few).
+func matchRecord(bounds [][2]int, n int, fit func(m, i int) bool) ([]int, int) {
+	need := 0
+	for _, b := range bounds {
+		need += b[0]
+	}
+	if n < need {
+		return nil, n
+	}
+	memo := map[[2]int]bool{}
+	fits := func(m, i int) bool {
+		k := [2]int{m, i}
+		if v, ok := memo[k]; ok {
+			return v
+		}
+		v := fit(m, i)
+		memo[k] = v
+		return v
+	}
+	counts := make([]int, len(bounds))
+	stuck := 0
+	var step func(m, i int) bool
+	step = func(m, i int) bool {
+		if m == len(bounds) {
+			if i == n {
+				return true
+			}
+			if i > stuck {
+				stuck = i
+			}
+			return false
+		}
+		after := 0
+		for _, b := range bounds[m+1:] {
+			after += b[0]
+		}
+		limit := n - i - after
+		if bounds[m][1] >= 0 && bounds[m][1] < limit {
+			limit = bounds[m][1]
+		}
+		run := 0
+		for run < limit && fits(m, i+run) {
+			run++
+		}
+		if run < bounds[m][0] {
+			if i+run > stuck {
+				stuck = i + run
+			}
+			return false
+		}
+		for k := run; k >= bounds[m][0]; k-- {
+			counts[m] = k
+			if step(m+1, i+k) {
+				return true
+			}
+		}
+		return false
+	}
+	if step(0, 0) {
+		return counts, n
+	}
+	return nil, stuck
+}"#;
 
 const SORTED_KEYS_HELPER: &str = r#"// sortedKeys returns m's keys in order.
 func sortedKeys[V any](m map[string]V) []string {

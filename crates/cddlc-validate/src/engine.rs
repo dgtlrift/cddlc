@@ -258,6 +258,12 @@ impl<'m> Ctx<'m> {
             );
             return;
         };
+        // A repeated member beside an optional or another repeated one: the
+        // items are matched to members by type (dgtlrift/cddlc#134).
+        if backtracks(fields) {
+            self.check_record_matched(fields, name, items, path);
+            return;
+        }
         // One repeated member, every other one required: it holds the items
         // the others leave, inline (`[primary, * extension, payload]`;
         // dgtlrift/cddlc#134).
@@ -329,6 +335,75 @@ impl<'m> Ctx<'m> {
             self.check_typeref(&field.ty, v, path);
             self.check_constraints(&field.constraints, &field.ty, v, path);
             path.pop();
+        }
+    }
+
+    /// A record whose items are matched to its members by type, as CDDL
+    /// matches a group: in order, greedily, with backtracking
+    /// (`cddlc_ir::match_record`). An item fits a member when it's of the
+    /// member's type and meets its controls.
+    fn check_record_matched(
+        &mut self,
+        fields: &[FieldDef],
+        name: &str,
+        items: &[Value],
+        path: &mut Vec<PathSeg>,
+    ) {
+        let bounds: Vec<_> = fields
+            .iter()
+            .map(|f| cddlc_ir::member_bounds(&f.occurrence))
+            .collect();
+        let matched = {
+            let this = &*self;
+            let base: &[PathSeg] = path;
+            cddlc_ir::match_record(&bounds, items.len() as u64, &mut |m, i| {
+                let f = &fields[m];
+                let mut p = base.to_vec();
+                p.push(PathSeg::Index(i as usize));
+                let mut sub = Ctx {
+                    module: this.module,
+                    errors: Vec::new(),
+                    depth: this.depth,
+                    require_tags: this.require_tags,
+                };
+                let v = &items[i as usize];
+                sub.check_typeref(&f.ty, v, &mut p);
+                sub.check_constraints(&f.constraints, &f.ty, v, &mut p);
+                sub.errors.is_empty()
+            })
+        };
+        let counts = match matched {
+            Ok(counts) => counts,
+            Err(at) if at as usize >= items.len() => {
+                let need: u64 = bounds.iter().map(|b| b.0).sum();
+                self.err(
+                    path,
+                    format!(
+                        "record '{name}' needs at least {need} item(s), found {}",
+                        items.len()
+                    ),
+                );
+                return;
+            }
+            Err(at) => {
+                path.push(PathSeg::Index(at as usize));
+                self.err(
+                    path,
+                    format!("item {at} of record '{name}' matches none of the members it could be"),
+                );
+                path.pop();
+                return;
+            }
+        };
+        let mut i = 0usize;
+        for (f, k) in fields.iter().zip(counts) {
+            for _ in 0..k {
+                path.push(PathSeg::Index(i));
+                self.check_typeref(&f.ty, &items[i], path);
+                self.check_constraints(&f.constraints, &f.ty, &items[i], path);
+                path.pop();
+                i += 1;
+            }
         }
     }
 
@@ -1238,4 +1313,15 @@ fn abnf_grammar(src: &str) -> Result<std::rc::Rc<cddlc_ir::abnf::Grammar>, Strin
             .or_insert_with(|| cddlc_ir::abnf::Grammar::parse(src).map(std::rc::Rc::new))
             .clone()
     })
+}
+
+/// Whether a record's items are matched to its members by type: it repeats a
+/// member beside an optional or another repeated one (dgtlrift/cddlc#134).
+fn backtracks(fields: &[FieldDef]) -> bool {
+    let repeated = fields.iter().filter(|f| f.occurrence.is_repeated()).count();
+    let optional = fields
+        .iter()
+        .filter(|f| matches!(f.occurrence, Occurrence::Optional))
+        .count();
+    repeated > 1 || (repeated == 1 && optional > 0)
 }

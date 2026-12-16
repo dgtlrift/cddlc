@@ -337,6 +337,20 @@ fn record_schema(_module: &IrModule, s: &StructDef) -> J {
     let required = required_count(s);
     let total = s.fields.len();
     let mut out = J::obj().with("type", J::str("array"));
+    // Matched by type (dgtlrift/cddlc#134): which items are which depends on
+    // what they are, so only the length is checked.
+    if cddlc_codegen::record_backtracks(s) {
+        let bounds = cddlc_codegen::record_member_bounds(s);
+        out.set("minItems", J::num(bounds.iter().map(|b| b.0).sum::<u64>()));
+        if let Some(max) = bounds.iter().map(|b| b.1).sum::<Option<u64>>() {
+            out.set("maxItems", J::num(max));
+        }
+        out.set(
+            "$comment",
+            J::str("members matched by their types: only the length is checked"),
+        );
+        return out;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         let rf = &s.fields[ri];
         let (min, max) = count_bounds(&rf.occurrence);

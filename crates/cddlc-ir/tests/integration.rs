@@ -977,16 +977,10 @@ fn record_optional_members_anywhere_and_one_repeated_member() {
         record(&compile("r = [a: uint, * b: tstr]\n"), "r").0,
         ["a", "b"]
     );
-    // But not one beside an optional member.
-    let src = "r = [? a: uint, * b: tstr]\n";
-    let parsed = parse_cddl(src, PathBuf::from("test.cddl")).unwrap();
-    let err = cddlc_ir::lower(&parsed.value, 16, 64)
-        .err()
-        .expect(src)
-        .to_string();
-    assert!(
-        err.contains("can't repeat a member beside another repeated or optional one"),
-        "{src}: {err}"
+    // And one beside an optional member, matched by type (RFC 8990).
+    assert_eq!(
+        record(&compile("r = [? a: uint, * b: tstr]\n"), "r").0,
+        ["a", "b"]
     );
 }
 

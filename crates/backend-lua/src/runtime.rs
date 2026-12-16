@@ -40,6 +40,52 @@ R.fail = fail
 --- A member's constraint broken by the item read last.
 function R.violated(at, desc) fail(at, desc, last, desc, true) end
 
+--- Which items of a record each member takes, when the array's length doesn't
+--- say (dgtlrift/cddlc#134): in order, greedily, with backtracking, as CDDL
+--- matches a group. `bounds`: each member's { fewest, most } (most nil: no
+--- most). `fit(m, i)`: whether item `i` (from 1) is a value of member `m`.
+--- Returns each member's count, or nil and the furthest item (from 1) no
+--- member takes (`n + 1` when there are too few).
+function R.match(bounds, n, fit)
+  local members = #bounds
+  local need = { [members + 1] = 0 }
+  for m = members, 1, -1 do need[m] = need[m + 1] + bounds[m][1] end
+  if n < need[1] then return nil, n + 1 end
+  local memo, counts, stuck = {}, {}, 0
+  local function fits(m, i)
+    local key = m * (n + 2) + i
+    local r = memo[key]
+    if r == nil then
+      r = fit(m, i) and true or false
+      memo[key] = r
+    end
+    return r
+  end
+  local function go(m, i)
+    if m > members then
+      if i == n then return true end
+      if i > stuck then stuck = i end
+      return false
+    end
+    local cap = n - i - need[m + 1]
+    local most = bounds[m][2]
+    if most and most < cap then cap = most end
+    local run = 0
+    while run < cap and fits(m, i + run + 1) do run = run + 1 end
+    if run < bounds[m][1] then
+      if i + run > stuck then stuck = i + run end
+      return false
+    end
+    for k = run, bounds[m][1], -1 do
+      counts[m] = k
+      if go(m + 1, i + k) then return true end
+    end
+    return false
+  end
+  if go(1, 0) then return counts end
+  return nil, stuck + 1
+end
+
 --- A key no member has: the failure is its value's.
 function R.unknown(m, k, at) fail(at, "unknown member " .. k, m[k], "no other members (" .. at .. ")") end
 

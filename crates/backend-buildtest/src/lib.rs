@@ -67,6 +67,10 @@ pub const SCHEMAS: &[(&str, &str)] = &[
         include_str!("../schemas/record_repeats.cddl"),
     ),
     (
+        "record-matched",
+        include_str!("../schemas/record_matched.cddl"),
+    ),
+    (
         "choice-shapes",
         include_str!("../schemas/choice_shapes.cddl"),
     ),

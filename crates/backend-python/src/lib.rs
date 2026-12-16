@@ -271,6 +271,49 @@ const CHECK_HELPERS: &str = r#"def _bits_ok(v: Any, m: bytes) -> bool:
     return v & ~int.from_bytes(m, "little") == 0
 
 
+def _match(bounds: list[tuple[int, Optional[int]]], n: int, fit: Any) -> tuple[Optional[list[int]], int]:
+    """Which items of a record each member takes, when the array's length
+    doesn't say (dgtlrift/cddlc#134): in order, greedily, with backtracking,
+    as CDDL matches a group. `bounds`: each member's (min, max) items.
+    `fit(m, i)`: whether item `i` decodes as member `m`. Returns each member's
+    count, or None and the furthest item no member takes (`n` when there are
+    too few)."""
+    if n < sum(b[0] for b in bounds):
+        return None, n
+    memo: dict[tuple[int, int], bool] = {}
+    counts = [0] * len(bounds)
+    stuck = 0
+
+    def fits(m: int, i: int) -> bool:
+        if (m, i) not in memo:
+            memo[(m, i)] = fit(m, i)
+        return memo[(m, i)]
+
+    def step(m: int, i: int) -> bool:
+        nonlocal stuck
+        if m == len(bounds):
+            if i == n:
+                return True
+            stuck = max(stuck, i)
+            return False
+        lo, hi = bounds[m]
+        room = n - i - sum(b[0] for b in bounds[m + 1 :])
+        cap = room if hi is None else min(hi, room)
+        run = 0
+        while run < cap and fits(m, i + run):
+            run += 1
+        if run < lo:
+            stuck = max(stuck, i + run)
+            return False
+        for k in range(run, lo - 1, -1):
+            counts[m] = k
+            if step(m + 1, i + k):
+                return True
+        return False
+
+    return (counts, n) if step(0, 0) else (None, stuck)
+
+
 class DecodeError(ValueError):
     """Why a value didn't decode (dgtlrift/cddlc#164): where (`path` from the
     root, `$.steps[1].ok`; `offset`, the item's byte offset, in CBOR), the item
@@ -857,6 +900,10 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
 /// values, in order. Optional members come last: those present are written up
 /// to the first absent one, and one set after an absent one is an error.
 fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: &CodegenOptions) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_raw_matched(w, s, class_name, opts);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_raw_repeated(w, s, ri, class_name, opts);
         return;
@@ -1116,6 +1163,151 @@ fn emit_record_raw_repeated(
                 py_from_raw(&f.ty, &format!("raw[{index}]"), &at, opts)
             ));
             emit_constraint_checks(w, &f.constraints, &local, &at);
+        }
+        args.push(format!("{fname}={local}"));
+    }
+    w.line(&format!("return cls({})", args.join(", ")));
+    w.dedent();
+    w.blank();
+}
+
+/// A record matched by type (dgtlrift/cddlc#134): the members' items in
+/// order, each repeated member's inline; read with `_match`, an item fitting a
+/// member when it converts to the member's type and meets its controls.
+fn emit_record_raw_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    class_name: &str,
+    opts: &CodegenOptions,
+) {
+    w.line("def _to_raw(self) -> Any:");
+    w.indent();
+    w.line("a: list[Any] = []");
+    for f in &s.fields {
+        let fname = py_field(&f.name);
+        if f.occurrence.is_repeated() {
+            emit_py_repeat_check(w, class_name, f, &format!("len(self.{fname})"), None);
+            w.line(&format!(
+                "a.extend({} for item in self.{fname})",
+                py_to_raw(&f.ty, "item", opts)
+            ));
+        } else if f.occurrence.is_required() {
+            w.line(&format!(
+                "a.append({})",
+                py_to_raw(&f.ty, &format!("self.{fname}"), opts)
+            ));
+        } else {
+            if py_optional_nil(&f.ty, &f.occurrence) {
+                w.line(&format!("if self.{fname}:"));
+            } else {
+                w.line(&format!("if self.{fname} is not None:"));
+            }
+            w.indent();
+            w.line(&format!(
+                "a.append({})",
+                py_to_raw(&f.ty, &format!("self.{fname}"), opts)
+            ));
+            w.dedent();
+        }
+    }
+    return_tagged(w, s.tagged, "a", opts);
+    w.dedent();
+    w.blank();
+
+    w.line("@classmethod");
+    w.line(&format!(
+        "def _from_raw(cls, raw: Any, at: str = \"$\") -> \"{class_name}\":"
+    ));
+    w.indent();
+    untag_raw(w, s.tagged, class_name, opts);
+    w.line("if not isinstance(raw, list):");
+    w.indent();
+    w.line(&format!(
+        "raise DecodeError(at, \"an array ({class_name})\", _diag(raw))"
+    ));
+    w.dedent();
+    // Whether item i converts to member m's type and meets its controls.
+    w.line("def _fit(m: int, i: int) -> bool:");
+    w.indent();
+    w.line("item = raw[i]");
+    w.line("try:");
+    w.indent();
+    for (k, f) in s.fields.iter().enumerate() {
+        w.line(&format!("{} m == {k}:", if k == 0 { "if" } else { "elif" }));
+        w.indent();
+        let at = py_index_at("at", "i");
+        w.line(&format!("v = {}", py_from_raw(&f.ty, "item", &at, opts)));
+        emit_constraint_checks(w, &f.constraints, "v", &at);
+        w.dedent();
+    }
+    w.dedent();
+    w.line("except ValueError:");
+    w.indent();
+    w.line("return False");
+    w.dedent();
+    w.line("return True");
+    w.dedent();
+    let bounds: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| match max {
+            Some(x) => format!("({min}, {x})"),
+            None => format!("({min}, None)"),
+        })
+        .collect();
+    w.line(&format!(
+        "counts, stuck = _match([{}], len(raw), _fit)",
+        bounds.join(", ")
+    ));
+    w.line("if counts is None:");
+    w.indent();
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line("if stuck >= len(raw):");
+    w.indent();
+    w.line(&format!(
+        "raise DecodeError(at, \"at least {need} items ({class_name})\", _diag(raw))"
+    ));
+    w.dedent();
+    w.line(&format!(
+        "raise DecodeError({}, \"an item a member of {class_name} takes\", _diag(raw[stuck]))",
+        py_index_at("at", "stuck")
+    ));
+    w.dedent();
+    w.line("i = 0");
+    let mut args = Vec::new();
+    for (k, f) in s.fields.iter().enumerate() {
+        let fname = py_field(&f.name);
+        let local = format!("f_{fname}");
+        let at = py_index_at("at", "i");
+        let conv = py_from_raw(&f.ty, "raw[i]", &at, opts);
+        if f.occurrence.is_repeated() {
+            w.line(&format!("{local} = []"));
+            w.line(&format!("for _ in range(counts[{k}]):"));
+            w.indent();
+            w.line(&format!("v = {conv}"));
+            emit_constraint_checks(w, &f.constraints, "v", &at);
+            w.line(&format!("{local}.append(v)"));
+            w.line("i += 1");
+            w.dedent();
+        } else if f.occurrence.is_required() {
+            w.line(&format!("{local} = {conv}"));
+            emit_constraint_checks(w, &f.constraints, &local, &at);
+            w.line("i += 1");
+        } else {
+            let nil = py_optional_nil(&f.ty, &f.occurrence);
+            w.line(&format!("{local} = {}", if nil { "False" } else { "None" }));
+            w.line(&format!("if counts[{k}]:"));
+            w.indent();
+            if nil {
+                w.line(&format!("{local} = {conv} is None"));
+            } else {
+                w.line(&format!("{local} = {conv}"));
+                emit_constraint_checks(w, &f.constraints, &local, &at);
+            }
+            w.line("i += 1");
+            w.dedent();
         }
         args.push(format!("{fname}={local}"));
     }

@@ -43,22 +43,31 @@ fn bounds_of_a_repeated_member() {
 }
 
 #[test]
-fn a_repeated_member_beside_an_optional_one_is_refused() {
-    // RFC 8990's message-structure: the length can't say which items are whose.
-    let e = lower_src("m = [kind: uint, ? initiator: tstr, * option: uint]").unwrap_err();
-    assert!(
-        e.to_string()
-            .contains("can't repeat a member beside another repeated or optional one"),
-        "{e}"
-    );
+fn a_repeated_member_beside_an_optional_one_is_matched_by_type() {
+    // RFC 8990's message-structure: the length can't say which items are
+    // whose, so they're matched by type.
+    let m = lower_src("m = [kind: uint, ? initiator: tstr, * option: uint]").unwrap();
+    let Some(TypeDef::Struct(s)) = m.get("m") else {
+        panic!("m: expected a struct")
+    };
+    assert_eq!(s.encoding, StructEncoding::Array);
+    assert!(cddlc_ir::record_backtracks(s));
 }
 
 #[test]
-fn two_repeated_members_are_refused() {
-    let e = lower_src("m = [* a: uint, sep: tstr, * b: uint]").unwrap_err();
-    assert!(
-        e.to_string()
-            .contains("can't repeat a member beside another repeated or optional one"),
-        "{e}"
-    );
+fn two_repeated_members_are_matched_by_type() {
+    let m = lower_src("m = [* a: uint, sep: tstr, * b: uint]").unwrap();
+    let Some(TypeDef::Struct(s)) = m.get("m") else {
+        panic!("m: expected a struct")
+    };
+    assert!(cddlc_ir::record_backtracks(s));
+}
+
+#[test]
+fn one_repeated_member_among_required_ones_is_counted() {
+    let m = lower_src("m = [a: uint, * b: uint, c: tstr]").unwrap();
+    let Some(TypeDef::Struct(s)) = m.get("m") else {
+        panic!("m: expected a struct")
+    };
+    assert!(!cddlc_ir::record_backtracks(s));
 }

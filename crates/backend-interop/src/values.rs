@@ -21,10 +21,32 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// The record's items, by field: each field's items (one, none for an
 /// absent optional, or a repeated member's), as the decoders assign them.
-fn record_items<'v>(s: &StructDef, items: &'v [Value]) -> Result<Vec<&'v [Value]>> {
+fn record_items<'v>(
+    module: &IrModule,
+    s: &StructDef,
+    items: &'v [Value],
+) -> Result<Vec<&'v [Value]>> {
     let n = items.len();
     let mut out = Vec::new();
     let mut at = 0;
+    // Matched by type, as the decoders do (dgtlrift/cddlc#134).
+    if cddlc_codegen::record_backtracks(s) {
+        let counts = cddlc_ir::match_record(
+            &cddlc_codegen::record_member_bounds(s),
+            n as u64,
+            &mut |m, i| {
+                let f = &s.fields[m];
+                matches(module, &f.ty, &f.constraints, &items[i as usize])
+            },
+        )
+        .map_err(|_| "the items don't match the record's members".to_string())?;
+        for k in counts {
+            let k = k as usize;
+            out.push(&items[at..at + k]);
+            at += k;
+        }
+        return Ok(out);
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         let fixed = s.fields.len() - 1;
         let reps = n.checked_sub(fixed).ok_or("too few items")?;
@@ -240,7 +262,7 @@ fn py_named(module: &IrModule, name: &str, v: &Value) -> Result<String> {
                 return Err("expected an array".into());
             };
             let mut args = Vec::new();
-            for (f, xs) in s.fields.iter().zip(record_items(s, items)?) {
+            for (f, xs) in s.fields.iter().zip(record_items(module, s, items)?) {
                 let fname = python_field_ident(&f.name);
                 if f.occurrence.is_repeated() {
                     let list: Vec<String> = xs
@@ -548,7 +570,7 @@ fn cs_named(module: &IrModule, names: &CsNames, name: &str, v: &Value) -> Result
                 return Err("expected an array".into());
             };
             let mut sets = Vec::new();
-            for (f, xs) in s.fields.iter().zip(record_items(s, items)?) {
+            for (f, xs) in s.fields.iter().zip(record_items(module, s, items)?) {
                 let p = to_pascal_case(&f.name);
                 if f.occurrence.is_repeated() {
                     let list: Vec<String> = xs
@@ -955,7 +977,7 @@ impl CppCtx<'_> {
                 let Value::Array(items) = v else {
                     return Err("expected an array".into());
                 };
-                for (f, xs) in s.fields.iter().zip(record_items(s, items)?) {
+                for (f, xs) in s.fields.iter().zip(record_items(self.module, s, items)?) {
                     let field = format!("{target}.{}", cddlc_codegen::cpp_ident(&f.name));
                     if f.occurrence.is_repeated() {
                         if xs.len() > self.cap(&f.occurrence) {
@@ -1289,7 +1311,7 @@ fn php_named(module: &IrModule, names: &PhpNames, name: &str, v: &Value) -> Resu
                 return Err("expected an array".into());
             };
             let mut args = Vec::new();
-            for (f, xs) in s.fields.iter().zip(record_items(s, items)?) {
+            for (f, xs) in s.fields.iter().zip(record_items(module, s, items)?) {
                 let prop = backend_php::php_prop(&f.name);
                 if f.occurrence.is_repeated() {
                     let list: Vec<String> = xs

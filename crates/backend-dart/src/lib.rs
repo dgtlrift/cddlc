@@ -15,7 +15,7 @@ use cddlc_ir::{
 };
 
 mod constraints;
-use constraints::checked_from_expr;
+use constraints::{checked_from_expr, member_tests};
 
 pub struct DartBackend;
 
@@ -112,6 +112,21 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     w.blank();
     if !opts.is_json() {
         for l in DECODE_ERRORS.lines() {
+            if l.is_empty() {
+                w.blank()
+            } else {
+                w.line(l)
+            }
+        }
+        w.blank();
+    }
+    // Records matched by type (dgtlrift/cddlc#134).
+    if module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::record_backtracks(s)))
+    {
+        for l in MATCH_HELPER.lines() {
             if l.is_empty() {
                 w.blank()
             } else {
@@ -460,6 +475,259 @@ fn emit_dart_repeat_check(
     }
 }
 
+/// `_match`: which items of a record each member takes, when the list's
+/// length doesn't say (dgtlrift/cddlc#134). It follows
+/// `cddlc_ir::match_record` step for step.
+const MATCH_HELPER: &str = r#"/// Which items of a record each member takes, when the list's length doesn't
+/// say (dgtlrift/cddlc#134): in order, greedily, with backtracking, as CDDL
+/// matches a group. [bounds]: each member's fewest and most items (null: no
+/// most). [fit]: whether item `i` decodes as member `m`. Returns each member's
+/// count, or null, and the furthest item no member takes (`n` when there are
+/// too few).
+(List<int>?, int) _match(List<(int, int?)> bounds, int n, bool Function(int m, int i) fit) {
+  if (n < bounds.fold<int>(0, (t, b) => t + b.$1)) return (null, n);
+  final memo = <int, bool>{};
+  bool fits(int m, int i) => memo.putIfAbsent(m * 1000003 + i, () => fit(m, i));
+  final counts = List<int>.filled(bounds.length, 0);
+  var stuck = 0;
+  bool step(int m, int i) {
+    if (m == bounds.length) {
+      if (i == n) return true;
+      if (i > stuck) stuck = i;
+      return false;
+    }
+    final (lo, hi) = bounds[m];
+    final after = bounds.skip(m + 1).fold<int>(0, (t, b) => t + b.$1);
+    final room = n - i - after;
+    final cap = hi == null || hi > room ? room : hi;
+    var run = 0;
+    while (run < cap && fits(m, i + run)) {
+      run++;
+    }
+    if (run < lo) {
+      if (i + run > stuck) stuck = i + run;
+      return false;
+    }
+    for (var k = run; k >= lo; k--) {
+      counts[m] = k;
+      if (step(m + 1, i + k)) return true;
+    }
+    return false;
+  }
+
+  return step(0, 0) ? (counts, n) : (null, stuck);
+}"#;
+
+/// A record matched by type (dgtlrift/cddlc#134): the members' items in
+/// order, each repeated member's inline; read with `_match`, an item fitting
+/// a member when it converts to the member's type and meets its controls.
+fn emit_record_codec_matched(
+    w: &mut IndentWriter,
+    module: &IrModule,
+    s: &StructDef,
+    class_name: &str,
+    opts: &CodegenOptions,
+) {
+    let json = opts.is_json();
+    // Decode
+    if json {
+        w.line(&format!(
+            "static {class_name} decode(String s) => {class_name}.fromJson(jsonDecode(s));"
+        ));
+        w.blank();
+        w.line(&format!("factory {class_name}.fromJson(dynamic raw) {{"));
+        w.indent();
+        w.line(&format!(
+            "if (raw is! List) throw FormatException('{class_name}: expected an array');"
+        ));
+        w.line("final a = raw;");
+    } else {
+        w.line(&format!("static {class_name} decode(Uint8List bytes) => _decodeAs(bytes, (v) => {class_name}._fromCborList(_list(v)));"));
+        w.blank();
+        w.line(&format!(
+            "factory {class_name}._fromCborList(CborList a) {{"
+        ));
+        w.indent();
+        if let Some(tag) = s.tagged {
+            w.line(&format!("_untag({}, a, '{class_name}');", tag.0));
+        }
+    }
+    // The member's value from item `i`, its controls checked: CBOR at the
+    // item's step (dgtlrift/cddlc#164).
+    let read = |f: &cddlc_ir::FieldDef, i: &str| {
+        if json {
+            json_from_expr(&f.ty, &format!("a[{i}]"), module, opts)
+        } else {
+            format!(
+                "_at(a, {i}, (x) => {})",
+                field_from_expr(f, "x", module, opts)
+            )
+        }
+    };
+    // Whether item i converts to member m's type and meets its controls.
+    w.line("bool fit(int m, int i) {");
+    w.indent();
+    w.line("try {");
+    w.indent();
+    w.line("switch (m) {");
+    w.indent();
+    for (k, f) in s.fields.iter().enumerate() {
+        w.line(&format!("case {k}:"));
+        w.indent();
+        if json {
+            let tests = member_tests(&f.ty, &f.constraints, module);
+            w.line(&format!("final v = {};", read(f, "i")));
+            if tests.is_empty() {
+                w.line("return v == v;");
+            } else {
+                w.line(&format!("return {};", tests.join(" && ")));
+            }
+        } else {
+            w.line(&format!("{};", read(f, "i")));
+            w.line("return true;");
+        }
+        w.dedent();
+    }
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("} catch (_) {");
+    w.line("  return false;");
+    w.line("}");
+    w.line("return false;");
+    w.dedent();
+    w.line("}");
+    w.blank();
+    let bounds: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| match max {
+            Some(x) => format!("({min}, {x})"),
+            None => format!("({min}, null)"),
+        })
+        .collect();
+    w.line(&format!(
+        "final (counts, stuck) = _match([{}], a.length, fit);",
+        bounds.join(", ")
+    ));
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line("if (counts == null) {");
+    w.indent();
+    if json {
+        w.line(&format!(
+            "if (stuck >= a.length) throw FormatException('{class_name}: expected at least {need} items, got ${{a.length}}');"
+        ));
+        w.line(&format!(
+            "throw FormatException('{class_name}: item $stuck is no member\\'s');"
+        ));
+    } else {
+        w.line(&format!(
+            "if (stuck >= a.length) throw DecodeError('at least {need} items', a);"
+        ));
+        w.line(&format!(
+            "_at(a, stuck, (x) => throw DecodeError({}, x));",
+            dart_str(&format!("an item a member of {class_name} takes"))
+        ));
+    }
+    w.dedent();
+    w.line("}");
+    w.line("var i = 0;");
+    let mut args = Vec::new();
+    for (k, f) in s.fields.iter().enumerate() {
+        let fname = dart_field(&f.name);
+        let local = format!("f_{fname}");
+        if f.occurrence.is_repeated() {
+            w.line(&format!(
+                "final {local} = [for (var j = 0; j < counts[{k}]; j++) {}];",
+                read(f, "i + j")
+            ));
+            w.line(&format!("i += counts[{k}];"));
+        } else if f.occurrence.is_required() {
+            w.line(&format!("final {local} = {};", read(f, "i")));
+            w.line("i++;");
+        } else if present_null(&f.ty, &f.occurrence) {
+            w.line(&format!("final {local} = counts[{k}] == 1;"));
+            w.line(&format!("i += counts[{k}];"));
+        } else {
+            w.line(&format!(
+                "final {local} = counts[{k}] == 1 ? {} : null;",
+                read(f, "i")
+            ));
+            w.line(&format!("i += counts[{k}];"));
+        }
+        args.push(format!("{fname}: {local}"));
+    }
+    w.line(&format!("return {class_name}({});", args.join(", ")));
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    // Encode
+    let (list_ty, method) = if json {
+        ("dynamic", "List<dynamic> toJson()")
+    } else {
+        (
+            "CborValue",
+            "CborValue _toCborValue([List<int> tags$ = const []])",
+        )
+    };
+    if json {
+        w.line("String encode() => jsonEncode(toJson());");
+    } else {
+        w.line("Uint8List encode() => Uint8List.fromList(cbor.encode(_toCborValue()));");
+    }
+    w.blank();
+    w.line(&format!("{method} {{"));
+    w.indent();
+    for f in s.fields.iter().filter(|f| f.occurrence.is_repeated()) {
+        emit_dart_repeat_check(
+            w,
+            class_name,
+            f,
+            &format!("{}.length", dart_field(&f.name)),
+            "StateError",
+        );
+    }
+    let to = |f: &cddlc_ir::FieldDef, expr: &str| {
+        if json {
+            json_to_expr(&f.ty, expr, module, opts)
+        } else {
+            cbor_to_expr(&f.ty, expr, module, opts)
+        }
+    };
+    w.line(&format!("final items = <{list_ty}>["));
+    w.indent();
+    for f in &s.fields {
+        let fname = dart_field(&f.name);
+        if f.occurrence.is_repeated() {
+            w.line(&format!("for (final x in {fname}) {},", to(f, "x")));
+        } else if f.occurrence.is_required() {
+            w.line(&format!("{},", to(f, &fname)));
+        } else {
+            w.line(&format!(
+                "if ({}) {},",
+                is_set(f, &fname),
+                to(f, &set_value(f, &fname))
+            ));
+        }
+    }
+    w.dedent();
+    w.line("];");
+    if json {
+        w.line("return items;");
+    } else {
+        let tags = match s.tagged {
+            Some(tag) => add_tag("tags$", tag.0),
+            None => "tags$".to_owned(),
+        };
+        w.line(&format!("return CborList(items, tags: {tags});"));
+    }
+    w.dedent();
+    w.line("}");
+}
+
 /// A record with a repeated member (`[primary, * extension, payload]`): the
 /// member's items go inline, and the list's length says how many there are
 /// (dgtlrift/cddlc#134).
@@ -612,6 +880,10 @@ fn emit_record_codec(
     class_name: &str,
     opts: &CodegenOptions,
 ) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_codec_matched(w, module, s, class_name, opts);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_codec_repeated(w, module, s, ri, class_name, opts);
         return;

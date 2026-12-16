@@ -1712,6 +1712,10 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
 /// values, in order. Optional members come last: those present are written up
 /// to the first absent one, and one set after an absent one is an error.
 fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class: &str) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_raw_matched(w, s, class);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_raw_repeated(w, s, ri, class);
         return;
@@ -1920,6 +1924,191 @@ fn emit_record_raw_repeated(w: &mut IndentWriter, s: &StructDef, ri: usize, clas
                 "for (int k = 0; k < reps; k++) {{ final int j = {i} + k; {local}.add(Cddl.step(\"[\" + j + \"]\", () -> {})); }}",
                 from_raw(&f.ty, "a.get(j)", &at, None)
             ));
+        }
+        args.push(local);
+    }
+    w.line(&format!("{class} out = new {class}({});", args.join(", ")));
+    w.line("out.validate();");
+    w.line("return out;");
+    w.dedent();
+    w.line("}");
+}
+
+/// `if (!(check)) throw` for each of a member's controls on `x`, at the step
+/// the Java expression `step` gives.
+fn emit_checks_at(
+    w: &mut IndentWriter,
+    ty: &TypeRef,
+    constraints: &[Constraint],
+    x: &str,
+    step: &str,
+) {
+    let Some(p) = base_primitive(ty) else { return };
+    for c in constraints {
+        if let Some(check) = java_check(c, p, x) {
+            w.line(&format!(
+                "if (!({check})) throw Cddl.violated({step}, {}, {x});",
+                java_str(&describe(c))
+            ));
+        }
+    }
+}
+
+/// A record matched by type (dgtlrift/cddlc#134): the members' items in
+/// order, each repeated member's inline; read with `Cddl.match`, an item
+/// fitting a member when it converts to the member's type and meets its
+/// controls.
+fn emit_record_raw_matched(w: &mut IndentWriter, s: &StructDef, class: &str) {
+    w.line("/** This value in the format-neutral value model: an array of its members. */");
+    w.line("public Object toRaw() {");
+    w.indent();
+    w.line("validate();");
+    for f in s.fields.iter().filter(|f| is_repeated(&f.occurrence)) {
+        emit_java_repeat_check(
+            w,
+            class,
+            f,
+            &format!("this.{}.size()", java_member_name(&f.name)),
+        );
+    }
+    w.line("List<Object> a = new ArrayList<>();");
+    for f in &s.fields {
+        let member = format!("this.{}", java_member_name(&f.name));
+        if is_repeated(&f.occurrence) {
+            w.line(&format!(
+                "for (var x : {member}) a.add({});",
+                to_raw(&f.ty, "x")
+            ));
+        } else if f.occurrence.is_required() {
+            w.line(&format!("a.add({});", to_raw(&f.ty, &member)));
+        } else {
+            w.line(&format!(
+                "if ({member} != null) a.add({});",
+                to_raw(&f.ty, &member)
+            ));
+        }
+    }
+    let ret = match s.tagged {
+        Some(t) => format!("Cddl.tag({}L, a)", t.0),
+        None => "a".into(),
+    };
+    w.line(&format!("return {ret};"));
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    w.line(&format!(
+        "/** Reads a {class} from the value model, checking each member's type and constraints. */"
+    ));
+    w.line(&format!("public static {class} fromRaw(Object raw) {{"));
+    w.indent();
+    let raw = match s.tagged {
+        Some(t) => format!("Cddl.untag(raw, {}L, {})", t.0, java_str(class)),
+        None => "raw".into(),
+    };
+    w.line(&format!(
+        "List<Object> a = Cddl.asList({raw}, {});",
+        java_str(class)
+    ));
+    let bounds: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| {
+            let max = match max {
+                Some(x) if *x <= i32::MAX as u64 => *x as i64,
+                _ => -1,
+            };
+            format!("{{{min}, {max}}}")
+        })
+        .collect();
+    // Whether item i converts to member m's type and meets its controls.
+    w.line(&format!(
+        "int[] counts = Cddl.match(new int[][] {{{}}}, a.size(), (m, i) -> {{",
+        bounds.join(", ")
+    ));
+    w.indent();
+    w.line("try {");
+    w.indent();
+    w.line("switch (m) {");
+    w.indent();
+    for (k, f) in s.fields.iter().enumerate() {
+        let at = format!("{class}.{}", f.name);
+        w.line(&format!("case {k} -> {{"));
+        w.indent();
+        w.line(&format!(
+            "var v = {};",
+            from_raw(&f.ty, "a.get(i)", &at, None)
+        ));
+        emit_checks_at(w, &f.ty, &f.constraints, "v", "\"\"");
+        w.dedent();
+        w.line("}");
+    }
+    w.line("default -> {}");
+    w.dedent();
+    w.line("}");
+    w.line("return true;");
+    w.dedent();
+    w.line("} catch (RuntimeException e) {");
+    w.line("    return false;");
+    w.line("}");
+    w.dedent();
+    w.line("});");
+    let n = s.fields.len();
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line(&format!("if (counts[{n}] >= a.size()) {{"));
+    w.line(&format!(
+        "    throw Cddl.invalid({}, \"expected at least {need} items, got \" + a.size());",
+        java_str(class)
+    ));
+    w.line("}");
+    w.line(&format!("if (counts[{n}] >= 0) {{"));
+    w.line(&format!(
+        "    throw Cddl.unmatched(counts[{n}], {}, a.get(counts[{n}]));",
+        java_str(&format!("an item a member of {class} takes"))
+    ));
+    w.line("}");
+    w.line("int pos = 0;");
+    let mut args = Vec::new();
+    for (k, f) in s.fields.iter().enumerate() {
+        let local = format!("f_{}", java_member_name(&f.name));
+        let at = format!("{class}.{}", f.name);
+        let j = format!("j{k}");
+        let read = format!(
+            "Cddl.step(\"[\" + {j} + \"]\", () -> {})",
+            from_raw(&f.ty, &format!("a.get({j})"), &at, None)
+        );
+        if is_repeated(&f.occurrence) {
+            w.line(&format!("{} {local} = new ArrayList<>();", member_type(f)));
+            w.line(&format!("for (int r = 0; r < counts[{k}]; r++) {{"));
+            w.indent();
+            w.line(&format!("final int {j} = pos;"));
+            w.line(&format!("var x = {read};"));
+            emit_checks_at(
+                w,
+                &f.ty,
+                &f.constraints,
+                "x",
+                &format!("\"[\" + {j} + \"]\""),
+            );
+            w.line(&format!("{local}.add(x);"));
+            w.line("pos++;");
+            w.dedent();
+            w.line("}");
+        } else if f.occurrence.is_required() {
+            w.line(&format!("final int {j} = pos;"));
+            w.line(&format!("{} {local} = {read};", member_type(f)));
+            w.line("pos++;");
+        } else {
+            w.line(&format!("{} {local} = null;", member_type(f)));
+            w.line(&format!("if (counts[{k}] == 1) {{"));
+            w.indent();
+            w.line(&format!("final int {j} = pos;"));
+            w.line(&format!("{local} = {read};"));
+            w.line("pos++;");
+            w.dedent();
+            w.line("}");
         }
         args.push(local);
     }

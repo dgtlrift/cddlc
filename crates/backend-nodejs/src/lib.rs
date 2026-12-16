@@ -645,6 +645,21 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     w.dedent();
     w.line("}");
 
+    if module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::record_backtracks(s)))
+    {
+        w.blank();
+        for line in MATCH_HELPER.lines() {
+            if line.is_empty() {
+                w.blank();
+            } else {
+                w.line(line);
+            }
+        }
+    }
+
     if cddlc_codegen::module_uses_bits(module) {
         // `.bits` (dgtlrift/cddlc#107), on an integer or a byte string.
         w.blank();
@@ -897,6 +912,309 @@ fn ts_key_write(key: &cddlc_ir::FieldKey) -> String {
     }
 }
 
+/// `$match`: which items of a record each member takes, when the array's
+/// length doesn't say (dgtlrift/cddlc#134). It follows
+/// `cddlc_ir::match_record` step for step.
+const MATCH_HELPER: &str = r#"/**
+ * Which items of a record each member takes, when the array's length doesn't
+ * say (dgtlrift/cddlc#134): in order, greedily, with backtracking, as CDDL
+ * matches a group. `bounds`: each member's fewest and most items (null: no
+ * most). `fit(m, i)`: whether item `i` decodes as member `m`. Returns each
+ * member's count, or null and the furthest item no member takes (`n` when
+ * there are too few).
+ */
+function $match(
+  bounds: ReadonlyArray<readonly [number, number | null]>,
+  n: number,
+  fit: (m: number, i: number) => boolean,
+): [number[] | null, number] {
+  if (n < bounds.reduce((t, b) => t + b[0], 0)) return [null, n];
+  const memo = new Map<string, boolean>();
+  const fits = (m: number, i: number): boolean => {
+    const key = `${m},${i}`;
+    let v = memo.get(key);
+    if (v === undefined) {
+      v = fit(m, i);
+      memo.set(key, v);
+    }
+    return v;
+  };
+  const counts = bounds.map(() => 0);
+  let stuck = 0;
+  const step = (m: number, i: number): boolean => {
+    if (m === bounds.length) {
+      if (i === n) return true;
+      stuck = Math.max(stuck, i);
+      return false;
+    }
+    const [lo, hi] = bounds[m]!;
+    const after = bounds.slice(m + 1).reduce((t, b) => t + b[0], 0);
+    const room = n - i - after;
+    const cap = hi === null ? room : Math.min(hi, room);
+    let run = 0;
+    while (run < cap && fits(m, i + run)) run++;
+    if (run < lo) {
+      stuck = Math.max(stuck, i + run);
+      return false;
+    }
+    for (let k = run; k >= lo; k--) {
+      counts[m] = k;
+      if (step(m + 1, i + k)) return true;
+    }
+    return false;
+  };
+  return step(0, 0) ? [counts, n] : [null, stuck];
+}"#;
+
+/// A record matched by type (dgtlrift/cddlc#134): the members' items in
+/// order, each repeated member's inline; read with `$match`, an item fitting a
+/// member when it converts to the member's type and meets its controls.
+fn emit_record_codec_matched(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    iname: &str,
+    fname: &str,
+    dname: &str,
+    opts: &CodegenOptions,
+) {
+    w.line(&format!(
+        "export function {fname}(val: {iname}): Uint8Array {{"
+    ));
+    w.indent();
+    for f in s.fields.iter().filter(|f| f.occurrence.is_repeated()) {
+        emit_ts_repeat_check(
+            w,
+            iname,
+            f,
+            &format!("val.{}.length", to_snake_case(&f.name)),
+        );
+    }
+    if opts.is_json() {
+        w.line("const items: unknown[] = [];");
+        for f in &s.fields {
+            let prop = to_snake_case(&f.name);
+            if f.occurrence.is_repeated() {
+                w.line(&format!(
+                    "for (const x of val.{prop}) items.push({});",
+                    ts_json_encode_expr(&f.ty, "x", opts)
+                ));
+            } else if f.occurrence.is_required() {
+                w.line(&format!(
+                    "items.push({});",
+                    ts_json_encode_expr(&f.ty, &format!("val.{prop}"), opts)
+                ));
+            } else {
+                w.line(&format!(
+                    "if (val.{prop} !== undefined) items.push({});",
+                    ts_json_encode_expr(&f.ty, &format!("val.{prop}"), opts)
+                ));
+            }
+        }
+        w.line("return new TextEncoder().encode(JSON.stringify(items));");
+    } else {
+        let required = s
+            .fields
+            .iter()
+            .filter(|f| f.occurrence.is_required())
+            .count();
+        w.line(&format!("let len = {required};"));
+        for f in &s.fields {
+            let prop = to_snake_case(&f.name);
+            if f.occurrence.is_repeated() {
+                w.line(&format!("len += val.{prop}.length;"));
+            } else if !f.occurrence.is_required() {
+                w.line(&format!("if (val.{prop} !== undefined) len += 1;"));
+            }
+        }
+        w.line("const enc = new CborEncoder();");
+        if let Some(tag) = s.tagged {
+            w.line(&format!("enc.tag({});", tag.0));
+        }
+        w.line("enc.startArray(len);");
+        for f in &s.fields {
+            let prop = to_snake_case(&f.name);
+            let expr = format!("val.{prop}");
+            if f.occurrence.is_repeated() {
+                w.line(&format!("for (const x of {expr}) {{"));
+                w.indent();
+                emit_ts_encode_primitive_or_named(w, &f.ty, "x", opts);
+                w.dedent();
+                w.line("}");
+            } else if f.occurrence.is_required() {
+                emit_ts_encode_value(w, &f.ty, &expr, &f.occurrence, opts);
+            } else {
+                w.line(&format!("if ({expr} !== undefined) {{"));
+                w.indent();
+                emit_ts_encode_primitive_or_named(w, &f.ty, &expr, opts);
+                w.dedent();
+                w.line("}");
+            }
+        }
+        w.line("enc.endArray();");
+        w.line("return enc.finish();");
+    }
+    w.dedent();
+    w.line("}");
+    w.blank();
+
+    if opts.is_json() {
+        w.line(&format!(
+            "export function {dname}(data: Uint8Array): {iname} {{"
+        ));
+        w.indent();
+        w.line("const rec: unknown = JSON.parse(new TextDecoder().decode(data));");
+    } else {
+        open_cbor_decoder(w, &s.name, iname);
+        w.line(&format!(
+            "const rec: unknown = {};",
+            untag_expr(s.tagged, iname)
+        ));
+    }
+    let fail = |w: &mut IndentWriter, at: &str, expected: &str, found: &str| {
+        if opts.is_json() {
+            w.line(&format!(
+                "throw new Error({});",
+                lit(&format!("{iname}: expected {expected}"))
+            ));
+            let _ = (at, found);
+        } else {
+            w.line(&format!(
+                "throw new DecodeError({at}, {}, $diag({found}));",
+                lit(expected)
+            ));
+        }
+    };
+    w.line("if (!Array.isArray(rec)) {");
+    w.indent();
+    fail(w, "at", &format!("an array ({iname})"), "rec");
+    w.dedent();
+    w.line("}");
+    w.line("const a = rec as unknown[];");
+    let conv_of = |f: &cddlc_ir::FieldDef, item: &str, at: &str| {
+        let c = if opts.is_json() {
+            ts_json_decode_expr(&f.ty, item, &f.name, opts)
+        } else {
+            ts_convert_expr(&f.ty, item, at, opts)
+        };
+        pin_bool_literal(f, c)
+    };
+    // Whether item i converts to member m's type and meets its controls.
+    w.line("const fit = (m: number, i: number): boolean => {");
+    w.indent();
+    if !opts.is_json() {
+        w.line("const item_at = at + \"[\" + i + \"]\";");
+    }
+    w.line("try {");
+    w.indent();
+    w.line("switch (m) {");
+    w.indent();
+    for (k, f) in s.fields.iter().enumerate() {
+        w.line(&format!("case {k}: {{"));
+        w.indent();
+        w.line(&format!("const v = {};", conv_of(f, "a[i]", "item_at")));
+        let at = (!opts.is_json()).then_some("item_at");
+        emit_ts_validation(w, &f.constraints, "v", &f.name, opts.is_json(), at);
+        w.line("void v;");
+        w.line("break;");
+        w.dedent();
+        w.line("}");
+    }
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("} catch {");
+    w.line("  return false;");
+    w.line("}");
+    w.line("return true;");
+    w.dedent();
+    w.line("};");
+    let bounds: Vec<String> = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|(min, max)| match max {
+            Some(x) => format!("[{min}, {x}]"),
+            None => format!("[{min}, null]"),
+        })
+        .collect();
+    w.line(&format!(
+        "const [counts, stuck] = $match([{}], a.length, fit);",
+        bounds.join(", ")
+    ));
+    w.line("if (counts === null) {");
+    w.indent();
+    let need: u64 = cddlc_codegen::record_member_bounds(s)
+        .iter()
+        .map(|b| b.0)
+        .sum();
+    w.line("if (stuck >= a.length) {");
+    w.indent();
+    fail(w, "at", &format!("at least {need} items ({iname})"), "rec");
+    w.dedent();
+    w.line("}");
+    fail(
+        w,
+        "at + \"[\" + stuck + \"]\"",
+        &format!("an item a member of {iname} takes"),
+        "a[stuck]",
+    );
+    w.dedent();
+    w.line("}");
+    w.line("let i = 0;");
+    for (k, f) in s.fields.iter().enumerate() {
+        let prop = to_snake_case(&f.name);
+        let local = field_local(&prop);
+        let ty = ts_struct_field_type(f, opts);
+        let item_at = "at + \"[\" + i + \"]\"";
+        let conv = conv_of(f, "a[i]", item_at);
+        let at = (!opts.is_json()).then_some(item_at);
+        if f.occurrence.is_repeated() {
+            // Built here, so not `readonly` yet.
+            let mutable = match ty.strip_prefix("ReadonlyArray<") {
+                Some(rest) => format!("Array<{rest}"),
+                None => ty.trim_start_matches("readonly ").to_owned(),
+            };
+            w.line(&format!("const {local}: {mutable} = [];"));
+            w.line(&format!("for (let j = 0; j < counts[{k}]!; j++) {{"));
+            w.indent();
+            w.line(&format!("const x = {conv};"));
+            emit_ts_validation(w, &f.constraints, "x", &f.name, opts.is_json(), at);
+            w.line(&format!("{local}.push(x);"));
+            w.line("i++;");
+            w.dedent();
+            w.line("}");
+        } else if f.occurrence.is_required() {
+            w.line(&format!("const {local}: {ty} = {conv};"));
+            emit_ts_validation(w, &f.constraints, &local, &f.name, opts.is_json(), at);
+            w.line("i++;");
+        } else {
+            w.line(&format!("let {local}: {ty} | undefined;"));
+            w.line(&format!("if (counts[{k}] === 1) {{"));
+            w.indent();
+            w.line(&format!("{local} = {conv};"));
+            emit_ts_validation(w, &f.constraints, &local, &f.name, opts.is_json(), at);
+            w.line("i++;");
+            w.dedent();
+            w.line("}");
+        }
+    }
+    w.line("return {");
+    w.indent();
+    for f in &s.fields {
+        let prop = to_snake_case(&f.name);
+        let local = field_local(&prop);
+        if f.occurrence.is_required() || f.occurrence.is_repeated() {
+            w.line(&format!("{prop}: {local},"));
+        } else {
+            w.line(&format!(
+                "...({local} !== undefined ? {{ {prop}: {local} }} : {{}}),"
+            ));
+        }
+    }
+    w.dedent();
+    w.line("};");
+    w.dedent();
+    w.line("}");
+}
+
 fn emit_record_codec(
     w: &mut IndentWriter,
     s: &StructDef,
@@ -905,6 +1223,10 @@ fn emit_record_codec(
     dname: &str,
     opts: &CodegenOptions,
 ) {
+    if cddlc_codegen::record_backtracks(s) {
+        emit_record_codec_matched(w, s, iname, fname, dname, opts);
+        return;
+    }
     if let Some(ri) = cddlc_codegen::record_repeated(s) {
         emit_record_codec_repeated(w, s, ri, iname, fname, dname, opts);
         return;
