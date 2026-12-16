@@ -111,8 +111,17 @@ for schema in crates/backend-buildtest/schemas/*.cddl; do
         continue
     fi
     out="$work/$name"
-    "$cddlc" generate "$schema" -l "$lang" --interop --interop-langs "$lang" -o "$out" >/dev/null 2>"$work/generate.log" \
-        || { cat "$work/generate.log" >&2; failed+=("$name"); continue; }
+    if ! "$cddlc" generate "$schema" -l "$lang" --interop --interop-langs "$lang" -o "$out" >/dev/null 2>"$work/generate.log"; then
+        # A language whose backend doesn't hold the schema's shape yet says so
+        # (dgtlrift/cddlc#136): not a failure.
+        if grep -q "backend can't yet hold" "$work/generate.log"; then
+            echo "== $lang $name: skipped ($(grep -o "dgtlrift/cddlc#[0-9]*" "$work/generate.log" | head -1))"
+            continue
+        fi
+        cat "$work/generate.log" >&2
+        failed+=("$name")
+        continue
+    fi
     attempt=0
     while true; do
         if run_one "$name" "$out" >"$work/run.log" 2>&1; then

@@ -77,19 +77,25 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("recursive", include_str!("../schemas/recursive.cddl")),
     ("any", include_str!("../schemas/any.cddl")),
     ("rfc9165-9682", include_str!("../schemas/rfc9165_9682.cddl")),
+    ("several-keys", include_str!("../schemas/several_keys.cddl")),
 ];
 
 /// Reference schemas only some backends can generate yet: each with the
 /// backends that can (by file extension), and whether it's CBOR only.
 /// - A map's other entries with integer keys can't be JSON (JSON objects
 ///   have text keys; dgtlrift/cddlc#136, #181).
-const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[(
-    "other-keys",
-    &[
-        "rs", "h", "hpp", "cs", "py", "go", "java", "ts", "php", "lua", "dart", "swift",
-    ],
-    true,
-)];
+/// - A map with several members with computed keys, in CBOR, in the backends
+///   that hold one so far (dgtlrift/cddlc#136).
+const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[
+    (
+        "other-keys",
+        &[
+            "rs", "h", "hpp", "cs", "py", "go", "java", "ts", "php", "lua", "dart", "swift",
+        ],
+        true,
+    ),
+    ("several-keys", &["rs"], true),
+];
 
 /// Whether a reference schema is built with this backend and format.
 pub fn schema_applies(schema: &str, backend: &dyn Backend, opts: &CodegenOptions) -> bool {

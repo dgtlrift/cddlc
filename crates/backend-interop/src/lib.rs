@@ -445,6 +445,19 @@ fn write_struct_with(
         Some(r) if explicit || matches!(r.occurrence, Occurrence::OneOrMore { .. }) => 1,
         _ => 0,
     };
+    // With several members with computed keys, each gets its fewest entries
+    // (one, at least, in the explicit vector), with keys no member before it
+    // with room takes (dgtlrift/cddlc#136).
+    let routed = if s.more_rests.is_empty() {
+        Vec::new()
+    } else {
+        several_rest_entries(s, module, explicit)?
+    };
+    let extra = if s.more_rests.is_empty() {
+        extra
+    } else {
+        routed.len() as u64
+    };
     if record {
         // A repeated member's items go inline: as many as it needs
         // (dgtlrift/cddlc#134).
@@ -502,7 +515,15 @@ fn write_struct_with(
             None => write_sample(enc, &f.ty, module, explicit, opts, depth + 1)?,
         }
     }
-    if let (1, Some(r)) = (extra, &s.rest) {
+    for (key, r) in &routed {
+        match key {
+            RestKey::Int(n) if *n >= 0 => enc.u64(*n as u64).ok()?,
+            RestKey::Int(n) => enc.i64(*n).ok()?,
+            RestKey::Text(t) => enc.str(t).ok()?,
+        };
+        write_sample(enc, &r.val_ty, module, explicit, opts, depth + 1)?;
+    }
+    if let (1, Some(r), true) = (extra, &s.rest, s.more_rests.is_empty()) {
         // A key no member has: 1000 when the key can be an integer (`* int`,
         // `* label` with `label = int / tstr`; dgtlrift/cddlc#136), else text.
         if rest_key_takes_int(&r.key_ty, module, 0) {
@@ -513,6 +534,99 @@ fn write_struct_with(
         write_sample(enc, &r.val_ty, module, explicit, opts, depth + 1)?;
     }
     Some(field_values)
+}
+
+/// A key of a map's other entries.
+enum RestKey {
+    Int(i64),
+    Text(String),
+}
+
+/// The other entries of a map with several members with computed keys
+/// (dgtlrift/cddlc#136): each member's fewest entries, one at least when
+/// `explicit`, each with a key of its key type that no member before it
+/// with room takes. `None` when a member that needs entries can't get them.
+fn several_rest_entries<'s>(
+    s: &'s StructDef,
+    module: &IrModule,
+    explicit: bool,
+) -> Option<Vec<(RestKey, &'s cddlc_ir::MapRest)>> {
+    let rests: Vec<&cddlc_ir::MapRest> = s.rest.iter().chain(&s.more_rests).collect();
+    let mut counts = vec![0u64; rests.len()];
+    let mut out = Vec::new();
+    for (i, r) in rests.iter().enumerate() {
+        let (min, max) = cddlc_ir::member_bounds(&r.occurrence);
+        let want = if explicit { min.max(1) } else { min }.min(max.unwrap_or(u64::MAX));
+        for k in 0..want {
+            let n = (i as i64) * 100 + k as i64;
+            let key = [
+                RestKey::Int(1000 + n),
+                RestKey::Int(-1000 - n),
+                RestKey::Text(format!("other-key-{n}")),
+            ]
+            .into_iter()
+            .find(|key| {
+                key_matches(&r.key_ty, key, module, true, 0)
+                    && rests[..i].iter().enumerate().all(|(j, e)| {
+                        let full = cddlc_ir::member_bounds(&e.occurrence)
+                            .1
+                            .is_some_and(|m| counts[j] >= m);
+                        full || !key_matches(&e.key_ty, key, module, false, 0)
+                    })
+            });
+            match key {
+                Some(key) => {
+                    counts[i] += 1;
+                    out.push((key, *r));
+                }
+                None if k < min => return None,
+                None => break,
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether a key is of a type. A constraint it can't check makes it match
+/// when not `strict` (so a key isn't thought free of a member that may take
+/// it), and not otherwise.
+fn key_matches(ty: &TypeRef, key: &RestKey, module: &IrModule, strict: bool, depth: usize) -> bool {
+    if depth > 8 {
+        return !strict;
+    }
+    let constrained = |cs: &[Constraint]| {
+        cs.iter().all(|c| match (c, key) {
+            (Constraint::ValueRangeInt { min, max, .. }, RestKey::Int(n)) => {
+                min.is_none_or(|lo| *n >= lo) && max.is_none_or(|hi| *n <= hi)
+            }
+            (Constraint::ValueRangeUint { min, max, .. }, RestKey::Int(n)) => {
+                *n >= 0
+                    && min.is_none_or(|lo| *n as u64 >= lo)
+                    && max.is_none_or(|hi| *n as u64 <= hi)
+            }
+            (Constraint::Eq(LiteralValue::Int(v)), RestKey::Int(n)) => v == n,
+            (Constraint::Eq(LiteralValue::Uint(v)), RestKey::Int(n)) => *n >= 0 && *v == *n as u64,
+            (Constraint::Eq(LiteralValue::Text(v)), RestKey::Text(t)) => v == t,
+            (Constraint::Eq(_), _) => false,
+            _ => !strict,
+        })
+    };
+    match ty {
+        TypeRef::Primitive(Primitive::Uint) => matches!(key, RestKey::Int(n) if *n >= 0),
+        TypeRef::Primitive(Primitive::Int) => matches!(key, RestKey::Int(_)),
+        TypeRef::Primitive(Primitive::Tstr) => matches!(key, RestKey::Text(_)),
+        TypeRef::Primitive(_) => false,
+        TypeRef::Named(n) => match module.get(n) {
+            Some(TypeDef::Alias(a)) => {
+                constrained(&a.constraints) && key_matches(&a.ty, key, module, strict, depth + 1)
+            }
+            Some(TypeDef::Enum(e)) => e.variants.iter().any(|v| {
+                constrained(&v.constraints) && key_matches(&v.ty, key, module, strict, depth + 1)
+            }),
+            _ => !strict,
+        },
+        _ => !strict,
+    }
 }
 
 /// Whether a map's other entries' key type has an integer alternative that
@@ -992,9 +1106,13 @@ fn valid_alias_val(constraints: &[Constraint], ty: &TypeRef) -> FieldVal {
                     _ => {}
                 }
             }
-            Constraint::ValueRangeInt { min, .. } => {
+            Constraint::ValueRangeInt { min, max, .. } => {
                 if let Some(lo) = min {
                     return FieldVal::Int(*lo);
+                }
+                // `nint`: the nearest to zero it allows.
+                if let Some(hi) = max.filter(|hi| *hi < 0) {
+                    return FieldVal::Int(hi);
                 }
             }
             Constraint::ValueRangeUint { min, .. } => {

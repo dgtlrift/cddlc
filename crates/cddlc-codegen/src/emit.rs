@@ -668,6 +668,13 @@ pub fn repeat_bounds(occ: &cddlc_ir::Occurrence) -> (u64, Option<u64>) {
 /// repeated member needs items (`+ step: tstr`), as the encoder refuses it.
 pub fn default_is_encodable(s: &cddlc_ir::StructDef) -> bool {
     s.fields.iter().all(|f| repeat_bounds(&f.occurrence).0 == 0)
+        // With several members with computed keys, each must have its fewest
+        // entries, and a default has none (dgtlrift/cddlc#136).
+        && (s.more_rests.is_empty()
+            || s.rest
+                .iter()
+                .chain(&s.more_rests)
+                .all(|r| cddlc_ir::member_bounds(&r.occurrence).0 == 0))
 }
 
 /// A map member's key in JSON: its text, or an integer key as decimal text
