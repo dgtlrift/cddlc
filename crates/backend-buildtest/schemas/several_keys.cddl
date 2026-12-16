@@ -1,0 +1,18 @@
+; Maps with several members with computed keys (dgtlrift/cddlc#136): an entry
+; no named member takes goes to the first of them, in schema order, whose key
+; type it matches and that has room for it.
+
+; RFC 9581's etime-framework: exactly one base time (the first uint key), then
+; elective (negative or text keys) and critical (the other uint keys) entries.
+etime-framework = {
+  uint => any
+  * (nint/text) => any
+  * uint => any
+}
+
+; Named members beside members whose keys don't overlap.
+problem = {
+  ? title: tstr
+  * nint => tstr
+  + uint => uint
+}
