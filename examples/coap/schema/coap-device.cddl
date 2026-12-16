@@ -44,3 +44,36 @@ device-stats = {
   posts: uint,   ; POSTs to /3303/0 that were processed
   puts: uint,    ; PUTs to /config that were processed
 }
+
+; The S3 pipeline (examples/coap/s3, #384). A gateway stores each request it
+; takes as a pipeline-request object; a consumer answers with a reading-ack
+; object; the gateway returns the ack to the CoAP client that asked.
+
+pipeline-request = {
+  id: tstr,                       ; correlation ID, also the object's name
+  gateway: tstr,                  ; the gateway instance holding the exchange
+  path: tstr,                     ; the CoAP resource the request came to
+  received: uint,                 ; when the gateway took it, ms since the epoch
+  reply: "separate" / "observe",  ; how the client gets the answer
+  readings: senml-pack,
+}
+
+; The consumer's application answer to a pipeline-request.
+reading-ack = {
+  id: tstr,                       ; the request's correlation ID
+  consumer: tstr,                 ; the consumer instance that answered
+  processed: uint,                ; when it answered, ms since the epoch
+  accepted: uint,                 ; records with a numeric value
+  ? min: float,
+  ? max: float,
+  ? mean: float,
+  ? alert: bool,                  ; some value was over the alert threshold
+}
+
+; GET /results/<id> on a gateway (observable): pending until the ack arrives.
+job-status = {
+  id: tstr,
+  state: "pending" / "done" / "failed",
+  ? ack: reading-ack,
+  ? diagnostic: tstr,
+}

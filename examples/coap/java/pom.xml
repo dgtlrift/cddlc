@@ -21,6 +21,10 @@
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <californium.version>3.14.0</californium.version>
+    <!-- The S3 pipeline (s3/README.md): the AWS SDK's S3 client, so the same
+         code runs against Ceph RGW, versitygw or AWS S3. -->
+    <awssdk.version>2.59.0</awssdk.version>
+    <jackson.version>2.22.4</jackson.version>
     <!-- The cddlc to run: on PATH by default. -->
     <cddlc>cddlc</cddlc>
     <cddlc.out>${project.build.directory}/generated-sources/cddlc</cddlc.out>
@@ -50,6 +54,34 @@
       <groupId>org.eclipse.californium</groupId>
       <artifactId>cf-oscore</artifactId>
       <version>${californium.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>s3</artifactId>
+      <version>${awssdk.version}</version>
+      <exclusions>
+        <!-- The JDK's HttpURLConnection client is enough; keep the jar small. -->
+        <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>netty-nio-client</artifactId></exclusion>
+        <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>apache-client</artifactId></exclusion>
+        <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>apache5-client</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>url-connection-client</artifactId>
+      <version>${awssdk.version}</version>
+    </dependency>
+    <!-- S3 event notifications are JSON (Ceph RGW, versitygw, AWS). -->
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>${jackson.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>6.1.3</version>
+      <scope>test</scope>
     </dependency>
     <dependency>
       <groupId>org.slf4j</groupId>
@@ -117,6 +149,11 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
         <version>3.13.0</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.6.1</version>
       </plugin>
       <!-- 3. One runnable jar: java -jar target/coap-device.jar. -->
       <plugin>

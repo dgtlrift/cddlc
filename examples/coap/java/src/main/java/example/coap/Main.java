@@ -25,6 +25,16 @@ public final class Main {
               coap-device transports
               coap-device capabilities
 
+            The S3 pipeline (s3/README.md; the store's credentials in AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY):
+              coap-device s3-gateway  --s3 URL [--host H] [--port P] [--transports LIST] [--pki DIR] [--name NAME]
+                                      [--events-port P] [--timeout-ms N] [--keep] [--create-buckets] [S3 OPTIONS]
+              coap-device s3-consumer --s3 URL [--host H] [--name NAME] [--events-port P] [--threads N]
+                                      [--alert-above X] [--keep] [S3 OPTIONS]
+              coap-device s3-relay    [--host H] [--events-port P] --route BUCKET[/PREFIX]=URL ...
+              coap-device s3-load     --uri URI [--pki DIR] [--clients N] [--seconds S] [--modes separate,observe]
+                                      [--max-errors PCT]
+              S3 OPTIONS: [--region R] [--requests-bucket B] [--responses-bucket B]
+
             LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
             (default: all)..
             URI schemes: coap (UDP), coap+tcp, coap+sctp, coaps (DTLS), coaps+tcp (TLS), coaps+sctp,
@@ -51,6 +61,10 @@ public final class Main {
             case "load" -> load(a);
             case "transports" -> transports();
             case "capabilities" -> capabilities();
+            case "s3-gateway" -> s3Gateway(a);
+            case "s3-consumer" -> s3Consumer(a);
+            case "s3-relay" -> s3Relay(a);
+            case "s3-load" -> s3Load(a);
             default -> usage("unknown command '" + a.command + "'");
         };
     }
@@ -208,6 +222,94 @@ public final class Main {
         return ok ? 0 : 1;
     }
 
+    /**
+     * The pipeline's gateway: {@code LISTEN <uri>} per transport, then
+     * {@code EVENTS <port>} (where the store's notifications go), then
+     * {@code READY}; serves until stdin closes or the process is stopped.
+     */
+    private static int s3Gateway(Args a) throws Exception {
+        if (a.s3 == null) return usage("s3-gateway needs --s3 URL");
+        try (example.coap.s3.Store store = new example.coap.s3.Store(a.s3, a.region)) {
+            if (a.createBuckets) {
+                store.ensureBucket(a.requestsBucket);
+                store.ensureBucket(a.responsesBucket);
+            }
+            List<Transport> serve = new ArrayList<>();
+            for (Transport t : a.transportsOr("udp")) {
+                String skip = skipReason(t, a.pki());
+                if (skip != null) System.out.println("SKIP " + t.id + ": " + skip);
+                else serve.add(t);
+            }
+            try (S3Gateway g = new S3Gateway(a.name, a.host, a.port, serve, a.pki(), store, a.requestsBucket,
+                    a.responsesBucket, a.eventsPort, a.timeoutMillis, a.keep)) {
+                for (String u : g.uris()) System.out.println("LISTEN " + u);
+                System.out.println("EVENTS " + g.eventsPort());
+                awaitStop(a);
+            }
+        }
+        return 0;
+    }
+
+    /** The pipeline's consumer: {@code EVENTS <port>}, {@code READY}, then serves. */
+    private static int s3Consumer(Args a) throws Exception {
+        if (a.s3 == null) return usage("s3-consumer needs --s3 URL");
+        try (example.coap.s3.Store store = new example.coap.s3.Store(a.s3, a.region);
+             S3Consumer c = new S3Consumer(a.name, store, a.requestsBucket, a.responsesBucket, a.host, a.eventsPort,
+                     a.threads, a.alertAbove, a.keep)) {
+            System.out.println("EVENTS " + c.eventsPort());
+            awaitStop(a);
+        }
+        return 0;
+    }
+
+    /** Routes a single-webhook store's notifications (versitygw) as Ceph's topics would. */
+    private static int s3Relay(Args a) throws Exception {
+        if (a.routes.isEmpty()) return usage("s3-relay needs --route BUCKET[/PREFIX]=URL");
+        List<example.coap.s3.Relay.Route> routes = new ArrayList<>();
+        for (String r : a.routes) routes.add(example.coap.s3.Relay.Route.parse(r));
+        try (example.coap.s3.Relay relay = new example.coap.s3.Relay(a.host, a.eventsPort, routes)) {
+            for (String d : relay.describe()) System.out.println("ROUTE " + d);
+            System.out.println("EVENTS " + relay.port());
+            awaitStop(a);
+        }
+        return 0;
+    }
+
+    /** The {@code /s3} phases against the gateway at --uri: a LOAD line per mode. */
+    private static int s3Load(Args a) throws Exception {
+        if (a.uri == null) return usage("s3-load needs --uri");
+        S3Load load = new S3Load(a.uri, a.pki(), a.clients, a.seconds, a.timeoutMillis);
+        boolean ok = true;
+        for (String mode : a.modes.split(",")) {
+            mode = mode.trim();
+            if (!S3Load.MODES.contains(mode)) return usage("unknown mode '" + mode + "' " + S3Load.MODES);
+            LoadTest.Result r = load.run(mode, a.maxErrors / 100);
+            System.out.println(r.line() + " result=" + (r.pass() ? "PASS" : "FAIL"));
+            System.out.flush();
+            ok &= r.pass();
+        }
+        return ok ? 0 : 1;
+    }
+
+    /** Prints READY, then waits for stdin to close (unless --detach) or the process to be stopped. */
+    private static void awaitStop(Args a) throws InterruptedException {
+        System.out.println("READY");
+        System.out.flush();
+        CountDownLatch stop = new CountDownLatch(1);
+        Runtime.getRuntime().addShutdownHook(new Thread(stop::countDown));
+        Thread stdin = new Thread(() -> {
+            try {
+                while (System.in.read() >= 0) { /* until EOF */ }
+            } catch (Exception ignored) {
+                // closed
+            }
+            stop.countDown();
+        });
+        stdin.setDaemon(true);
+        if (!a.detach) stdin.start();
+        stop.await();
+    }
+
     /** Its own server, on free ports, and its own client, over each transport. */
     private static int loopback(Args a) throws Exception {
         Pki pki = a.pki();
@@ -246,6 +348,20 @@ public final class Main {
         String features = String.join(",", LoadTest.FEATURES);
         String mcast;
         String mcastIf;
+        // The S3 pipeline.
+        URI s3;
+        String region = "us-east-1";
+        String requestsBucket = "coap-requests";
+        String responsesBucket = "coap-responses";
+        String name = defaultName();
+        int eventsPort = 8080;
+        int threads = 16;
+        double alertAbove = 30.0;
+        boolean keep;
+        boolean createBuckets;
+        String modes = String.join(",", S3Load.MODES);
+        final List<String> routes = new ArrayList<>();
+        private boolean transportsGiven;
         final List<String> rest = new ArrayList<>();
         private Pki pki;
         private boolean pkiLoaded;
@@ -257,7 +373,10 @@ public final class Main {
                 switch (s) {
                     case "--host" -> host = argv[++i];
                     case "--port" -> port = Integer.parseInt(argv[++i]);
-                    case "--transports" -> transports = argv[++i];
+                    case "--transports" -> {
+                        transports = argv[++i];
+                        transportsGiven = true;
+                    }
                     case "--pki" -> pkiDir = Path.of(argv[++i]);
                     case "--node" -> node = argv[++i];
                     case "--uri" -> uri = URI.create(argv[++i]);
@@ -272,6 +391,18 @@ public final class Main {
                     case "--features" -> features = argv[++i];
                     case "--mcast" -> mcast = argv[++i];
                     case "--mcast-if" -> mcastIf = argv[++i];
+                    case "--s3" -> s3 = URI.create(argv[++i]);
+                    case "--region" -> region = argv[++i];
+                    case "--requests-bucket" -> requestsBucket = argv[++i];
+                    case "--responses-bucket" -> responsesBucket = argv[++i];
+                    case "--name" -> name = argv[++i];
+                    case "--events-port" -> eventsPort = Integer.parseInt(argv[++i]);
+                    case "--threads" -> threads = Integer.parseInt(argv[++i]);
+                    case "--alert-above" -> alertAbove = Double.parseDouble(argv[++i]);
+                    case "--keep" -> keep = true;
+                    case "--create-buckets" -> createBuckets = true;
+                    case "--modes" -> modes = argv[++i];
+                    case "--route" -> routes.add(argv[++i]);
                     default -> {
                         if (command == null) command = s;
                         else rest.add(s);
@@ -286,6 +417,18 @@ public final class Main {
                 if (!id.isBlank()) out.add(Transport.byId(id.trim()));
             }
             return out;
+        }
+
+        /** --transports if given, else {@code fallback}. */
+        List<Transport> transportsOr(String fallback) {
+            if (!transportsGiven) transports = fallback;
+            return transports();
+        }
+
+        /** A pod's name (a StatefulSet's gateway-0) where there is one. */
+        private static String defaultName() {
+            String h = System.getenv("HOSTNAME");
+            return h == null || h.isBlank() ? "local" : h;
         }
 
         Pki pki() throws Exception {
