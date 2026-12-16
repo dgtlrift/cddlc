@@ -40,6 +40,7 @@ impl Backend for GoBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Go", true)?;
+        cddlc_codegen::check_several_rests(module, "Go", false)?;
         // Members and variants held through a pointer (dgtlrift/cddlc#221).
         POINTERS.with(|p| *p.borrow_mut() = pointer_items(module));
         let name = module.name.as_str();

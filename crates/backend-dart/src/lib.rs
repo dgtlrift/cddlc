@@ -33,6 +33,7 @@ impl Backend for DartBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Dart", true)?;
+        cddlc_codegen::check_several_rests(module, "Dart", false)?;
         // A rule whose class would hide a type the generated code uses
         // (`list` → `List`) is `<module>-<rule>` (dgtlrift/cddlc#222).
         let renamed =

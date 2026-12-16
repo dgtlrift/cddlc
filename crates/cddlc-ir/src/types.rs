@@ -148,6 +148,11 @@ pub struct StructDef {
     /// The entries a map has besides its named members, when it has a member
     /// with a computed key (`{ a: uint, * tstr => any }`).
     pub rest: Option<MapRest>,
+    /// The map's other members with a computed key, after `rest`, in schema
+    /// order (`{ * nint => any, * uint => any }`; dgtlrift/cddlc#136). An
+    /// entry no named member takes goes to the first of `rest` and these
+    /// whose key type it matches and that has room for it.
+    pub more_rests: Vec<MapRest>,
     pub tagged: Option<CborTag>,
     /// Emit map keys in sorted order on encode (dCBOR / deterministic mode).
     pub dcbor: bool,

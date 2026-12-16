@@ -142,7 +142,7 @@ impl<'m> LowerCtx<'m> {
         // dgtlrift/cddlc#136); checked once every alias is lowered.
         for def in self.output.values() {
             if let TypeDef::Struct(st) = def {
-                if let Some(rest) = &st.rest {
+                for rest in st.rest.iter().chain(&st.more_rests) {
                     if !self.is_scalar_key(&rest.key_ty, 0) {
                         return Err(IrError::Unsupported {
                             rule: st.name.to_string(),
@@ -227,22 +227,39 @@ impl<'m> LowerCtx<'m> {
         }
         // A key that's an alias of `tstr` is `tstr`: backends hold text keys
         // as text whatever the key's name.
-        let text_keyed: Vec<SmolStr> = self
+        // Each map's computed members, by position (`rest` first), whose key
+        // is a named alias of `tstr`.
+        let text_keyed: Vec<(SmolStr, Vec<usize>)> = self
             .output
             .iter()
             .filter_map(|(name, def)| match def {
-                TypeDef::Struct(st) => st
-                    .rest
-                    .as_ref()
-                    .filter(|r| matches!(r.key_ty, TypeRef::Named(_)) && self.is_tstr(&r.key_ty, 0))
-                    .map(|_| name.clone()),
+                TypeDef::Struct(st) => {
+                    let at: Vec<usize> = st
+                        .rest
+                        .iter()
+                        .chain(&st.more_rests)
+                        .enumerate()
+                        .filter(|(_, r)| {
+                            matches!(r.key_ty, TypeRef::Named(_)) && self.is_tstr(&r.key_ty, 0)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    (!at.is_empty()).then(|| (name.clone(), at))
+                }
                 _ => None,
             })
             .collect();
-        for name in text_keyed {
+        for (name, at) in text_keyed {
             if let Some(TypeDef::Struct(st)) = self.output.get_mut(&name) {
-                if let Some(r) = st.rest.as_mut() {
-                    r.key_ty = TypeRef::Primitive(Primitive::Tstr);
+                for (i, r) in st
+                    .rest
+                    .iter_mut()
+                    .chain(st.more_rests.iter_mut())
+                    .enumerate()
+                {
+                    if at.contains(&i) {
+                        r.key_ty = TypeRef::Primitive(Primitive::Tstr);
+                    }
                 }
             }
         }
@@ -638,7 +655,14 @@ impl<'m> LowerCtx<'m> {
             Type2::Typename { name, .. } => {
                 let n = name.node.as_str();
                 let tr = self.resolve_typeref(n, rule_name)?;
-                Ok((pascal_case(n).into(), tr, vec![]))
+                // `nint` is a negative integer, as an alternative too
+                // (dgtlrift/cddlc#136).
+                let constraints = if n == "nint" {
+                    major_type(1, None).1
+                } else {
+                    vec![]
+                };
+                Ok((pascal_case(n).into(), tr, constraints))
             }
             // An inline array or map (`null / [a, b]`, `{ + text => text } / null`)
             // is a type of its own, `<rule>-alt<i>`, as a member's is
@@ -713,7 +737,7 @@ impl<'m> LowerCtx<'m> {
         // A member with a computed key holds the map's other entries
         // (`{ a: uint, * tstr => any }`, dgtlrift/cddlc#82).
         let mut fields = Vec::new();
-        let mut computed = None;
+        let mut computed = Vec::new();
         for orig in choices.iter().flat_map(|gc| gc.entries.iter()) {
             let e = &self.literal_key(orig);
             match &e.node.kind {
@@ -723,14 +747,7 @@ impl<'m> LowerCtx<'m> {
                     let cddlc_parser::MemberKey::Type(key_ty) = &key.node else {
                         unreachable!()
                     };
-                    if computed.is_some() {
-                        return Err(IrError::Unsupported {
-                            rule: name.into(),
-                            reason: "a map with more than one member with a computed key".into(),
-                        });
-                    }
-                    computed =
-                        Some(self.lower_computed_entry(name, e, key_ty, &value.node, meta)?);
+                    computed.push(self.lower_computed_entry(name, e, key_ty, &value.node, meta)?);
                 }
                 // The entry as written: lower_member_entry resolves its key
                 // itself, and names an integer label after its rule.
@@ -774,26 +791,45 @@ impl<'m> LowerCtx<'m> {
             });
             f.occurrence = occ;
         }
-        let rest = computed.map(|(key_ty, val_ty, occurrence)| {
-            let taken = |n: &str| fields.iter().any(|f: &FieldDef| f.name == n);
-            let name = if taken("extra") {
-                "extra_entries"
-            } else {
-                "extra"
-            };
-            MapRest {
-                name: name.into(),
-                key_ty,
-                val_ty,
-                occurrence,
-            }
-        });
+        // Each member with a computed key holds the entries that go to it:
+        // `extra`, then `extra_2`, `extra_3`, ... (`extra_entries`, ... when a
+        // named member is already called `extra`; dgtlrift/cddlc#136).
+        let taken = |n: &str| fields.iter().any(|f: &FieldDef| f.name == n);
+        let base = if taken("extra") {
+            "extra_entries"
+        } else {
+            "extra"
+        };
+        let mut rests = computed
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key_ty, val_ty, occurrence))| {
+                let mut n = if i == 0 {
+                    base.to_string()
+                } else {
+                    format!("{base}_{}", i + 1)
+                };
+                while taken(&n) {
+                    n.push('_');
+                }
+                MapRest {
+                    name: n.into(),
+                    key_ty,
+                    val_ty,
+                    occurrence,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        let rest = rests.next();
+        let more_rests: Vec<MapRest> = rests.collect();
 
         Ok(TypeDef::Struct(StructDef {
             name: name.into(),
             fields,
             encoding: StructEncoding::Map,
             rest,
+            more_rests,
             tagged: meta.tag,
             dcbor: false,
             doc: meta.doc.clone(),
@@ -2073,6 +2109,7 @@ impl<'m> LowerCtx<'m> {
                     fields: fields?,
                     encoding: StructEncoding::Map,
                     rest: None,
+                    more_rests: Vec::new(),
                     tagged: meta.tag,
                     dcbor: false,
                     doc: meta.doc.clone(),
@@ -2452,6 +2489,7 @@ impl<'m> LowerCtx<'m> {
                         fields: new_fields,
                         encoding: StructEncoding::Map,
                         rest: None,
+                        more_rests: Vec::new(),
                         tagged: None,
                         dcbor: false,
                         doc: None,
@@ -3037,7 +3075,7 @@ fn collect_deps(def: &TypeDef) -> Vec<SmolStr> {
             for f in &s.fields {
                 collect_typeref_deps(&f.ty, &mut deps);
             }
-            if let Some(r) = &s.rest {
+            for r in s.rest.iter().chain(&s.more_rests) {
                 collect_typeref_deps(&r.key_ty, &mut deps);
                 collect_typeref_deps(&r.val_ty, &mut deps);
             }
@@ -3207,6 +3245,20 @@ impl LowerCtx<'_> {
                 [gc] => match gc.entries.as_slice() {
                     [e] if e.node.occurrence.is_none() => match &e.node.kind {
                         MemberKind::Type(t) => self.const_value(&t.node, depth + 1),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            // A choice from a group of one member (`&(type: 0)`, RFC 9290's
+            // tunnel-7807) is that member's value.
+            Type2::EnumGroup(g) => match strip_parens(&g.node).choices.as_slice() {
+                [gc] => match gc.entries.as_slice() {
+                    [e] if e.node.occurrence.is_none() => match &e.node.kind {
+                        MemberKind::KeyValue { value, .. } => {
+                            self.const_value(&value.node, depth + 1)
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -3563,6 +3615,20 @@ fn key_rule_name(me: &cddlc_parser::MemberEntry) -> Option<SmolStr> {
         Type2::Typename { name, args } if args.is_empty() && t1.node.ops.is_empty() => {
             Some(name.node.as_str().into())
         }
+        // `&(type: 0)`: named after its one member.
+        Type2::EnumGroup(g) if t1.node.ops.is_empty() => match g.node.choices.as_slice() {
+            [gc] => match gc.entries.as_slice() {
+                [e] => match &e.node.kind {
+                    MemberKind::KeyValue { key, .. } => match &key.node {
+                        cddlc_parser::MemberKey::Bareword(id) => Some(id.0.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
         _ => None,
     }
 }

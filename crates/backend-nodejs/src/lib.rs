@@ -130,6 +130,7 @@ impl Backend for NodeJsBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Node", true)?;
+        cddlc_codegen::check_several_rests(module, "Node", false)?;
         REST_NON_TEXT.with(|set| {
             *set.borrow_mut() = module
                 .types

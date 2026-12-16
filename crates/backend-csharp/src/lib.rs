@@ -32,6 +32,7 @@ impl Backend for CSharpBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "C#", true)?;
+        cddlc_codegen::check_several_rests(module, "C#", false)?;
         // A rule whose class would clash with a member of its JSON converter
         // (`write` → `Write`) is `<module>-<rule>` (dgtlrift/cddlc#191).
         let renamed =

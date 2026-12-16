@@ -49,6 +49,7 @@ impl Backend for SwiftBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Swift", true)?;
+        cddlc_codegen::check_several_rests(module, "Swift", false)?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let target = swift_module(name, opts.namespace.as_deref());

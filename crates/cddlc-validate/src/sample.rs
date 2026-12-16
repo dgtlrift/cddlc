@@ -108,6 +108,7 @@ fn def_height(def: &TypeDef, h: &HashMap<String, usize>) -> usize {
             let rest = s
                 .rest
                 .iter()
+                .chain(&s.more_rests)
                 .filter(|m| min_count(&m.occurrence) > 0)
                 .map(|m| r(&m.key_ty, &[]).max(r(&m.val_ty, &[])));
             fields.chain(rest).max().unwrap_or(0)
@@ -331,7 +332,8 @@ impl Sampler<'_> {
                 }
                 // The other entries a map must have (`+ tstr => uint`), under keys
                 // its named members don't use.
-                if let Some(rest) = &s.rest {
+                // Each member with a computed key's (dgtlrift/cddlc#136).
+                for rest in s.rest.iter().chain(&s.more_rests) {
                     let n = if self.random() && !self.small(depth) {
                         self.count(&rest.occurrence, depth)
                     } else {

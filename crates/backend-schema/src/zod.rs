@@ -444,6 +444,18 @@ fn map_schema(cx: &Cx, s: &StructDef) -> String {
     }
     let obj = format!("z.object({{ {} }})", members.join(", "));
     match &s.rest {
+        // Several members with computed keys: a value of any of theirs
+        // (dgtlrift/cddlc#136).
+        Some(_) if !s.more_rests.is_empty() => format!(
+            "{obj}.catchall({})",
+            union(
+                s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .map(|r| type_schema(cx, &r.val_ty))
+                    .collect()
+            )
+        ),
         Some(r) => format!("{obj}.catchall({})", type_schema(cx, &r.val_ty)),
         None => format!("{obj}.strict()"),
     }

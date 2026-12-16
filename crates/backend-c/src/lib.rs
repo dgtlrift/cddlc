@@ -31,6 +31,7 @@ impl Backend for CBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "C", true)?;
+        cddlc_codegen::check_several_rests(module, "C", false)?;
         DCBOR.with(|d| d.set(opts.dcbor));
         if let Some(msg) = unsupported_recursion(module) {
             return Err(CodegenError::new(msg));

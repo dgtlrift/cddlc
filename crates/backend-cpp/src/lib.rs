@@ -31,6 +31,7 @@ impl Backend for CppBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "C++", true)?;
+        cddlc_codegen::check_several_rests(module, "C++", false)?;
         // A rule named like a runtime type (`ErrorCode`) is `<module>-<rule>`.
         let renamed =
             cddlc_codegen::rename_types(module, &cddlc_codegen::cpp_reserved_renames(module));

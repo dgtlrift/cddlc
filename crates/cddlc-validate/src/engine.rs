@@ -136,9 +136,7 @@ impl<'m> Ctx<'m> {
             TypeDef::Struct(s) => {
                 if let Some(payload) = self.unwrap_tag(s.tagged, value, path) {
                     match s.encoding {
-                        StructEncoding::Map => {
-                            self.check_struct(&s.fields, s.rest.as_ref(), &s.name, payload, path)
-                        }
+                        StructEncoding::Map => self.check_struct(s, payload, path),
                         StructEncoding::Array => {
                             self.check_record(&s.fields, &s.name, payload, path)
                         }
@@ -174,14 +172,8 @@ impl<'m> Ctx<'m> {
         self.depth -= 1;
     }
 
-    fn check_struct(
-        &mut self,
-        fields: &[FieldDef],
-        rest: Option<&cddlc_ir::MapRest>,
-        name: &str,
-        value: &Value,
-        path: &mut Vec<PathSeg>,
-    ) {
+    fn check_struct(&mut self, s: &cddlc_ir::StructDef, value: &Value, path: &mut Vec<PathSeg>) {
+        let (fields, rest, name) = (&s.fields[..], s.rest.as_ref(), s.name.as_str());
         let Value::Map(entries) = value else {
             self.err(
                 path,
@@ -224,6 +216,10 @@ impl<'m> Ctx<'m> {
             }
             return;
         };
+        if !s.more_rests.is_empty() {
+            self.check_routed(s, &others, path);
+            return;
+        }
         check_cardinality(&rest.occurrence, others.len(), name, self, path);
         for (k, v) in others {
             path.push(PathSeg::Key(key_label(k)));
@@ -236,6 +232,55 @@ impl<'m> Ctx<'m> {
                 self.check_typeref(&rest.val_ty, v, path);
             }
             path.pop();
+        }
+    }
+
+    /// A map's other entries when it has several members with computed keys
+    /// (dgtlrift/cddlc#136): in the order they come, each goes to the first
+    /// of them, in schema order, whose key type it matches and that has room
+    /// for it; then each member must have its fewest entries.
+    fn check_routed(
+        &mut self,
+        s: &cddlc_ir::StructDef,
+        others: &[&(Value, Value)],
+        path: &mut Vec<PathSeg>,
+    ) {
+        let rests: Vec<&cddlc_ir::MapRest> = s.rest.iter().chain(&s.more_rests).collect();
+        let mut counts = vec![0u64; rests.len()];
+        for (k, v) in others.iter().map(|e| (&e.0, &e.1)) {
+            path.push(PathSeg::Key(key_label(k)));
+            let to = rests.iter().enumerate().position(|(i, r)| {
+                let (_, max) = cddlc_ir::member_bounds(&r.occurrence);
+                max.is_none_or(|m| counts[i] < m) && self.try_check(&r.key_ty, k, path).is_empty()
+            });
+            match to {
+                Some(i) => {
+                    counts[i] += 1;
+                    self.check_typeref(&rests[i].val_ty, v, path);
+                }
+                None => self.err(
+                    path,
+                    format!(
+                        "unknown field {}: no member with a computed key takes it",
+                        describe_key(k)
+                    ),
+                ),
+            }
+            path.pop();
+        }
+        for (r, n) in rests.iter().zip(counts) {
+            let (min, _) = cddlc_ir::member_bounds(&r.occurrence);
+            if n < min {
+                self.err(
+                    path,
+                    format!(
+                        "'{}' of '{}' needs at least {min} entr{}, found {n}",
+                        r.name,
+                        s.name,
+                        if min == 1 { "y" } else { "ies" }
+                    ),
+                );
+            }
         }
     }
 

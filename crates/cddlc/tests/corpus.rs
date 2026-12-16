@@ -35,7 +35,6 @@ struct Case {
 }
 
 const MAP_GROUP: &str = "a repeated group in a map";
-const COMPUTED_KEYS: &str = "a map with more than one member with a computed key";
 
 const CASES: &[Case] = &[
     // Its keys are rules that are literals (`iodef-version => text` with
@@ -112,9 +111,10 @@ const CASES: &[Case] = &[
         files: &["rfc/rfc9277.cddl"],
         expect: Expect::Ok,
     },
+    // `&(type: 0) => ~uri` is the literal key 0 (dgtlrift/cddlc#136).
     Case {
         files: &["rfc/rfc9290.cddl"],
-        expect: Expect::Fails(COMPUTED_KEYS, 136),
+        expect: Expect::Ok,
     },
     Case {
         files: &["rfc/rfc9321.cddl"],
@@ -161,8 +161,10 @@ const CASES: &[Case] = &[
         expect: Expect::Fails(MAP_GROUP, 135),
     },
     Case {
+        // `etime-framework`'s several computed keys lower (dgtlrift/cddlc#136);
+        // `etime-detailed` repeats a group socket in a map.
         files: &["rfc/rfc9581.cddl"],
-        expect: Expect::Fails(COMPUTED_KEYS, 136),
+        expect: Expect::Fails(MAP_GROUP, 135),
     },
     Case {
         files: &["rfc/rfc9594-error-handling.cddl"],
