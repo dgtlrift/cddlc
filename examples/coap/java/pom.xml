@@ -25,6 +25,9 @@
          code runs against Ceph RGW, versitygw or AWS S3. -->
     <awssdk.version>2.59.0</awssdk.version>
     <jackson.version>2.22.4</jackson.version>
+    <!-- The container image (mvn compile jib:build): pushed to the local
+         registry k3s pulls from (s3/README.md). -->
+    <image>localhost:5443/cddlc/coap-device:dev</image>
     <!-- The cddlc to run: on PATH by default. -->
     <cddlc>cddlc</cddlc>
     <cddlc.out>${project.build.directory}/generated-sources/cddlc</cddlc.out>
@@ -154,6 +157,28 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.6.1</version>
+      </plugin>
+      <!-- The container image, without Docker: mvn compile jib:build
+           (-Dimage=REGISTRY/NAME:TAG). Not bound to a phase. -->
+      <plugin>
+        <groupId>com.google.cloud.tools</groupId>
+        <artifactId>jib-maven-plugin</artifactId>
+        <version>3.4.5</version>
+        <configuration>
+          <from>
+            <image>eclipse-temurin:17.0.21_9-jre-noble</image>
+          </from>
+          <to>
+            <image>${image}</image>
+          </to>
+          <!-- OCI, which every registry takes (zot rejects Docker v2 manifests). -->
+          <container>
+            <format>OCI</format>
+            <mainClass>example.coap.Main</mainClass>
+            <user>65532:65532</user>
+            <creationTime>USE_CURRENT_TIMESTAMP</creationTime>
+          </container>
+        </configuration>
       </plugin>
       <!-- 3. One runnable jar: java -jar target/coap-device.jar. -->
       <plugin>
