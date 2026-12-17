@@ -29,11 +29,12 @@ public final class Main {
               coap-device s3-gateway  --s3 URL [--host H] [--port P] [--transports LIST] [--pki DIR] [--name NAME]
                                       [--events-port P] [--timeout-ms N] [--keep] [--create-buckets] [S3 OPTIONS]
               coap-device s3-consumer --s3 URL [--host H] [--name NAME] [--events-port P] [--threads N]
-                                      [--alert-above X] [--keep] [S3 OPTIONS]
+                                      [--alert-above X] [--keep] [--create-buckets] [S3 OPTIONS]
               coap-device s3-relay    [--host H] [--events-port P] --route BUCKET[/PREFIX]=URL ...
               coap-device s3-load     --uri URI [--pki DIR] [--clients N] [--seconds S] [--modes separate,observe]
                                       [--max-errors PCT]
               S3 OPTIONS: [--region R] [--requests-bucket B] [--responses-bucket B]
+                          [--notify URL [--notify-persistent]]  (Ceph: subscribe URL to the bucket's notifications)
 
             LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
             (default: all)..
@@ -244,6 +245,12 @@ public final class Main {
                     a.responsesBucket, a.eventsPort, a.timeoutMillis, a.keep)) {
                 for (String u : g.uris()) System.out.println("LISTEN " + u);
                 System.out.println("EVENTS " + g.eventsPort());
+                // Ceph: this gateway's own notification, for its own prefix.
+                if (a.notify != null) {
+                    store.subscribe(a.responsesBucket, a.name + "/", "coap-gateway-" + a.name, a.notify,
+                            a.notifyPersistent);
+                    System.out.println("SUBSCRIBED " + a.responsesBucket + "/" + a.name + "/ -> " + a.notify);
+                }
                 awaitStop(a);
             }
         }
@@ -257,6 +264,12 @@ public final class Main {
              S3Consumer c = new S3Consumer(a.name, store, a.requestsBucket, a.responsesBucket, a.host, a.eventsPort,
                      a.threads, a.alertAbove, a.keep)) {
             System.out.println("EVENTS " + c.eventsPort());
+            // Ceph: one notification for every consumer, to their Service.
+            if (a.notify != null) {
+                if (a.createBuckets) store.ensureBucket(a.requestsBucket);
+                store.subscribe(a.requestsBucket, "", "coap-consumers", a.notify, a.notifyPersistent);
+                System.out.println("SUBSCRIBED " + a.requestsBucket + " -> " + a.notify);
+            }
             awaitStop(a);
         }
         return 0;
@@ -359,6 +372,8 @@ public final class Main {
         double alertAbove = 30.0;
         boolean keep;
         boolean createBuckets;
+        URI notify;
+        boolean notifyPersistent;
         String modes = String.join(",", S3Load.MODES);
         final List<String> routes = new ArrayList<>();
         private boolean transportsGiven;
@@ -401,6 +416,8 @@ public final class Main {
                     case "--alert-above" -> alertAbove = Double.parseDouble(argv[++i]);
                     case "--keep" -> keep = true;
                     case "--create-buckets" -> createBuckets = true;
+                    case "--notify" -> notify = URI.create(argv[++i]);
+                    case "--notify-persistent" -> notifyPersistent = true;
                     case "--modes" -> modes = argv[++i];
                     case "--route" -> routes.add(argv[++i]);
                     default -> {

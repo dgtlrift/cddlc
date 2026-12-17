@@ -1,0 +1,135 @@
+# The CoAP pipeline on k3s (../README.md): gateways (Californium) in front,
+# consumers behind, Ceph RGW between them. setup.sh makes the namespace's
+# Secrets (s3-credentials, zot-pull) first.
+#
+# Each gateway is a StatefulSet pod: its name is its key prefix in S3 and its
+# own notification ("gateway-0/" -> gateway-0.gateway:8080). The consumers are
+# a Deployment behind one Service, which Ceph's single notification for the
+# requests bucket goes to.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cddlc-coap
+---
+# Devices' CoAP. ClientIP affinity: a client's retransmissions and its separate
+# response stay with the gateway that holds its exchange.
+apiVersion: v1
+kind: Service
+metadata:
+  name: coap
+  namespace: cddlc-coap
+spec:
+  selector: {app: gateway}
+  sessionAffinity: ClientIP
+  ports:
+  - {name: coap, protocol: UDP, port: 5683, targetPort: 5683}
+---
+# Each gateway's own address, for its Ceph notification.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: cddlc-coap
+spec:
+  clusterIP: None
+  selector: {app: gateway}
+  ports:
+  - {name: events, port: 8080}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: gateway
+  namespace: cddlc-coap
+spec:
+  serviceName: gateway
+  replicas: 2
+  selector:
+    matchLabels: {app: gateway}
+  template:
+    metadata:
+      labels: {app: gateway}
+    spec:
+      imagePullSecrets: [{name: zot-pull}]
+      containers:
+      - name: gateway
+        image: localhost:5000/cddlc/coap-device:dev
+        imagePullPolicy: Always
+        args:
+        - s3-gateway
+        - --detach
+        - --host=0.0.0.0
+        - --port=5683
+        - --transports=udp
+        - --events-port=8080
+        - --s3=http://rook-ceph-rgw-coap.rook-ceph.svc
+        - --name=$(POD_NAME)
+        - --notify=http://$(POD_NAME).gateway.cddlc-coap.svc:8080/
+        - --create-buckets
+        env:
+        - name: POD_NAME
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        - name: JAVA_TOOL_OPTIONS
+          value: -XX:MaxRAMPercentage=75
+        envFrom:
+        - secretRef: {name: s3-credentials}
+        ports:
+        - {name: coap, containerPort: 5683, protocol: UDP}
+        - {name: events, containerPort: 8080}
+        readinessProbe:
+          tcpSocket: {port: 8080}
+        resources:
+          requests: {cpu: 250m, memory: 256Mi}
+          limits: {memory: 768Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: consumer
+  namespace: cddlc-coap
+spec:
+  selector: {app: consumer}
+  ports:
+  - {name: events, port: 8080}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer
+  namespace: cddlc-coap
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: consumer}
+  template:
+    metadata:
+      labels: {app: consumer}
+    spec:
+      imagePullSecrets: [{name: zot-pull}]
+      containers:
+      - name: consumer
+        image: localhost:5000/cddlc/coap-device:dev
+        imagePullPolicy: Always
+        args:
+        - s3-consumer
+        - --detach
+        - --host=0.0.0.0
+        - --events-port=8080
+        - --s3=http://rook-ceph-rgw-coap.rook-ceph.svc
+        - --name=$(POD_NAME)
+        - --notify=http://consumer.cddlc-coap.svc:8080/
+        - --create-buckets
+        env:
+        - name: POD_NAME
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        - name: JAVA_TOOL_OPTIONS
+          value: -XX:MaxRAMPercentage=75
+        envFrom:
+        - secretRef: {name: s3-credentials}
+        ports:
+        - {name: events, containerPort: 8080}
+        readinessProbe:
+          tcpSocket: {port: 8080}
+        resources:
+          requests: {cpu: 250m, memory: 256Mi}
+          limits: {memory: 768Mi}
