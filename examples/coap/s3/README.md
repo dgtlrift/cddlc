@@ -79,16 +79,10 @@ coap-device s3-load     --uri URI [--clients N] [--seconds S] [--modes separate,
 - **One machine** (also CI, in the Java job): `s3/local.sh` starts versitygw as the store, the
   relay, a consumer and a gateway, then runs `s3-load`. It needs `versitygw`
   on `PATH` (or `VERSITYGW=`) and `java/target/coap-device.jar`.
-- **k3s with Rook/Ceph:** to come (#384). The pieces:
-  - the image, built without Docker by Jib as an OCI image and pushed to a
-    registry k3s pulls from: `mvn compile jib:build` (by default
-    `-Dimage=localhost:5443/cddlc/coap-device:dev`, a local registry over TLS;
-    Jib won't send credentials over plain HTTP);
-  - a CephObjectStore, and buckets with an expiry rule;
-  - a notification topic per bucket, and per gateway prefix;
-  - the gateway as a StatefulSet, and the consumer as a Deployment;
-  - a UDP Service with ClientIP affinity, so a client's retransmissions reach
-    the same gateway.
+- **k3s with Rook/Ceph:** [`../k3s/README.md`](../k3s/README.md). The gateways
+  as a StatefulSet and the consumers as a Deployment, with Ceph RGW's bucket
+  notifications in place of the relay: each service subscribes itself at start
+  (`--notify URL`).
 
 ## Against AWS IoT Core
 

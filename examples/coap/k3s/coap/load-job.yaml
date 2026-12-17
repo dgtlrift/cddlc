@@ -1,0 +1,24 @@
+# The load test from inside the cluster: PODS client pods (ClientIP affinity
+# puts each one on a gateway), each with CLIENTS CoAP clients for SECONDS.
+# run.sh fills them in; results are each pod's LOAD lines (kubectl logs).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: s3-load
+  namespace: cddlc-coap
+spec:
+  parallelism: PODS
+  completions: PODS
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      imagePullSecrets: [{name: zot-pull}]
+      containers:
+      - name: load
+        image: localhost:5000/cddlc/coap-device:dev
+        args: [s3-load, --uri, "coap://coap.cddlc-coap.svc:5683", --clients, "CLIENTS", --seconds, "SECONDS"]
+        resources:
+          requests: {cpu: 250m, memory: 256Mi}
+          limits: {memory: 512Mi}

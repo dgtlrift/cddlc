@@ -1,0 +1,33 @@
+# The S3 API (Ceph RGW) the pipeline uses, and its user. Rook puts the user's
+# keys in Secret rook-ceph-object-user-coap-coap-pipeline (rook-ceph);
+# setup.sh copies them to the pipeline's namespace.
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStore
+metadata:
+  name: coap
+  namespace: rook-ceph
+spec:
+  metadataPool:
+    replicated:
+      size: 1
+      requireSafeReplicaSize: false
+  dataPool:
+    replicated:
+      size: 1
+      requireSafeReplicaSize: false
+  preservePoolsOnDelete: false
+  gateway:
+    port: 80
+    instances: 1
+    resources:
+      requests: {cpu: 250m, memory: 256Mi}
+      limits: {memory: 1Gi}
+---
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStoreUser
+metadata:
+  name: coap-pipeline
+  namespace: rook-ceph
+spec:
+  store: coap
+  displayName: CoAP pipeline (gateways and consumers)

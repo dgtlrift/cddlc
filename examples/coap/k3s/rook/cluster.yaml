@@ -1,0 +1,69 @@
+# One-node Ceph for the CoAP pipeline (../README.md): one mon, one mgr, one
+# OSD on a loop device, replication 1. A test cluster, from Rook's
+# deploy/examples/cluster-test.yaml (v1.21.3).
+#
+# setup.sh fills in NODE_NAME and LOOP_DEVICE (e.g. loop12).
+apiVersion: ceph.rook.io/v1
+kind: CephCluster
+metadata:
+  name: rook-ceph
+  namespace: rook-ceph
+spec:
+  dataDirHostPath: /var/lib/rook
+  cephVersion:
+    image: quay.io/ceph/ceph:v20.2.5-20261028
+  mon:
+    count: 1
+    allowMultiplePerNode: true
+  mgr:
+    count: 1
+    allowMultiplePerNode: true
+    modules:
+      - name: rook
+        enabled: false
+  dashboard:
+    enabled: false
+  crashCollector:
+    disable: true
+  monitoring:
+    enabled: false
+  network:
+    connections:
+      requireMsgr2: true
+  storage:
+    useAllNodes: false
+    useAllDevices: false
+    nodes:
+      - name: NODE_NAME
+        devices:
+          - name: LOOP_DEVICE
+  resources:
+    mon: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 1Gi}}
+    mgr: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 1Gi}}
+    osd: {requests: {cpu: 250m, memory: 1Gi}, limits: {memory: 2Gi}}
+  priorityClassNames:
+    all: system-node-critical
+    mgr: system-cluster-critical
+  disruptionManagement:
+    managePodBudgets: false
+  cephConfig:
+    global:
+      osd_pool_default_size: "1"
+      mon_warn_on_pool_no_redundancy: "false"
+      bdev_flock_retry: "20"
+      bluefs_buffered_io: "false"
+      mon_data_avail_warn: "10"
+      osd_memory_target: "1073741824"
+      rgw_md_log_max_shards: "4"
+      rgw_data_log_num_shards: "4"
+---
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: builtin-mgr
+  namespace: rook-ceph
+spec:
+  name: .mgr
+  replicated:
+    size: 1
+    requireSafeReplicaSize: false
