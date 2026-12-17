@@ -27,7 +27,7 @@
     <jackson.version>2.22.4</jackson.version>
     <!-- The container image (mvn compile jib:build): pushed to the local
          registry k3s pulls from (s3/README.md). -->
-    <image>localhost:5000/coap-device:dev</image>
+    <image>localhost:5443/cddlc/coap-device:dev</image>
     <!-- The cddlc to run: on PATH by default. -->
     <cddlc>cddlc</cddlc>
     <cddlc.out>${project.build.directory}/generated-sources/cddlc</cddlc.out>
@@ -171,8 +171,9 @@
           <to>
             <image>${image}</image>
           </to>
-          <allowInsecureRegistries>true</allowInsecureRegistries>
+          <!-- OCI, which every registry takes (zot rejects Docker v2 manifests). -->
           <container>
+            <format>OCI</format>
             <mainClass>example.coap.Main</mainClass>
             <user>65532:65532</user>
             <creationTime>USE_CURRENT_TIMESTAMP</creationTime>

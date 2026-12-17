@@ -80,9 +80,10 @@ coap-device s3-load     --uri URI [--clients N] [--seconds S] [--modes separate,
   relay, a consumer and a gateway, then runs `s3-load`. It needs `versitygw`
   on `PATH` (or `VERSITYGW=`) and `java/target/coap-device.jar`.
 - **k3s with Rook/Ceph:** to come (#384). The pieces:
-  - the image, built without Docker by Jib and pushed to a registry k3s
-    pulls from: `mvn compile jib:build -Dimage=localhost:5000/coap-device:dev`
-    (the default);
+  - the image, built without Docker by Jib as an OCI image and pushed to a
+    registry k3s pulls from: `mvn compile jib:build` (by default
+    `-Dimage=localhost:5443/cddlc/coap-device:dev`, a local registry over TLS;
+    Jib won't send credentials over plain HTTP);
   - a CephObjectStore, and buckets with an expiry rule;
   - a notification topic per bucket, and per gateway prefix;
   - the gateway as a StatefulSet, and the consumer as a Deployment;
