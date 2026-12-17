@@ -251,7 +251,7 @@ impl<'m> Ctx<'m> {
             path.push(PathSeg::Key(key_label(k)));
             let to = rests.iter().enumerate().position(|(i, r)| {
                 let (_, max) = cddlc_ir::member_bounds(&r.occurrence);
-                max.is_none_or(|m| counts[i] < m) && self.try_check(&r.key_ty, k, path).is_empty()
+                max.is_none_or(|m| counts[i] < m) && self.key_fits(&r.key_ty, k, path)
             });
             match to {
                 Some(i) => {
@@ -282,6 +282,26 @@ impl<'m> Ctx<'m> {
                 );
             }
         }
+    }
+
+    /// Whether a map key fits a computed key's type. A JSON object's keys are
+    /// text, so there an integer key comes as its decimal text, as for named
+    /// members (dgtlrift/cddlc#176).
+    fn key_fits(&self, key_ty: &TypeRef, k: &Value, path: &[PathSeg]) -> bool {
+        if self.try_check(key_ty, k, path).is_empty() {
+            return true;
+        }
+        if self.require_tags {
+            return false;
+        }
+        let Value::Text(t) = k else { return false };
+        let n = if t.starts_with('-') {
+            t.parse::<i64>().ok().map(Value::Int)
+        } else {
+            t.parse::<u64>().ok().map(Value::Uint)
+        };
+        n.filter(|n| key_label(n) == key_label(k))
+            .is_some_and(|n| self.try_check(key_ty, &n, path).is_empty())
     }
 
     /// A record: a struct encoded as an array of its members' values, in order
