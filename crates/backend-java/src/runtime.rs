@@ -222,6 +222,23 @@ public final class Cddl {
         }
     }
 
+    /** An other entry's key read by {@code read}, or null when it isn't of that
+     *  type: the entry goes to another member (dgtlrift/cddlc#136). */
+    public static <T> T tryKey(java.util.function.Supplier<T> read) {
+        try {
+            return read.get();
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** An entry no member takes, at its key. */
+    public static DecodeError noOtherMembers(Object key, Object value, String expected) {
+        DecodeError e = new DecodeError(expected, diag(value));
+        e.path = "$" + seg(key);
+        return e;
+    }
+
     /** A map member's key as a step: {@code .name}, {@code ["a b"]}, or {@code [1]}. */
     public static String seg(Object key) {
         if (key instanceof String s) {
