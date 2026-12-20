@@ -94,7 +94,7 @@ const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[
         ],
         true,
     ),
-    ("several-keys", &["rs", "py", "go"], true),
+    ("several-keys", &["rs", "py", "go", "java"], true),
 ];
 
 /// Whether a reference schema is built with this backend and format.

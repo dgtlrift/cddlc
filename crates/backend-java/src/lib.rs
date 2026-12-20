@@ -59,7 +59,7 @@ impl Backend for JavaBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Java", true)?;
-        cddlc_codegen::check_several_rests(module, "Java", false)?;
+        cddlc_codegen::check_several_rests(module, "Java (JSON)", !opts.is_json())?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let pkg = java_package_name(name, opts.namespace.as_deref());
@@ -1324,6 +1324,12 @@ fn rest_key_type(cx: &Cx, r: &cddlc_ir::MapRest) -> String {
     }
 }
 
+/// Whether constraints let an integer be only negative (`nint`).
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
+}
+
 /// The named members' keys, as Java list items: texts (`"a"`) and integers (`1L`).
 fn named_keys(fields: &[cddlc_ir::FieldDef]) -> (String, String) {
     let mut texts = Vec::new();
@@ -1361,7 +1367,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             format!("{ann}{} {}", member_type(f), java_member_name(&f.name))
         })
         .collect();
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let ann = if cx.ee() {
             format!("@{BV}.NotNull ")
         } else {
@@ -1430,7 +1436,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             }
         }
     }
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let m = format!("this.{}", java_member_name(&r.name));
         let at = java_str(&format!("{class}.{}", r.name));
         w.line(&format!(
@@ -1477,7 +1483,12 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         .fields
         .iter()
         .map(|f| java_member_name(&f.name))
-        .chain(s.rest.iter().map(|r| java_member_name(&r.name)))
+        .chain(
+            s.rest
+                .iter()
+                .chain(&s.more_rests)
+                .map(|r| java_member_name(&r.name)),
+        )
         .collect();
     if s.fields.iter().any(|f| is_bytes(&f.ty)) {
         emit_content_equality(w, &class, &byte_members);
@@ -1528,7 +1539,8 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
             _ => w.line(&format!("m.put({key}, {});", to_raw(&f.ty, &member))),
         }
     }
-    if let Some(r) = &s.rest {
+    // Each computed member's entries in turn (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         w.line(&format!(
             "for (Map.Entry<{}, {}> e : this.{}.entrySet()) m.put({}, {});",
             rest_key_type(cx, r),
@@ -1561,7 +1573,8 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
         Some(t) => format!("Cddl.untag(raw, {}L, {})", t.0, java_str(&class)),
         None => "raw".into(),
     };
-    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
+    let several = !s.more_rests.is_empty();
+    let typed = several || s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
     if typed {
         // Other entries keyed by integers: `1` and `"1"` may both be keys, so
         // the named members are those whose keys match by type (#181).
@@ -1652,7 +1665,9 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
         }
         args.push(local);
     }
-    if let Some(r) = &s.rest {
+    if several {
+        emit_routed_rests(w, cx, s, &class, &mut args);
+    } else if let Some(r) = &s.rest {
         let val = java_type(&r.val_ty, true, None);
         let named: Vec<String> = s
             .fields
@@ -1707,6 +1722,89 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
     w.line("return out;");
     w.dedent();
     w.line("}");
+}
+
+/// Reads the other entries of a map with several members with computed keys
+/// (dgtlrift/cddlc#136). In wire order, an entry no named member takes goes to
+/// the first of them, in schema order, whose key type it matches and that has
+/// room for it; then each must have its fewest entries.
+fn emit_routed_rests(
+    w: &mut IndentWriter,
+    cx: &Cx,
+    s: &StructDef,
+    class: &str,
+    args: &mut Vec<String>,
+) {
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    let local = |i: usize| {
+        if i == 0 {
+            "rest".to_owned()
+        } else {
+            format!("rest_{}", i + 1)
+        }
+    };
+    for (i, r) in rests.iter().enumerate() {
+        w.line(&format!(
+            "Map<{}, {}> {} = new LinkedHashMap<>();",
+            rest_key_type(cx, r),
+            java_type(&r.val_ty, true, None),
+            local(i)
+        ));
+    }
+    let (texts, ints) = named_keys(&s.fields);
+    // The decoded map keeps the entries in wire order.
+    w.line(&format!(
+        "for (Map.Entry<?, ?> e : Cddl.asRawMap(whole, {}).entrySet()) {{",
+        java_str(class)
+    ));
+    w.indent();
+    w.line(&format!(
+        "if (Cddl.isNamedKey(e.getKey(), List.<String>of({texts}), List.<Long>of({ints}))) continue;"
+    ));
+    for (i, r) in rests.iter().enumerate() {
+        let l = local(i);
+        let key_ty = rest_key_type(cx, r);
+        let max = cddlc_ir::member_bounds(&r.occurrence).1;
+        // A member with a most entries takes one only while it has room.
+        match max {
+            Some(max) => w.line(&format!("if ({l}.size() < {max}) {{")),
+            None => w.line("{"),
+        }
+        w.indent();
+        w.line(&format!(
+            "{key_ty} k = Cddl.tryKey(() -> {});",
+            from_raw(&r.key_ty, "e.getKey()", &format!("{class} key"), None)
+        ));
+        w.line("if (k != null) {");
+        w.line(&format!(
+            "    {l}.put(k, Cddl.step(Cddl.seg(e.getKey()), () -> {}));",
+            from_raw(&r.val_ty, "e.getValue()", &format!("{class} value"), None)
+        ));
+        w.line("    continue;");
+        w.line("}");
+        w.dedent();
+        w.line("}");
+    }
+    w.line(&format!(
+        "throw Cddl.noOtherMembers(e.getKey(), e.getValue(), {});",
+        java_str(&format!("no other members ({class})"))
+    ));
+    w.dedent();
+    w.line("}");
+    for (i, r) in rests.iter().enumerate() {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            w.line(&format!(
+                "if ({}.size() < {min}) throw new Cddl.DecodeError({}, Cddl.diag(whole));",
+                local(i),
+                java_str(&format!(
+                    "at least {min} entries for '{}' ({class})",
+                    r.name
+                ))
+            ));
+        }
+        args.push(local(i));
+    }
 }
 
 /// A record's `toRaw` / `fromRaw` (RFC 8610 §3.4): a list of the members'
@@ -2407,7 +2505,8 @@ fn emit_sealed_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
         }
         if let Some(v) = uint {
             w.line(&format!("return new {}(u);", rec(v)));
-        } else if let Some(v) = int {
+        } else if let Some(v) = int.filter(|v| !negative_only(&v.constraints)) {
+            // A `nint` alternative takes no unsigned integer.
             w.line(&format!("if (u >= 0) return new {}(u);", rec(v)));
         } else if let Some(v) = float {
             w.line(&format!("return new {}({});", rec(v), float_arg(v, "u")));
@@ -2960,38 +3059,86 @@ fn java_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> St
             )
         })
         .collect();
-    // The other entries: one when explicit or when the map needs one.
-    if let Some(r) = &s.rest {
-        args.push(
-            if explicit || matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
-                let v = java_value(
-                    cx,
-                    &r.val_ty,
-                    &Occurrence::Required,
-                    &[],
-                    explicit,
-                    depth + 1,
-                );
-                let key = if rest_text(cx, r) {
-                    "\"other-key\"".to_owned()
-                } else {
-                    // A key of its own type (dgtlrift/cddlc#181).
-                    java_value(
-                        cx,
-                        &r.key_ty,
-                        &Occurrence::Required,
-                        &[],
-                        explicit,
-                        depth + 1,
-                    )
-                };
-                format!("Map.of({key}, {v})")
-            } else {
-                "Map.of()".into()
-            },
+    // The other entries: one when explicit or when the map needs one. A later
+    // computed member gets entries only when it needs them, with keys no
+    // member before it takes (dgtlrift/cddlc#136).
+    for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if !((n == 0 && explicit) || min > 0) {
+            args.push("Map.of()".into());
+            continue;
+        }
+        // An entry's value can't be null (an `any`'s default).
+        let mut v = java_value(
+            cx,
+            &r.val_ty,
+            &Occurrence::Required,
+            &[],
+            explicit,
+            depth + 1,
         );
+        if v == "null" {
+            v = java_value(cx, &r.val_ty, &Occurrence::Required, &[], true, depth + 1);
+        }
+        let entries: Vec<String> = (0..min.max(1))
+            .map(|i| {
+                let key = java_rest_test_key(cx, r, n as u64 * 100 + i, explicit, depth);
+                format!("{key}, {v}")
+            })
+            .collect();
+        args.push(format!("Map.of({})", entries.join(", ")));
     }
     format!("new {}({})", java_type_name(&s.name), args.join(", "))
+}
+
+/// A test key for a map's other entries: text, or 1000 + n for an integer key
+/// (-1000 - n when only negative ones fit); the first one is its type's own
+/// test value (dgtlrift/cddlc#181).
+fn java_rest_test_key(
+    cx: &Cx,
+    r: &cddlc_ir::MapRest,
+    n: u64,
+    explicit: bool,
+    depth: usize,
+) -> String {
+    if rest_text(cx, r) {
+        return if n == 0 {
+            "\"other-key\"".to_owned()
+        } else {
+            format!("\"other-key-{n}\"")
+        };
+    }
+    match &r.key_ty {
+        TypeRef::Primitive(Primitive::Uint | Primitive::Int) if n > 0 => format!("{}L", 1000 + n),
+        TypeRef::Named(name) if n > 0 => match cx.module.get(name) {
+            Some(TypeDef::Alias(a))
+                if matches!(a.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint)) =>
+            {
+                let k = if negative_only(&a.constraints) {
+                    -1000 - n as i64
+                } else {
+                    1000 + n as i64
+                };
+                format!("new {}({k}L)", java_type_name(name))
+            }
+            _ => java_value(
+                cx,
+                &r.key_ty,
+                &Occurrence::Required,
+                &[],
+                explicit,
+                depth + 1,
+            ),
+        },
+        _ => java_value(
+            cx,
+            &r.key_ty,
+            &Occurrence::Required,
+            &[],
+            explicit,
+            depth + 1,
+        ),
+    }
 }
 
 fn java_variant_value(cx: &Cx, e: &EnumDef, v: &EnumVariant, depth: usize) -> String {
