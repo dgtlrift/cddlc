@@ -122,6 +122,7 @@ build_java() { (cd "$here/java" && mvn -q -B package -Dcddlc="$CDDLC"); }
 app_java() { APP=(java -jar "$here/java/target/coap-device.jar"); }
 can_load_java() { :; }
 can_load_go() { :; }
+can_load_python() { :; }
 stage_java() { cp "$here/java/target/coap-device.jar" "$1/"; }
 remote_needs_java() { echo "command -v java >/dev/null || echo 'java (17 or later)'"; }
 remote_java() { echo "java -jar coap-device.jar"; }

@@ -118,6 +118,34 @@ The server takes every phase of the contract's load test (`capabilities`):
     them in memory.
   - OSCORE needs aiocoap's `[oscore]` extra (`requirements.txt`).
 
+## The client's side: `load`
+
+`coap-device load --uri URI` is the contract's load test, in
+[`src/coap_app/load.py`](src/coap_app/load.py): the mix (confirmable), `/non`,
+`/observe` and `/block`, with the same output and checks as the Java app's.
+
+- Each client is an asyncio task with its own aiocoap context, so its own TLS
+  session. They share one event loop, as an aiocoap application would, so the
+  numbers are one Python process's: a fraction of what the Go or Java load
+  test drives.
+- `/non` sets the request's type to NON (`Message.mtype`).
+- `/observe` registers with `observe=0` and counts each notification from
+  `pr.observation.register_callback`; each must decode as a pack.
+- DTLS is SKIP, as for the server: aiocoap's DTLS (tinydtls) has pre-shared
+  keys only.
+- `/dedup`, `/multicast` and `/oscore` aren't in it yet; `capabilities` says
+  so, and run.sh shows them as SKIP.
+- Over UDP, uploads start at 512-byte blocks, not aiocoap's 1024
+  (`request.remote.maximum_block_size_exp = 5`). Californium and libcoap ask
+  for 512 in their 2.31 Continue, and libcoap 4.3.5b, after that
+  renegotiation, answers the last block with an empty ACK and never sends the
+  response. libcoap also leaves the Block1 option off its final response;
+  aiocoap warns about that once per upload, and `load` drops that one warning.
+- `observation.cancel()` doesn't deregister with the server; the server learns
+  the client has gone when a notification goes unanswered. A server has to
+  cope with that (the Go server's notifications did not, until it kept one per
+  observer in flight).
+
 ## Talking to Californium (Java)
 
 aiocoap follows RFC 8323 §5.3: each end of a TCP or TLS connection sends a

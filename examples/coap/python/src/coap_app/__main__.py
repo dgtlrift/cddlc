@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import sys
@@ -10,7 +11,7 @@ from typing import Optional
 
 import coap_device as model
 
-from . import oscore_ctx, senml
+from . import load, oscore_ctx, senml
 from .client import DeviceClient, Reply
 from .scenario import Scenario
 from .server import CBOR, SENML_CBOR, DeviceServer
@@ -24,6 +25,8 @@ usage:
       get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
   coap-device scenario   --uri URI [--pki DIR] [--node NAME]
   coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
+  coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R] [--max-errors PCT]
+                         [--features LIST] [--timeout-ms N]
   coap-device transports
   coap-device capabilities
 
@@ -54,6 +57,12 @@ class Args:
         self.mcast: Optional[str] = None
         self.mcast_if: Optional[str] = None
         self.rest: list[str] = []
+        # The load test's.
+        self.clients = 8
+        self.seconds = 10.0
+        self.rate = 0.0
+        self.max_errors = 0.1
+        self.features = ",".join(load.FEATURES)
         it = iter(argv)
         for a in it:
             if a == "--host":
@@ -80,6 +89,16 @@ class Args:
                 self.mcast = next(it)
             elif a == "--mcast-if":
                 self.mcast_if = next(it)
+            elif a == "--clients":
+                self.clients = int(next(it))
+            elif a == "--seconds":
+                self.seconds = float(next(it))
+            elif a == "--rate":
+                self.rate = float(next(it))
+            elif a == "--max-errors":
+                self.max_errors = float(next(it))
+            elif a == "--features":
+                self.features = next(it)
             elif self.command is None:
                 self.command = a
             else:
@@ -116,13 +135,13 @@ server dedup yes
 server block yes
 server multicast yes
 server oscore yes
-client con no no load test yet
-client non no no load test yet
-client observe no no load test yet
-client dedup no no load test yet
-client block no no load test yet
-client multicast no no load test yet
-client oscore no no load test yet
+client con yes
+client non yes
+client observe yes
+client dedup no the Python load test doesn't send duplicates yet
+client block yes
+client multicast no the Python load test doesn't do multicast yet
+client oscore no the Python load test doesn't do OSCORE yet
 """
 
 
@@ -243,6 +262,36 @@ async def scenario(a: Args) -> int:
         return 0 if await Scenario(c, t.id).run() else 1
 
 
+async def load_test(a: Args) -> int:
+    """Every phase asked for, one line each; 0 when every phase passes."""
+    if a.uri is None:
+        return usage("load needs --uri")
+    t = by_scheme(a.uri)
+    why = skip_reason(t, a.pki)
+    if why:
+        print(f"SKIP {t.id}: {why}")
+        return 0
+    # libcoap 4.3.5b leaves the Block1 option off its response to the last
+    # block (RFC 7959 §2.3 says to echo it); aiocoap accepts that with a
+    # warning per transfer, thousands under load. Only that one is dropped.
+    logging.basicConfig(format="%(name)s: %(message)s")
+    for h in logging.getLogger().handlers:
+        h.addFilter(lambda r: "Block1 option completely ignored" not in r.getMessage())
+    features = {f.strip() for f in a.features.split(",") if f.strip()}
+    unknown = features - set(load.FEATURES)
+    if unknown:
+        return usage(f"unknown feature '{sorted(unknown)[0]}' {load.FEATURES}")
+    ok = True
+    test = load.LoadTest(a.uri, a.pki, a.clients, a.seconds, a.rate, a.timeout, features)
+    for r in await test.run(t, a.max_errors / 100):
+        line = r.line
+        if line.startswith("LOAD "):
+            line += " result=" + ("PASS" if r.passed else "FAIL")
+        print(line, flush=True)
+        ok &= r.passed
+    return 0 if ok else 1
+
+
 async def loopback(a: Args) -> int:
     """Its own server, on free ports, and its own client, over each transport."""
     ok = True
@@ -268,7 +317,13 @@ def main(argv: list[str]) -> int:
         a = Args(argv)
     except (ValueError, StopIteration) as e:
         return usage(str(e) or "an option needs a value")
-    commands = {"server": server, "client": client, "scenario": scenario, "loopback": loopback}
+    commands = {
+        "server": server,
+        "client": client,
+        "scenario": scenario,
+        "loopback": loopback,
+        "load": load_test,
+    }
     if a.command == "transports":
         return transports()
     if a.command == "capabilities":
