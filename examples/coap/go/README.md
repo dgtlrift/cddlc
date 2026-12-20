@@ -122,3 +122,31 @@ The server takes every phase of the contract's load test (`capabilities`):
   - go-coap refuses two contexts with one Sender Key, which is why the
     contract gives the server a distinct Sender ID per client.
   - A request it can't decrypt gets no answer, which RFC 8613 §8.2 allows.
+
+## The client's side: `load`
+
+`coap-device load --uri URI` is the contract's load test, in [`load.go`](load.go):
+the mix (confirmable), `/non`, `/observe` and `/block`, with the same output
+and checks as the Java app's. Each client is a goroutine with its own
+connection, so its own DTLS or TLS session. `/dedup`, `/multicast` and
+`/oscore` aren't in it yet; `capabilities` says so, and run.sh shows them as
+SKIP.
+
+Two go-coap v3.9.2 bugs show up under this load; both are fixed in v3.10.0,
+but v3.10.0 fails block transfers in new ways here (the Java client's large
+POST to the Go server gets 4.08; the Go client's over TCP to libcoap hangs),
+so the app stays on v3.9.2 with workarounds for now:
+
+- **Block size.** Blockwise over UDP and DTLS starts at 512-byte blocks, not
+  go-coap's 1024. Californium and libcoap ask for 512 in their 2.31 Continue,
+  and v3.9.2 then sends the next block from the wrong offset (its block
+  number at the new size, plus one block, rather than the bytes it already
+  sent), so the server answers 4.08. Starting at 512 leaves nothing to
+  renegotiate. (libcoap 4.3.5b also mishandles that renegotiation itself:
+  with v3.10.0 it answers the last block with an empty ACK and never sends
+  the response.)
+- **Request contexts.** A request's context isn't canceled when the request
+  returns; it runs out at the timeout. v3.9.2 ends the whole DTLS session,
+  without an error, when a datagram arrives for a request whose context was
+  canceled. Under load against libcoap's server, that was one client's
+  session in about half the runs of `dtls/block`.
