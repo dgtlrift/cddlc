@@ -98,3 +98,15 @@ fn json_has_no_offsets() {
     assert!(g.contains("// located: JSON has no byte offsets."), "{g}");
     assert!(!g.contains("func offsetAt("), "{g}");
 }
+
+#[test]
+fn a_key_go_cant_hash_is_an_error_not_a_panic() {
+    // A byte string, array or map key can't be a Go map's key: splitMap fails
+    // the decode instead of panicking on it.
+    let g = source(SCHEMA, Format::Cbor);
+    assert!(
+        g.contains("if err := cbor.Unmarshal(r[p:kEnd], &k); err != nil || !hashable(k) {"),
+        "{g}"
+    );
+    assert!(g.contains("func hashable(k mapKey) (ok bool) {"), "{g}");
+}
