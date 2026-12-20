@@ -78,9 +78,15 @@ the generated module's dependency too.
 - **Register:** a GET with Observe 0 records the connection and token. A GET
   with Observe 1, or the connection closing, removes them.
 - **Notify:** `replace()` stores a new pack and sends each observer a
-  notification with the next sequence number, each on its own goroutine. Over
-  UDP a confirmable notification waits for an acknowledgement, and a client
-  that has gone never sends one. A notification that fails drops its observer.
+  notification with the next sequence number, from a goroutine per observer.
+  Over UDP a confirmable notification waits for an acknowledgement, and a
+  client that has gone never sends one, until the retransmissions give up. So
+  each observer has at most one notification on its way (RFC 7641 §4.5.2): a
+  change meanwhile marks it stale, and its sender then sends the latest pack.
+  A notification that fails drops its observer.
+  - Without that limit, a client that leaves without deregistering (aiocoap's
+    `cancel()` doesn't deregister) gathered a waiting goroutine per change:
+    under load, thousands a second, and gigabytes within a minute.
 - **Sensor:** `tick()` is the simulated sensor (`--tick-ms N`, off by default).
   A real device reads its sensor there, or wherever a new value arrives.
 

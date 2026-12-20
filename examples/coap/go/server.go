@@ -34,10 +34,13 @@ const (
 const links = `</3303/0>;ct=112;obs;title="Temperature",</config>;ct=60;title="Device configuration",</stats>;ct=60;title="Requests processed"`
 
 // observer is a client observing /3303/0: its connection and the token its
-// notifications carry.
+// notifications carry, and whether a notification to it is on its way.
 type observer struct {
 	conn  mux.Conn
 	token message.Token
+	// sending: a notification is out and not yet acknowledged; stale: the
+	// pack has changed since it was sent. Both under Device.mu.
+	sending, stale bool
 }
 
 // Device is the device's state, and the contract's resources over it.
@@ -45,7 +48,7 @@ type Device struct {
 	mu        sync.Mutex
 	pack      model.SenmlPack
 	config    model.DeviceConfig
-	observers map[string]observer
+	observers map[string]*observer
 	seq       uint32
 	ticks     int64
 	// Requests processed (/stats).
@@ -53,7 +56,7 @@ type Device struct {
 }
 
 func NewDevice() *Device {
-	return &Device{pack: initialPack(), config: defaultConfig(), observers: map[string]observer{}}
+	return &Device{pack: initialPack(), config: defaultConfig(), observers: map[string]*observer{}}
 }
 
 // Router maps the contract's URIs to their handlers.
@@ -137,7 +140,7 @@ func (d *Device) readings(w mux.ResponseWriter, r *mux.Message) {
 			// Register: notifications carry this token, until the client
 			// cancels or the connection ends.
 			conn := w.Conn()
-			d.observers[key] = observer{conn: conn, token: append(message.Token(nil), r.Token()...)}
+			d.observers[key] = &observer{conn: conn, token: append(message.Token(nil), r.Token()...)}
 			conn.AddOnClose(func() { d.forget(key) })
 		case obsErr == nil && obs == 1:
 			delete(d.observers, key)
@@ -228,37 +231,63 @@ func (d *Device) forget(key string) {
 }
 
 // replace stores a new pack and notifies every observer.
+//
+// At most one notification per observer is on its way (RFC 7641 §4.5.2):
+// over UDP a confirmable one waits for the client's acknowledgement, and a
+// client that has gone answers with a reset (RFC 7641 §3.6) or not at all,
+// until the retransmissions give up. A change while one is out marks the
+// observer stale, and its sender then sends the latest pack. Without that, a
+// client that left without deregistering would gather one waiting goroutine
+// per change, thousands a second under load.
 func (d *Device) replace(p model.SenmlPack) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.pack = p
 	d.seq++
-	seq := d.seq
-	payload, err := p.Encode()
-	obs := make(map[string]observer, len(d.observers))
 	for k, o := range d.observers {
-		obs[k] = o
+		if o.sending {
+			o.stale = true
+			continue
+		}
+		o.sending = true
+		go d.notify(k, o)
 	}
-	d.mu.Unlock()
-	if err != nil {
-		return
-	}
-	// Each notification on its own goroutine: over UDP a confirmable one
-	// waits for the client's acknowledgement, and a client that has gone
-	// answers with a reset (RFC 7641 §3.6) or not at all. Either way the
-	// observer is dropped, and nobody else waits for it.
-	for k, o := range obs {
-		go func() {
+}
+
+// notify sends an observer the current pack, and again while it changed
+// meanwhile. A failed send drops the observer.
+func (d *Device) notify(key string, o *observer) {
+	for {
+		d.mu.Lock()
+		payload, err := d.pack.Encode()
+		seq := d.seq
+		o.stale = false
+		d.mu.Unlock()
+		if err == nil {
 			m := o.conn.AcquireMessage(o.conn.Context())
-			defer o.conn.ReleaseMessage(m)
 			m.SetCode(codes.Content)
 			m.SetToken(o.token)
 			m.SetContentFormat(senmlCBOR)
 			m.SetObserve(seq)
 			m.SetBody(bytes.NewReader(payload))
-			if err := o.conn.WriteMessage(m); err != nil {
-				d.forget(k)
+			err = o.conn.WriteMessage(m)
+			o.conn.ReleaseMessage(m)
+		}
+		d.mu.Lock()
+		if err != nil {
+			if d.observers[key] == o {
+				delete(d.observers, key)
 			}
-		}()
+			o.sending = false
+			d.mu.Unlock()
+			return
+		}
+		if !o.stale {
+			o.sending = false
+			d.mu.Unlock()
+			return
+		}
+		d.mu.Unlock()
 	}
 }
 
