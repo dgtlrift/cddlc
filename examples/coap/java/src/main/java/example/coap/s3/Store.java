@@ -12,7 +12,6 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketAlreadyOwnedByYouException;
 import software.amazon.awssdk.services.s3.model.Event;
-import software.amazon.awssdk.services.s3.model.FilterRuleName;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.TopicConfiguration;
 import software.amazon.awssdk.services.sns.SnsClient;
@@ -94,7 +93,9 @@ public final class Store implements AutoCloseable {
         }
         var t = TopicConfiguration.builder().id(id).topicArn(arn).events(Event.S3_OBJECT_CREATED);
         if (!prefix.isEmpty()) {
-            t.filter(f -> f.key(k -> k.filterRules(r -> r.name(FilterRuleName.PREFIX).value(prefix))));
+            // "prefix", not FilterRuleName.PREFIX ("Prefix"): Ceph's RGW takes only
+            // the lower case, AWS either.
+            t.filter(f -> f.key(k -> k.filterRules(r -> r.name("prefix").value(prefix))));
         }
         List<TopicConfiguration> all = new ArrayList<>();
         for (TopicConfiguration c : s3.getBucketNotificationConfiguration(r -> r.bucket(bucket))

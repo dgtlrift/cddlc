@@ -58,13 +58,20 @@ spec:
         args:
         - s3-gateway
         - --detach
-        - --host=0.0.0.0
-        - --port=5683
-        - --transports=udp
-        - --events-port=8080
-        - --s3=http://rook-ceph-rgw-coap.rook-ceph.svc
-        - --name=$(POD_NAME)
-        - --notify=http://$(POD_NAME).gateway.cddlc-coap.svc:8080/
+        - --host
+        - "0.0.0.0"
+        - --port
+        - "5683"
+        - --transports
+        - udp
+        - --events-port
+        - "8080"
+        - --s3
+        - http://rook-ceph-rgw-coap.rook-ceph.svc
+        - --name
+        - $(POD_NAME)
+        - --notify
+        - http://$(POD_NAME).gateway.cddlc-coap.svc:8080/
         - --create-buckets
         env:
         - name: POD_NAME
@@ -113,11 +120,16 @@ spec:
         args:
         - s3-consumer
         - --detach
-        - --host=0.0.0.0
-        - --events-port=8080
-        - --s3=http://rook-ceph-rgw-coap.rook-ceph.svc
-        - --name=$(POD_NAME)
-        - --notify=http://consumer.cddlc-coap.svc:8080/
+        - --host
+        - "0.0.0.0"
+        - --events-port
+        - "8080"
+        - --s3
+        - http://rook-ceph-rgw-coap.rook-ceph.svc
+        - --name
+        - $(POD_NAME)
+        - --notify
+        - http://consumer.cddlc-coap.svc:8080/
         - --create-buckets
         env:
         - name: POD_NAME
