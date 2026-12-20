@@ -227,5 +227,5 @@ jobs:
         curl -fsSL -o "$RUNNER_TEMP/$deb" "https://github.com/versity/versitygw/releases/download/v$VGW_VERSION/$deb"
         echo "$VGW_SHA256  $RUNNER_TEMP/$deb" | sha256sum -c -
         sudo dpkg -i "$RUNNER_TEMP/$deb"
-        examples/coap/s3/local.sh --seconds 3 -o "$RUNNER_TEMP/s3-logs" \
-          || { tail -n 40 "$RUNNER_TEMP"/s3-logs/*; exit 1; }
+        examples/coap/run.sh --no-build -s s3 --load-seconds 3 -o "$RUNNER_TEMP/s3-run" java \
+          || { tail -n 40 "$RUNNER_TEMP"/s3-run/logs/s3.log "$RUNNER_TEMP"/s3-run/logs/s3/*; exit 1; }
