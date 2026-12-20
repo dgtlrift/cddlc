@@ -40,7 +40,7 @@ impl Backend for GoBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Go", true)?;
-        cddlc_codegen::check_several_rests(module, "Go", false)?;
+        cddlc_codegen::check_several_rests(module, "Go (JSON)", !opts.is_json())?;
         // Members and variants held through a pointer (dgtlrift/cddlc#221).
         POINTERS.with(|p| *p.borrow_mut() = pointer_items(module));
         let name = module.name.as_str();
@@ -1321,7 +1321,13 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
     let typed_rests = module
         .types
         .values()
-        .any(|d| matches!(d, TypeDef::Struct(s) if s.rest.as_ref().is_some_and(|r| !text_rest(r))));
+        .any(|d| matches!(d, TypeDef::Struct(s) if s.rest.iter().chain(&s.more_rests).any(|r| !text_rest(r))));
+    // Maps with several members with computed keys read their entries in
+    // wire order (dgtlrift/cddlc#136).
+    let several_rests = module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if !s.more_rests.is_empty()));
     let regexps = cddlc_codegen::module_regexps(module);
     w.line("import (");
     if opts.is_json() {
@@ -1444,6 +1450,15 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
     }
     if rests {
         for line in [""].into_iter().chain(SORTED_KEYS_HELPER.lines()) {
+            if line.is_empty() {
+                w.blank()
+            } else {
+                w.line(line)
+            }
+        }
+    }
+    if several_rests {
+        for line in [""].into_iter().chain(MAP_KEY_ORDER_HELPER.lines()) {
             if line.is_empty() {
                 w.blank()
             } else {
@@ -2155,8 +2170,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             (f.doc.as_deref(), go_field_name(&f.name), ty)
         })
         .collect();
-    // The map's other entries (dgtlrift/cddlc#82).
-    if let Some(r) = &s.rest {
+    // The map's other entries (dgtlrift/cddlc#82): each computed member's
+    // (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         fields.push((
             Some("The map's other entries."),
             go_field_name(&r.name),
@@ -2242,8 +2258,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             )),
         }
     }
-    // The other entries after the named members, in key order.
-    if let Some(r) = &s.rest {
+    // The other entries after the named members, in key order; each computed
+    // member's in turn (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         let field = format!("v.{}", go_field_name(&r.name));
         // The other entries have text keys: only text named keys can clash.
         let named: Vec<String> = s
@@ -2385,7 +2402,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             }
         }
     }
-    if let Some(r) = &s.rest {
+    if !s.more_rests.is_empty() {
+        emit_routed_rests(w, s, &name, opts);
+    } else if let Some(r) = &s.rest {
         let field = format!("out.{}", go_field_name(&r.name));
         let named: Vec<String> = s.fields.iter().map(|f| go_key(&f.key, opts)).collect();
         w.line("for k, r := range m {");
@@ -2445,6 +2464,85 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
     w.line("}");
     w.blank();
     emit_encode_decode(w, &name, opts);
+}
+
+/// Reads the other entries of a map with several members with computed keys
+/// (dgtlrift/cddlc#136). In wire order, an entry no named member takes goes to
+/// the first of them, in schema order, whose key type it matches and that has
+/// room for it; then each must have its fewest entries.
+fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, name: &str, opts: &CodegenOptions) {
+    let named: Vec<String> = s.fields.iter().map(|f| go_key(&f.key, opts)).collect();
+    w.line("keys, err := mapKeyOrder(r)");
+    w.line("if err != nil {");
+    w.line("    return err");
+    w.line("}");
+    w.line("for _, k := range keys {");
+    w.indent();
+    if !named.is_empty() {
+        w.line("switch k {");
+        w.line(&format!("case {}:", named.join(", ")));
+        w.line("    continue");
+        w.line("}");
+    }
+    w.line("r := m[k]");
+    w.line("kr, err := marshal(k)");
+    w.line("if err != nil {");
+    w.line("    return err");
+    w.line("}");
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let field = format!("out.{}", go_field_name(&r.name));
+        // A member with a most entries takes one only while it has room.
+        let max = cddlc_ir::member_bounds(&r.occurrence).1;
+        if let Some(max) = max {
+            w.line(&format!("if len({field}) < {max} {{"));
+        } else {
+            w.line("{");
+        }
+        w.indent();
+        w.line(&format!("var kx {}", rest_key_go(r)));
+        w.line("if func() error {");
+        w.indent();
+        emit_decode(w, &r.key_ty, "kr", "kx", "\"\"");
+        w.line("return nil");
+        w.dedent();
+        w.line("}() == nil {");
+        w.indent();
+        w.line(&format!("var x {}", go_type(&r.val_ty)));
+        emit_decode(w, &r.val_ty, "r", "x", "pathSeg(k)");
+        w.line(&format!("if {field} == nil {{"));
+        w.line(&format!(
+            "    {field} = map[{}]{}{{}}",
+            rest_key_go(r),
+            go_type(&r.val_ty)
+        ));
+        w.line("}");
+        w.line(&format!("{field}[kx] = x"));
+        w.line("continue");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+    }
+    w.line(&format!(
+        "return &DecodeError{{Path: \"$\" + pathSeg(k), Expected: {}, Found: diag(r)}}",
+        go_str(&format!("no other members ({name})"))
+    ));
+    w.dedent();
+    w.line("}");
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            w.line(&format!(
+                "if len(out.{}) < {min} {{",
+                go_field_name(&r.name)
+            ));
+            w.line(&format!(
+                "    return &DecodeError{{Path: \"$\", Expected: {}, Found: diag(whole)}}",
+                go_str(&format!("at least {min} entries for '{}' ({name})", r.name))
+            ));
+            w.line("}");
+        }
+    }
 }
 
 /// A record's marshal / unmarshal methods (RFC 8610 §3.4): an array of the
@@ -3206,7 +3304,8 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         if let Some(v) = uint {
             w.line(&set(v, Some("u")));
             w.line("return nil");
-        } else if let Some(v) = int {
+        } else if let Some(v) = int.filter(|v| !negative_only(&v.constraints)) {
+            // A `nint` alternative takes no unsigned integer.
             w.line("if u <= 9223372036854775807 {");
             w.line(&format!("    {}", set(v, Some("int64(u)"))));
             w.line("    return nil");
@@ -3614,6 +3713,34 @@ func encodeEntries(keys, vals [][]byte) ([]byte, error) {
 }"#;
 
 /// A map's other entries are written in key order.
+const MAP_KEY_ORDER_HELPER: &str = r#"// mapKeyOrder returns a CBOR map's keys in the order they're written: which
+// member with a computed key an entry goes to depends on the entries before it
+// (dgtlrift/cddlc#136).
+func mapKeyOrder(r []byte) ([]mapKey, error) {
+	_, n, p, ok := cborHead(r, 0)
+	if !ok {
+		return nil, decErr(r, "a well-formed map")
+	}
+	var keys []mapKey
+	for i := 0; (n < 0 && p < len(r) && r[p] != 0xff) || (n >= 0 && i < n); i++ {
+		kEnd, ok := cborSkip(r, p)
+		if !ok {
+			return nil, decErr(r, "a well-formed map")
+		}
+		vEnd, ok := cborSkip(r, kEnd)
+		if !ok {
+			return nil, decErr(r, "a well-formed map")
+		}
+		var k mapKey
+		if err := cbor.Unmarshal(r[p:kEnd], &k); err != nil {
+			return nil, &DecodeError{Path: "$", Expected: "a text or integer key", Found: diag(r[p:kEnd])}
+		}
+		keys = append(keys, k)
+		p = vEnd
+	}
+	return keys, nil
+}"#;
+
 const ENCODED_KEY_ORDER_HELPER: &str = r#"// encodedKeyOrder returns m's keys in the order of their CBOR encodings.
 func encodedKeyOrder[K comparable, V any](m map[K]V) []K {
 	keys := make([]K, 0, len(m))
@@ -4080,47 +4207,75 @@ fn go_struct_value(s: &StructDef, module: &IrModule, explicit: bool, depth: usiz
         })
         .collect();
     // One other entry when explicit or when the map needs one; else none (nil).
-    if let Some(r) = &s.rest {
-        if explicit || matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
-            let v = go_value(
-                &r.val_ty,
-                &Occurrence::Required,
-                &[],
-                module,
-                explicit,
-                depth + 1,
-            );
-            // A key no member has: text, or 1000 for an integer key, through an
-            // enum's integer alternative (dgtlrift/cddlc#136).
-            let key = match &r.key_ty {
-                TypeRef::Primitive(Primitive::Tstr) => "\"other-key\"".to_owned(),
-                TypeRef::Primitive(Primitive::Int) => "int64(1000)".to_owned(),
-                TypeRef::Primitive(Primitive::Uint) => "uint64(1000)".to_owned(),
-                TypeRef::Named(n) => match module.get(n) {
-                    Some(TypeDef::Enum(e)) => match e.variants.iter().find(|v| {
-                        matches!(v.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint))
-                            && v.constraints.is_empty()
-                    }) {
-                        Some(v) => format!("New{}{}(1000)", go_type_name(n), go_type_name(&v.name)),
-                        None => go_value(
-                            &r.key_ty,
-                            &Occurrence::Required,
-                            &[],
-                            module,
-                            explicit,
-                            depth + 1,
-                        ),
-                    },
-                    _ => go_value(
-                        &r.key_ty,
-                        &Occurrence::Required,
-                        &[],
-                        module,
-                        explicit,
-                        depth + 1,
-                    ),
-                },
-                _ => go_value(
+    // A later computed member gets one only when it needs one, with a key no
+    // member before it takes (dgtlrift/cddlc#136).
+    for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if !((n == 0 && explicit) || min > 0) {
+            continue;
+        }
+        let v = go_value(
+            &r.val_ty,
+            &Occurrence::Required,
+            &[],
+            module,
+            explicit,
+            depth + 1,
+        );
+        let mut entries = Vec::new();
+        for i in 0..min.max(1) {
+            let key = go_rest_test_key(r, module, explicit, depth, n as u64 * 100 + i);
+            entries.push(format!("{key}: {v}"));
+        }
+        fields.push(format!(
+            "{}: map[{}]{}{{{}}}",
+            go_field_name(&r.name),
+            rest_key_go(r),
+            go_type(&r.val_ty),
+            entries.join(", ")
+        ));
+    }
+    format!("{}{{{}}}", go_type_name(&s.name), fields.join(", "))
+}
+
+/// A test key for a map's other entries that no named member has: text, or
+/// 1000 + n for an integer key (-1000 - n when only negative ones fit), through
+/// an enum's integer alternative (dgtlrift/cddlc#136).
+fn go_rest_test_key(
+    r: &cddlc_ir::MapRest,
+    module: &IrModule,
+    explicit: bool,
+    depth: usize,
+    n: u64,
+) -> String {
+    let text = if n == 0 {
+        "\"other-key\"".to_owned()
+    } else {
+        format!("\"other-key-{n}\"")
+    };
+    let int = |cs: &[Constraint]| {
+        if negative_only(cs) {
+            format!("{}", -1000 - n as i64)
+        } else {
+            format!("{}", 1000 + n)
+        }
+    };
+    match &r.key_ty {
+        TypeRef::Primitive(Primitive::Tstr) => text,
+        TypeRef::Primitive(Primitive::Int) => format!("int64({})", int(&[])),
+        TypeRef::Primitive(Primitive::Uint) => format!("uint64({})", int(&[])),
+        TypeRef::Named(name) => match module.get(name) {
+            Some(TypeDef::Enum(e)) => match e.variants.iter().find(|v| {
+                matches!(v.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint))
+                    && (v.constraints.is_empty() || negative_only(&v.constraints))
+            }) {
+                Some(v) => format!(
+                    "New{}{}({})",
+                    go_type_name(name),
+                    go_type_name(&v.name),
+                    int(&v.constraints)
+                ),
+                None => go_value(
                     &r.key_ty,
                     &Occurrence::Required,
                     &[],
@@ -4128,16 +4283,37 @@ fn go_struct_value(s: &StructDef, module: &IrModule, explicit: bool, depth: usiz
                     explicit,
                     depth + 1,
                 ),
-            };
-            fields.push(format!(
-                "{}: map[{}]{}{{{key}: {v}}}",
-                go_field_name(&r.name),
-                rest_key_go(r),
-                go_type(&r.val_ty)
-            ));
-        }
+            },
+            Some(TypeDef::Alias(a))
+                if matches!(a.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint))
+                    && (a.constraints.is_empty() || negative_only(&a.constraints)) =>
+            {
+                format!("{}({})", go_type_name(name), int(&a.constraints))
+            }
+            _ => go_value(
+                &r.key_ty,
+                &Occurrence::Required,
+                &[],
+                module,
+                explicit,
+                depth + 1,
+            ),
+        },
+        _ => go_value(
+            &r.key_ty,
+            &Occurrence::Required,
+            &[],
+            module,
+            explicit,
+            depth + 1,
+        ),
     }
-    format!("{}{{{}}}", go_type_name(&s.name), fields.join(", "))
+}
+
+/// Whether constraints let an integer be only negative (`nint`).
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
 }
 
 /// A Go literal of primitive type `p`, typed so it can't default to `int`.
