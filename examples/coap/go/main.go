@@ -26,6 +26,8 @@ const usage = `usage:
       get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
   coap-device scenario   --uri URI [--pki DIR] [--node NAME]
   coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
+  coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R] [--max-errors PCT]
+                         [--features LIST] [--timeout-ms N]
   coap-device transports
   coap-device capabilities
 
@@ -44,13 +46,13 @@ server dedup yes
 server block yes
 server multicast yes
 server oscore yes
-client con no no load test yet
-client non no no load test yet
-client observe no no load test yet
-client dedup no no load test yet
-client block no no load test yet
-client multicast no no load test yet
-client oscore no no load test yet
+client con yes
+client non yes
+client observe yes
+client dedup no the Go load test doesn't send duplicates yet
+client block yes
+client multicast no the Go load test doesn't do multicast yet
+client oscore no the Go load test doesn't do OSCORE yet
 `
 
 // args are the options every command takes, before or after the command.
@@ -70,11 +72,18 @@ type args struct {
 	mcastIf    string
 	rest       []string
 	pki        *Pki
+	// The load test's.
+	clients   int
+	seconds   float64
+	rate      float64
+	maxErrors float64
+	features  string
 }
 
 func parse(argv []string) (*args, error) {
 	a := &args{host: "127.0.0.1", port: 5683, node: "localhost", count: 3,
-		timeout: 10 * time.Second}
+		timeout: 10 * time.Second, clients: 8, seconds: 10, maxErrors: 0.1,
+		features: strings.Join(loadFeatures, ",")}
 	ids := make([]string, len(Transports))
 	for i, t := range Transports {
 		ids[i] = t.ID
@@ -86,6 +95,13 @@ func parse(argv []string) (*args, error) {
 			return "", fmt.Errorf("%s needs a value", argv[*i-1])
 		}
 		return argv[*i], nil
+	}
+	fnum := func(i *int) (float64, error) {
+		s, err := next(i)
+		if err != nil {
+			return 0, err
+		}
+		return strconv.ParseFloat(s, 64)
 	}
 	num := func(i *int) (int, error) {
 		s, err := next(i)
@@ -124,6 +140,16 @@ func parse(argv []string) (*args, error) {
 			a.mcastIf, err = next(&i)
 		case "--detach":
 			a.detach = true
+		case "--clients":
+			a.clients, err = num(&i)
+		case "--seconds":
+			a.seconds, err = fnum(&i)
+		case "--rate":
+			a.rate, err = fnum(&i)
+		case "--max-errors":
+			a.maxErrors, err = fnum(&i)
+		case "--features":
+			a.features, err = next(&i)
 		default:
 			if a.command == "" {
 				a.command = argv[i]
@@ -207,6 +233,8 @@ func run(argv []string) int {
 		return scenario(a)
 	case "loopback":
 		return loopback(a)
+	case "load":
+		return load(a)
 	case "":
 		return fail("no command")
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/mux"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/tcp"
 	"github.com/plgd-dev/go-coap/v3/udp"
@@ -51,10 +52,25 @@ func replyOf(m *pool.Message) Reply {
 	return r
 }
 
+// blocks512 starts a blockwise transfer over UDP or DTLS with 512-byte blocks,
+// not go-coap's 1024: Californium and libcoap both ask for 512 in their 2.31
+// Continue (RFC 7959 §2.3), and that renegotiation fails both ways.
+//   - go-coap v3.9.2 sends the next block from the wrong offset (num × new
+//     size + new size: 512, not the 1024 it sent), and Californium answers
+//     4.08. Fixed in v3.10.0.
+//   - libcoap 4.3.5b, once go-coap moves to 512 correctly (v3.10.0), answers
+//     the last block with an empty ACK and never sends the response.
+//
+// Starting at 512 leaves nothing to renegotiate.
+var blocks512 = options.WithBlockwise(true, blockwise.SZX512, 3*time.Second)
+
 // Client is the contract's client against one server URI (coaps+tcp://host:port).
 type Client struct {
 	cc      conn
 	timeout time.Duration
+	// non sends the requests non-confirmable (UDP and DTLS; the load test's
+	// /non phase).
+	non bool
 }
 
 func Dial(raw string, pki *Pki, timeout time.Duration) (*Client, error) {
@@ -77,9 +93,9 @@ func Dial(raw string, pki *Pki, timeout time.Duration) (*Client, error) {
 	var cc conn
 	switch t.ID {
 	case "udp":
-		cc, err = udp.Dial(u.Host)
+		cc, err = udp.Dial(u.Host, blocks512)
 	case "dtls":
-		cc, err = dtls.Dial(u.Host, pki.DTLSClient(u.Hostname()))
+		cc, err = dtls.Dial(u.Host, pki.DTLSClient(u.Hostname()), blocks512)
 	case "tcp":
 		cc, err = tcp.Dial(u.Host)
 	case "tls":
@@ -97,6 +113,9 @@ func (c *Client) do(req *pool.Message, err error) (Reply, error) {
 	if err != nil {
 		return Reply{}, err
 	}
+	if c.non {
+		req.SetType(message.NonConfirmable)
+	}
 	defer c.cc.ReleaseMessage(req)
 	resp, err := c.cc.Do(req)
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -108,8 +127,15 @@ func (c *Client) do(req *pool.Message, err error) (Reply, error) {
 	return replyOf(resp), nil
 }
 
+// ctx is a request's context. It runs out at the timeout rather than being
+// canceled when the request returns: go-coap v3.9.2 ends the whole DTLS
+// session, saying nothing, when a datagram arrives for a request whose context
+// was canceled (a late block of a blockwise transfer, say). The returned
+// cancel does nothing; the timeout releases the context. Fixed in v3.10.0.
 func (c *Client) ctx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	_ = cancel
+	return ctx, func() {}
 }
 
 // Get sends a GET, with Accept when accept >= 0.
