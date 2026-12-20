@@ -664,7 +664,7 @@ func splitMap(r []byte) (map[mapKey]raw, error) {
 			return nil, decErr(r, "a well-formed map")
 		}
 		var k mapKey
-		if err := cbor.Unmarshal(r[p:kEnd], &k); err != nil {
+		if err := cbor.Unmarshal(r[p:kEnd], &k); err != nil || !hashable(k) {
 			return nil, &DecodeError{Path: "$", Expected: "a text or integer key", Found: diag(r[p:kEnd])}
 		}
 		if _, dup := m[k]; dup {
@@ -674,6 +674,18 @@ func splitMap(r []byte) (map[mapKey]raw, error) {
 		p = vEnd
 	}
 	return m, nil
+}
+
+// hashable: whether k can be a Go map's key. A byte string, array or map key
+// can't, and would panic splitMap's map instead of failing the decode.
+func hashable(k mapKey) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	_ = map[mapKey]bool{k: true}
+	return true
 }
 
 // splitArray: a CBOR array's items, each as its own bytes.
