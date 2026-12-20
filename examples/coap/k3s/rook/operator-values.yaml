@@ -7,9 +7,9 @@
 # The OSD is a loop device over a file (a test cluster on one disk).
 allowLoopDevices: true
 
-# Object storage only: no block or file volumes, so no CSI drivers.
-csi:
-  installCsiOperator: false
+# The ceph-csi operator stays (the chart's default) though the pipeline uses
+# only object storage: Rook v1.21's controllers watch its CRDs (ClientProfile),
+# and without them the operator restarts every two minutes.
 
 resources:
   limits:

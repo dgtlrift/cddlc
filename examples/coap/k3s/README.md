@@ -21,7 +21,7 @@ devices ──UDP 5683──▶ Service coap (ClientIP affinity)
 
 | File | What |
 |---|---|
-| `rook/operator-values.yaml` | the Rook operator (helm chart v1.21.3): loop devices allowed, no CSI drivers (object storage only) |
+| `rook/operator-values.yaml` | the Rook operator (helm chart v1.21.3), loop devices allowed; it brings the ceph-csi operator, which v1.21 needs even for object storage only |
 | `rook/cluster.yaml` | one-node Ceph v20: one mon, one mgr, one OSD on a loop device, replication 1 |
 | `rook/object-store.yaml` | the S3 API (RGW) and the pipeline's user |
 | `coap/pipeline.yaml` | the gateways (StatefulSet), the consumers (Deployment), their Services |
