@@ -1,0 +1,19 @@
+# The Rook operator (helm chart rook-release/rook-ceph v1.21.3) for the CoAP
+# pipeline's object store on one k3s node (../README.md).
+#
+#   helm install rook-ceph rook-release/rook-ceph --version v1.21.3 \
+#     -n rook-ceph --create-namespace -f operator-values.yaml
+
+# The OSD is a loop device over a file (a test cluster on one disk).
+allowLoopDevices: true
+
+# The ceph-csi operator stays (the chart's default) though the pipeline uses
+# only object storage: Rook v1.21's controllers watch its CRDs (ClientProfile),
+# and without them the operator restarts every two minutes.
+
+resources:
+  limits:
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
