@@ -12,6 +12,8 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketAlreadyOwnedByYouException;
 import software.amazon.awssdk.services.s3.model.Event;
+import software.amazon.awssdk.services.s3.model.ExpirationStatus;
+import software.amazon.awssdk.services.s3.model.LifecycleRule;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.TopicConfiguration;
 import software.amazon.awssdk.services.sns.SnsClient;
@@ -71,6 +73,17 @@ public final class Store implements AutoCloseable {
         } catch (software.amazon.awssdk.services.s3.model.S3Exception e) {
             if (e.statusCode() != 409) throw e;
         }
+    }
+
+    /**
+     * Has the store delete the bucket's objects {@code days} after they're
+     * written (a lifecycle rule; Ceph's RGW runs it once a day). The pipeline's
+     * objects are only needed until the device has its answer.
+     */
+    public void expire(String bucket, int days) {
+        s3.putBucketLifecycleConfiguration(r -> r.bucket(bucket).lifecycleConfiguration(l -> l.rules(
+                LifecycleRule.builder().id("coap-expire").status(ExpirationStatus.ENABLED)
+                        .filter(f -> f.prefix("")).expiration(e -> e.days(days)).build())));
     }
 
     /**

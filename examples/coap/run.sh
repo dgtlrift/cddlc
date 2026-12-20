@@ -11,6 +11,10 @@
 #   load      not by default: each app that has a load test (`<app> load`) runs it
 #             against each app's server, over each transport, here and, with
 #             CDDLC_TEST_HOSTS, against each host's servers and from each host
+#   s3        not by default: the CoAP → S3 pipeline (s3/README.md) on this machine,
+#             with versitygw as the store (VERSITYGW, or versitygw on PATH):
+#             the Java gateway and consumer, then the load test's /s3 phases
+#             (--load-clients and --load-seconds apply)
 #
 # Transports (-t, comma-separated; default all):
 #   clear text:  udp (coap://), tcp (coap+tcp://), sctp (coap+sctp://)
@@ -72,6 +76,7 @@ out=""
 build=1
 langs=()
 load_args=()
+s3_args=()
 mcast_if="${CDDLC_COAP_MCAST_IF:-}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -79,8 +84,8 @@ while [[ $# -gt 0 ]]; do
         -t) transports="$2"; shift 2 ;;
         -o) out="$2"; shift 2 ;;
         --no-build) build=0; shift ;;
-        --load-clients) load_args+=(--clients "$2"); shift 2 ;;
-        --load-seconds) load_args+=(--seconds "$2"); shift 2 ;;
+        --load-clients) load_args+=(--clients "$2"); s3_args+=(--clients "$2"); shift 2 ;;
+        --load-seconds) load_args+=(--seconds "$2"); s3_args+=(--seconds "$2"); shift 2 ;;
         --load-rate) load_args+=(--rate "$2"); shift 2 ;;
         --max-errors) load_args+=(--max-errors "$2"); shift 2 ;;
         --mcast-if) mcast_if="$2"; shift 2 ;;
@@ -490,6 +495,29 @@ if has "$scenarios" load; then
         done
         stop_server "$id"
     done
+fi
+
+# ── Scenario 2c: the CoAP → S3 pipeline on this machine ───────────────────────
+
+if has "$scenarios" s3; then
+    if [[ " ${ready[*]} " != *" java "* ]]; then
+        row s3 java java "s3/*" SKIP "the pipeline is in the Java app, which isn't in this run"
+    elif ! command -v "${VERSITYGW:-versitygw}" >/dev/null; then
+        row s3 java java "s3/*" SKIP "no versitygw (set VERSITYGW, or put it on PATH)"
+    else
+        say "s3: the pipeline on versitygw"
+        log="$out/logs/s3.log"
+        "$here/s3/local.sh" "${s3_args[@]}" -o "$out/logs/s3" >"$log" 2>&1
+        if ! grep -q '^LOAD ' "$log"; then
+            row s3 java java "s3/*" FAIL "no result (see $log and $out/logs/s3)"
+        fi
+        while read -r line; do
+            printf '%s\t%s\t%s\t%s\n' s3 java java "${line#LOAD }" >>"$out/load.tsv"
+            detail="$(echo "$line" | grep -oE '(rps|p50_ms|p99_ms|errors|timeouts|up_p50_ms|down_p50_ms)=[0-9.]+' | paste -sd' ' -)"
+            row s3 java java "$(echo "$line" | awk '{print $2}')" \
+                "$(echo "$line" | grep -q 'result=PASS' && echo PASS || echo FAIL)" "$detail"
+        done < <(grep '^LOAD ' "$log")
+    fi
 fi
 
 # ── Scenario 3: other machines ────────────────────────────────────────────────

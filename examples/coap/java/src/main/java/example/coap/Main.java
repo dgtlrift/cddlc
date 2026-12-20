@@ -34,6 +34,7 @@ public final class Main {
               coap-device s3-load     --uri URI [--pki DIR] [--clients N] [--seconds S] [--modes separate,observe]
                                       [--max-errors PCT]
               S3 OPTIONS: [--region R] [--requests-bucket B] [--responses-bucket B]
+                          [--expire-days N]  (with --create-buckets: the store deletes objects after N days)
                           [--notify URL [--notify-persistent]]  (Ceph: subscribe URL to the bucket's notifications)
 
             LIST is a comma-separated list of udp, tcp, sctp, dtls, tls, dtls-sctp, dtls-group-sctp
@@ -42,6 +43,7 @@ public final class Main {
             coaps+sctp-group.
             --pki DIR holds DIR/NAME.pem and DIR/ca.crt (pki/make-pki.sh); NAME defaults to localhost.
             --port P: coap on P, coaps on P+1 (default 5683; 0 picks free ports).
+            An option's value follows it (--port 5683) or joins it with = (--port=5683).
             """;
 
     private Main() {}
@@ -53,6 +55,7 @@ public final class Main {
     static int run(String[] argv) throws Exception {
         if (argv.length == 0) return usage("");
         Args a = new Args(argv);
+        if (a.unknown != null) return usage("unknown option " + a.unknown);
         if (a.command == null) return usage("no command");
         return switch (a.command) {
             case "server" -> server(a);
@@ -234,6 +237,10 @@ public final class Main {
             if (a.createBuckets) {
                 store.ensureBucket(a.requestsBucket);
                 store.ensureBucket(a.responsesBucket);
+                if (a.expireDays > 0) {
+                    store.expire(a.requestsBucket, a.expireDays);
+                    store.expire(a.responsesBucket, a.expireDays);
+                }
             }
             List<Transport> serve = new ArrayList<>();
             for (Transport t : a.transportsOr("udp")) {
@@ -266,7 +273,10 @@ public final class Main {
             System.out.println("EVENTS " + c.eventsPort());
             // Ceph: one notification for every consumer, to their Service.
             if (a.notify != null) {
-                if (a.createBuckets) store.ensureBucket(a.requestsBucket);
+                if (a.createBuckets) {
+                    store.ensureBucket(a.requestsBucket);
+                    if (a.expireDays > 0) store.expire(a.requestsBucket, a.expireDays);
+                }
                 store.subscribe(a.requestsBucket, "", "coap-consumers", a.notify, a.notifyPersistent);
                 System.out.println("SUBSCRIBED " + a.requestsBucket + " -> " + a.notify);
             }
@@ -372,17 +382,21 @@ public final class Main {
         double alertAbove = 30.0;
         boolean keep;
         boolean createBuckets;
+        int expireDays;
         URI notify;
         boolean notifyPersistent;
         String modes = String.join(",", S3Load.MODES);
         final List<String> routes = new ArrayList<>();
         private boolean transportsGiven;
         final List<String> rest = new ArrayList<>();
+        /** The first option this doesn't know, if any. */
+        String unknown;
         private Pki pki;
         private boolean pkiLoaded;
 
         /** Options go before or after the command. */
         Args(String[] argv) {
+            argv = splitEquals(argv);
             for (int i = 0; i < argv.length; i++) {
                 String s = argv[i];
                 switch (s) {
@@ -420,12 +434,30 @@ public final class Main {
                     case "--notify-persistent" -> notifyPersistent = true;
                     case "--modes" -> modes = argv[++i];
                     case "--route" -> routes.add(argv[++i]);
+                    case "--expire-days" -> expireDays = Integer.parseInt(argv[++i]);
                     default -> {
-                        if (command == null) command = s;
+                        if (s.startsWith("--")) {
+                            if (unknown == null) unknown = s;
+                        } else if (command == null) command = s;
                         else rest.add(s);
                     }
                 }
             }
+        }
+
+        /** {@code --opt=value} as {@code --opt value}. */
+        static String[] splitEquals(String[] argv) {
+            List<String> out = new ArrayList<>();
+            for (String s : argv) {
+                int eq = s.indexOf('=');
+                if (s.startsWith("--") && eq > 2) {
+                    out.add(s.substring(0, eq));
+                    out.add(s.substring(eq + 1));
+                } else {
+                    out.add(s);
+                }
+            }
+            return out.toArray(String[]::new);
         }
 
         List<Transport> transports() {

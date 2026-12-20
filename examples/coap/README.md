@@ -80,6 +80,17 @@ examples/coap/run.sh -s load --load-rate 2000 -t udp,dtls java   # a fixed 2000 
 
 Each run's LOAD lines also go to `load.tsv`, beside `summary.txt`.
 
+5. **s3**, only when asked for (`-s s3`): the CoAP → S3 → consumer → CoAP
+   pipeline ([`s3/README.md`](s3/README.md)), here, with versitygw as the
+   store. It needs the Java app and `versitygw` (on `PATH`, or `VERSITYGW=`);
+   without either, it's a SKIP. One row per response path, with throughput,
+   latency, and each direction's share. CI runs it in the Java job.
+
+```bash
+examples/coap/run.sh -s s3 java                       # 5 s per response path
+examples/coap/run.sh -s s3 --load-seconds 30 --load-clients 32 java
+```
+
 A host needs:
 
 - ssh without a prompt: `ssh -o BatchMode=yes user@host true` must succeed
