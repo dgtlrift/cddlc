@@ -71,6 +71,35 @@ for k3s to pull; see the registry's own notes for logins).
 - **Ceph.** One OSD on one loop file is a test cluster. A real one has OSDs on
   their own disks across nodes, and more RGW instances.
 
+Ceph v20 reports `HEALTH_WARN` here: its monitors still allow the older,
+insecure key types. That doesn't matter for a test cluster.
+
+## Results
+
+All on one laptop (8 CPUs, 31 GB), with Ceph, the pipeline and the load
+clients sharing it. Each load pod runs 8 CoAP clients for 20 s per mode. `up`
+is device to consumer (the PUT, Ceph's notification, the decode); `down` is
+the consumer's ack back to the device. No run had an error or a timeout.
+
+| Gateways | Consumers | Load pods | Mode | Requests | req/s | p50 | p99 | up p50 | down p50 |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | 2 | 2 | separate | 2041 | 102 | 150 ms | 303 ms | 68 ms | 85 ms |
+| 2 | 2 | 2 | observe | 2240 | 112 | 144 ms | 228 ms | 65 ms | 82 ms |
+| 2 | 4 | 2 | separate | 2170 | 109 | 143 ms | 250 ms | 66 ms | 82 ms |
+| 2 | 4 | 2 | observe | 2150 | 108 | 150 ms | 234 ms | 69 ms | 86 ms |
+| 4 | 4 | 4 | separate | 2666 | 133 | 227 ms | 397 ms | 101 ms | 127 ms |
+| 4 | 4 | 4 | observe | 2809 | 141 | 223 ms | 515 ms | 102 ms | 122 ms |
+
+- Every consumer gets work: Ceph's notifications spread over the consumers'
+  Service.
+- More consumers alone add nothing here; the consumers aren't the limit.
+- Doubling the gateways and the load adds about 30 % throughput, and each
+  stage's latency rises by about half. The limit is the one node: a single
+  RGW and one OSD on a loop file, on the CPUs the load also uses.
+- ClientIP affinity can put two load pods on one gateway (in the first run,
+  gateway-1 sat idle). Real devices, many and on their own addresses, spread
+  more evenly.
+
 ## Removing it
 
 ```
