@@ -130,15 +130,16 @@ impl Backend for NodeJsBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Node", true)?;
-        cddlc_codegen::check_several_rests(module, "Node", false)?;
+        cddlc_codegen::check_several_rests(module, "Node (JSON)", !opts.is_json())?;
         REST_NON_TEXT.with(|set| {
             *set.borrow_mut() = module
                 .types
                 .values()
                 .filter_map(|d| match d {
-                    TypeDef::Struct(s) => s.rest.as_ref(),
+                    TypeDef::Struct(s) => Some(s.rest.iter().chain(&s.more_rests)),
                     _ => None,
                 })
+                .flatten()
                 .filter(|r| !cddlc_codegen::rest_keys_are_text(r, module))
                 .filter_map(|r| match &r.key_ty {
                     TypeRef::Named(n) => Some(n.to_string()),
@@ -330,8 +331,9 @@ fn module_needs_float_marking(module: &IrModule) -> bool {
         TypeDef::Struct(s) => {
             s.fields.iter().any(|f| mixed(&f.ty))
                 || s.rest
-                    .as_ref()
-                    .is_some_and(|r| mixed(&r.key_ty) || mixed(&r.val_ty))
+                    .iter()
+                    .chain(&s.more_rests)
+                    .any(|r| mixed(&r.key_ty) || mixed(&r.val_ty))
         }
         TypeDef::Array(a) => mixed(&a.element),
         TypeDef::Map(m) => mixed(&m.key_ty) || mixed(&m.val_ty),
@@ -377,6 +379,12 @@ fn rest_text(r: &cddlc_ir::MapRest) -> bool {
         TypeRef::Named(n) => !REST_NON_TEXT.with(|set| set.borrow().contains(n.as_str())),
         _ => false,
     }
+}
+
+/// Whether constraints let an integer be only negative (`nint`).
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
 }
 
 thread_local! {
@@ -706,7 +714,13 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
                 .values()
                 .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::has_int_keys(s)))
             // Other entries keyed by integers (dgtlrift/cddlc#181).
-            || cddlc_codegen::map_with_non_text_rest(module).is_some();
+            || cddlc_codegen::map_with_non_text_rest(module).is_some()
+            // Several members with computed keys take entries in wire order,
+            // which only the decoded Maps keep (dgtlrift/cddlc#136).
+            || module
+                .types
+                .values()
+                .any(|d| matches!(d, TypeDef::Struct(s) if !s.more_rests.is_empty()));
         if int_keys {
             w.line("]), useMaps: true };");
         } else {
@@ -868,8 +882,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         let prop = to_snake_case(&f.name);
         w.line(&format!("readonly {prop}{opt}: {ty};"));
     }
-    // The map's other entries (dgtlrift/cddlc#82).
-    if let Some(r) = &s.rest {
+    // The map's other entries (dgtlrift/cddlc#82): each computed member's
+    // (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         w.line("/** The map's other entries. */");
         let key = if rest_text(r) {
             "string".to_owned()
@@ -1676,11 +1691,12 @@ fn emit_struct_encode_cbor(
         .map(|f| to_snake_case(&f.name))
         .collect();
     let required = fields.len() - optional.len();
-    let rest_size = s
+    let rest_size: String = s
         .rest
-        .as_ref()
+        .iter()
+        .chain(&s.more_rests)
         .map(|r| format!(" + val.{}.size", to_snake_case(&r.name)))
-        .unwrap_or_default();
+        .collect();
     if optional.is_empty() {
         w.line(&format!("enc.startMap({required}{rest_size});"));
     } else {
@@ -1708,7 +1724,8 @@ fn emit_struct_encode_cbor(
             emit_ts_encode_value(w, &f.ty, &expr, &f.occurrence, opts);
         }
     }
-    if let Some(r) = &s.rest {
+    // Each computed member's entries in turn (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         let named: Vec<String> = s
             .fields
             .iter()
@@ -1882,7 +1899,8 @@ fn emit_struct_decode_cbor(
 
     // With other entries keyed by integers, `1` and `"1"` may both be keys: a
     // named member is read by its key's type (dgtlrift/cddlc#181).
-    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(r));
+    let several = !s.more_rests.is_empty();
+    let typed = several || s.rest.as_ref().is_some_and(|r| !rest_text(r));
     for f in &s.fields {
         let prop = to_snake_case(&f.name);
         let local = field_local(&prop);
@@ -1937,7 +1955,9 @@ fn emit_struct_decode_cbor(
     }
     w.blank();
 
-    if let Some(r) = &s.rest {
+    if several {
+        emit_routed_rests(w, s, iname, opts);
+    } else if let Some(r) = &s.rest {
         let named: Vec<String> = s
             .fields
             .iter()
@@ -1968,13 +1988,98 @@ fn emit_struct_decode_cbor(
         let local = field_local(&prop);
         w.line(&format!("{prop}: {local},"));
     }
-    if let Some(r) = &s.rest {
+    if several {
+        for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            w.line(&format!("{}: {},", to_snake_case(&r.name), rest_local(i)));
+        }
+    } else if let Some(r) = &s.rest {
         w.line(&format!("{}: rest,", to_snake_case(&r.name)));
     }
     w.dedent();
     w.line("};");
     w.dedent();
     w.line("}");
+}
+
+/// The local a decoder holds a map's `i`th computed member's entries in.
+fn rest_local(i: usize) -> String {
+    if i == 0 {
+        "rest".to_owned()
+    } else {
+        format!("rest_{}", i + 1)
+    }
+}
+
+/// Reads the other entries of a map with several members with computed keys
+/// (dgtlrift/cddlc#136). In wire order, an entry no named member takes goes to
+/// the first of them, in schema order, whose key type it matches and that has
+/// room for it; then each must have its fewest entries.
+fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, iname: &str, opts: &CodegenOptions) {
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    for (i, r) in rests.iter().enumerate() {
+        let key = if rest_text(r) {
+            "string".to_owned()
+        } else {
+            ts_typeref(&r.key_ty, opts)
+        };
+        w.line(&format!(
+            "const {} = new Map<{key}, {}>();",
+            rest_local(i),
+            ts_typeref(&r.val_ty, opts)
+        ));
+    }
+    // The decoded map keeps its entries in wire order.
+    w.line("for (const [key, value] of $entries(m)) {");
+    w.indent();
+    w.line(&format!(
+        "if ({}) continue;",
+        named_key_test(&s.fields, "key")
+    ));
+    for (i, r) in rests.iter().enumerate() {
+        let l = rest_local(i);
+        // A member with a most entries takes one only while it has room.
+        match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => w.line(&format!("if ({l}.size < {max}) {{")),
+            None => w.line("{"),
+        }
+        w.indent();
+        let read = if rest_text(r) {
+            "$text(key, at + $seg(key))".to_owned()
+        } else {
+            ts_convert_expr(&r.key_ty, "key", "at + $seg(key)", opts)
+        };
+        w.line(&format!("const k = $tryKey(() => {read});"));
+        w.line("if (k !== $NO_KEY) {");
+        w.indent();
+        w.line(&format!(
+            "{l}.set(k, {});",
+            ts_convert_expr(&r.val_ty, "value", "at + $seg(key)", opts)
+        ));
+        w.line("continue;");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+    }
+    w.line(&format!(
+        "throw new DecodeError(at + $seg(key), {}, $diag(value));",
+        lit(&format!("no other members ({iname})"))
+    ));
+    w.dedent();
+    w.line("}");
+    for (i, r) in rests.iter().enumerate() {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            w.line(&format!(
+                "if ({}.size < {min}) throw new DecodeError(at, {}, $diag(m));",
+                rest_local(i),
+                lit(&format!(
+                    "at least {min} entries for '{}' ({iname})",
+                    r.name
+                ))
+            ));
+        }
+    }
 }
 
 /// CBOR decoders' type checks (dgtlrift/cddlc#164): each returns the value
@@ -2136,6 +2241,18 @@ function $otherKey<T>(read: () => T, value: unknown, at: string, expected: strin
     return read();
   } catch (e) {
     if (e instanceof DecodeError) throw new DecodeError(at, expected, $diag(value));
+    throw e;
+  }
+}
+
+/** An other entry's key read by `read`, or `$NO_KEY` when it isn't of that
+ *  type: the entry goes to another member (dgtlrift/cddlc#136). */
+const $NO_KEY: unique symbol = Symbol("no key");
+function $tryKey<T>(read: () => T): T | typeof $NO_KEY {
+  try {
+    return read();
+  } catch (e) {
+    if (e instanceof DecodeError) return $NO_KEY;
     throw e;
   }
 }
@@ -2657,6 +2774,11 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
             if matches!(&v.ty, TypeRef::Primitive(Primitive::Uint)) {
                 w.line(&format!(
                     "if (n >= 0n) return {{ kind: {vname:?}, value: n }};"
+                ));
+            } else if negative_only(&v.constraints) {
+                // A `nint` alternative takes only negative integers.
+                w.line(&format!(
+                    "if (n < 0n) return {{ kind: {vname:?}, value: n }};"
                 ));
             } else {
                 w.line(&format!("return {{ kind: {vname:?}, value: n }};"));
@@ -3856,14 +3978,16 @@ fn emit_ts_roundtrip_assert(w: &mut IndentWriter, s: &StructDef) {
         let prop = to_snake_case(&f.name);
         w.line(&format!("expect(decoded.{prop}).toEqual(original.{prop});"));
     }
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let prop = to_snake_case(&r.name);
         w.line(&format!("expect(decoded.{prop}).toEqual(original.{prop});"));
     }
 }
 
-/// The `name: value` of a struct's other entries in a test value: one entry
-/// when explicit or when the map needs one, else none.
+/// The `name: value`s of a struct's other entries in a test value: one entry
+/// when explicit or when the map needs one, else none. A later computed member
+/// gets entries only when it needs them, with keys no member before it takes
+/// (dgtlrift/cddlc#136).
 fn ts_rest_value(
     s: &StructDef,
     module: &IrModule,
@@ -3871,36 +3995,86 @@ fn ts_rest_value(
     explicit: bool,
     depth: usize,
 ) -> Option<String> {
-    let r = s.rest.as_ref()?;
-    let prop = to_snake_case(&r.name);
-    Some(
-        if explicit || matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
-            let v = ts_test_value(
-                &r.val_ty,
-                &Occurrence::Required,
-                module,
-                opts,
-                explicit,
-                depth + 1,
-            );
-            let key = if rest_text(r) {
-                "'other-key'".to_owned()
-            } else {
-                // A key of its own type (dgtlrift/cddlc#181).
-                ts_test_value(
-                    &r.key_ty,
-                    &Occurrence::Required,
-                    module,
-                    opts,
-                    explicit,
-                    depth + 1,
-                )
-            };
-            format!("{prop}: new Map([[{key}, {v}]])")
+    s.rest.as_ref()?;
+    let mut parts = Vec::new();
+    for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        let prop = to_snake_case(&r.name);
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if !((n == 0 && explicit) || min > 0) {
+            parts.push(format!("{prop}: new Map()"));
+            continue;
+        }
+        let v = ts_test_value(
+            &r.val_ty,
+            &Occurrence::Required,
+            module,
+            opts,
+            explicit,
+            depth + 1,
+        );
+        let entries: Vec<String> = (0..min.max(1))
+            .map(|i| {
+                let key = ts_rest_test_key(r, module, opts, n as u64 * 100 + i, explicit, depth);
+                format!("[{key}, {v}]")
+            })
+            .collect();
+        parts.push(format!("{prop}: new Map([{}])", entries.join(", ")));
+    }
+    Some(parts.join(", "))
+}
+
+/// A test key for a map's other entries: text, or 1000 + n for an integer key
+/// (-1000 - n when only negative ones fit); the first one is its type's own
+/// test value (dgtlrift/cddlc#181).
+fn ts_rest_test_key(
+    r: &cddlc_ir::MapRest,
+    module: &IrModule,
+    opts: &CodegenOptions,
+    n: u64,
+    explicit: bool,
+    depth: usize,
+) -> String {
+    if rest_text(r) {
+        return if n == 0 {
+            "'other-key'".to_owned()
         } else {
-            format!("{prop}: new Map()")
+            format!("'other-key-{n}'")
+        };
+    }
+    let own = || {
+        ts_test_value(
+            &r.key_ty,
+            &Occurrence::Required,
+            module,
+            opts,
+            explicit,
+            depth + 1,
+        )
+    };
+    if n == 0 {
+        return own();
+    }
+    match &r.key_ty {
+        TypeRef::Primitive(Primitive::Uint | Primitive::Int) => format!("{}n", 1000 + n),
+        TypeRef::Named(name) => match module.get(name) {
+            Some(TypeDef::Alias(a))
+                if matches!(a.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint)) =>
+            {
+                let k = if negative_only(&a.constraints) {
+                    format!("{}n", -1000 - n as i64)
+                } else {
+                    format!("{}n", 1000 + n)
+                };
+                if alias_has_validator(a) {
+                    format!("validate{}({k})", to_pascal_case(name))
+                } else {
+                    k
+                }
+            }
+            _ => own(),
         },
-    )
+        _ => own(),
+    }
 }
 
 /// A test value for one enum variant.
@@ -4356,12 +4530,14 @@ fn ts_valid_constrained_value(
                     _ => {}
                 }
             }
-            Constraint::ValueRangeInt { min, .. } => {
-                if let Some(lo) = min {
+            // The least allowed, or the most when only that is given and it's
+            // negative (`nint`: -1).
+            Constraint::ValueRangeInt { min, max, .. } => {
+                if let Some(v) = min.or(max.filter(|hi| *hi < 0)) {
                     return if opts.is_json() {
-                        format!("{lo}")
+                        format!("{v}")
                     } else {
-                        format!("{lo}n")
+                        format!("{v}n")
                     };
                 }
             }
