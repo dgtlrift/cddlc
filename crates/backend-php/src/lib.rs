@@ -43,7 +43,7 @@ impl Backend for PhpBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "PHP", true)?;
-        cddlc_codegen::check_several_rests(module, "PHP", false)?;
+        cddlc_codegen::check_several_rests(module, "PHP (JSON)", !opts.is_json())?;
         assign_class_names(module);
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
@@ -1127,8 +1127,8 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             docty,
         ));
     }
-    if let Some(r) = &s.rest {
-        let docty = if rest_text(cx, r) {
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let docty = if !rest_pairs(cx, s, r) {
             format!("array<string, {}>", cx.php_type(&r.val_ty))
         } else {
             // Keys of their own type, as [key, value] pairs: a PHP array's
@@ -1233,11 +1233,11 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         }
     }
     // The map's other entries (dgtlrift/cddlc#82): text keys no member has.
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let m = format!("$v->{}", php_prop(&r.name));
         let at = format!("{t}.{}", r.name);
         let named = named_keys(s);
-        if rest_text(cx, r) {
+        if !rest_pairs(cx, s, r) {
             w.line(&format!("foreach ({m} as $k => $x) {{"));
             w.indent();
             w.line(&format!(
@@ -1259,7 +1259,23 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             w.dedent();
             w.line("}");
         }
-        if matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
+        if !s.more_rests.is_empty() {
+            // Each of several members has its fewest and most entries
+            // (dgtlrift/cddlc#136).
+            let (min, max) = cddlc_ir::member_bounds(&r.occurrence);
+            if min > 0 {
+                w.line(&format!(
+                    "if (count({m}) < {min}) {{ R::fail({}, 'needs at least {min} entries, got ' . count({m})); }}",
+                    php_str(&at)
+                ));
+            }
+            if let Some(max) = max {
+                w.line(&format!(
+                    "if (count({m}) > {max}) {{ R::fail({}, 'has more than {max} entries'); }}",
+                    php_str(&at)
+                ));
+            }
+        } else if matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
             w.line(&format!(
                 "if (count({m}) === 0) {{ R::fail({}, 'needs at least one other entry'); }}",
                 php_str(&at)
@@ -1286,6 +1302,13 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
 /// choice (dgtlrift/cddlc#181).
 fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
     cddlc_codegen::rest_keys_are_text(r, cx.module)
+}
+
+/// Whether a member with computed keys holds [key, value] pairs rather than
+/// an array from text key to value: when its keys aren't text, or when the map
+/// has several such members (dgtlrift/cddlc#136).
+fn rest_pairs(cx: &Cx, s: &StructDef, r: &cddlc_ir::MapRest) -> bool {
+    !s.more_rests.is_empty() || !rest_text(cx, r)
 }
 
 /// The named members' keys by type, as PHP list items: texts, and integers
@@ -1345,11 +1368,11 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
             _ => w.line(&format!("$m[] = [{key}, {}];", to_raw(&f.ty, &m, &at))),
         }
     }
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let m = format!("$v->{}", php_prop(&r.name));
         let at = format!("{t}.{}", r.name);
         w.line("$rest = [];");
-        if rest_text(cx, r) {
+        if !rest_pairs(cx, s, r) {
             w.line(&format!("foreach ({m} as $k => $x) {{"));
             w.line(&format!(
                 "    $rest[] = [R::text(R::wantText((string) $k, {})), {}];",
@@ -1382,7 +1405,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
     w.line("{");
     w.indent();
     w.line(&format!("$map = {};", untagged(s.tagged, t)));
-    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
+    let typed = s.rest.as_ref().is_some_and(|r| rest_pairs(cx, s, r));
     if typed {
         // `1` and `"1"` may both be keys: the named members are those whose
         // keys match by type (dgtlrift/cddlc#181).
@@ -1446,7 +1469,12 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
         };
         args.push(format!("{prop}: {expr}"));
     }
-    if let Some(r) = s.rest.as_ref().filter(|_| typed) {
+    if !s.more_rests.is_empty() {
+        emit_routed_rests(w, s, t);
+        for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            args.push(format!("{}: $rest{i}", php_prop(&r.name)));
+        }
+    } else if let Some(r) = s.rest.as_ref().filter(|_| typed) {
         let prop = php_prop(&r.name);
         let (texts, ints) = typed_named_keys(s);
         w.line("$rest = [];");
@@ -1484,6 +1512,54 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
         args.push(format!("{prop}: $rest"));
     }
     emit_new_self(w, &args);
+    w.dedent();
+    w.line("}");
+}
+
+/// Reads the entries no named member takes into `$rest0`, `$rest1`, …: each
+/// into the first member with computed keys, in schema order, whose key type
+/// it matches and that has room for it (dgtlrift/cddlc#136). One no member
+/// takes is an error; each member's fewest entries are `validate`'s to check.
+fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    let (texts, ints) = typed_named_keys(s);
+    for i in 0..rests.len() {
+        w.line(&format!("$rest{i} = [];"));
+    }
+    w.line(&format!(
+        "foreach (R::asPairs($map, {}) as [$k, $x]) {{",
+        php_str(t)
+    ));
+    w.indent();
+    w.line(&format!(
+        "if (R::isNamedKey($k, [{texts}], [{ints}])) {{ continue; }}"
+    ));
+    for (i, r) in rests.iter().enumerate() {
+        match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => w.line(&format!("if (count($rest{i}) < {max}) {{")),
+            None => w.line("{"),
+        }
+        w.indent();
+        w.line(&format!(
+            "$key = R::tryKey(static fn () => {});",
+            from_raw(&r.key_ty, "$k", &format!("{t} key"))
+        ));
+        w.line("if ($key !== null) {");
+        w.indent();
+        w.line(&format!(
+            "$rest{i}[] = R::step(R::keyStep($k), static fn () => [$key[0], {}]);",
+            from_raw(&r.val_ty, "$x", &format!("{t} value"))
+        ));
+        w.line("continue;");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+    }
+    let expected = php_str(&format!("no other members ({t})"));
+    w.line(&format!(
+        "R::step(R::keyStep($k), static fn () => R::bad('', {expected}, $x, {expected}));"
+    ));
     w.dedent();
     w.line("}");
 }
@@ -2179,9 +2255,10 @@ fn emit_class_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
                 ctor(v, None)
             ));
         }
+        // A `nint` alternative takes no unsigned integer (dgtlrift/cddlc#136).
         if let Some(v) = uint {
             w.line(&format!("return {};", ctor(v, Some("$item->v"))));
-        } else if let Some(v) = int {
+        } else if let Some(v) = int.filter(|v| !negative_only(&v.constraints)) {
             w.line(&format!(
                 "if ($item->v >= 0) {{ return {}; }}",
                 ctor(v, Some("$item->v"))
@@ -2898,8 +2975,46 @@ fn php_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
             (v != "null").then(|| format!("{}: {v}", php_prop(&f.name)))
         })
         .collect();
-    // One other entry when explicit or when the map needs one.
-    if let Some(r) = &s.rest {
+    // One other entry when explicit or when the map needs one; with several
+    // members with computed keys, each gets the entries it needs, with keys
+    // the members before it don't take (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            let min = cddlc_ir::member_bounds(&r.occurrence).0 as usize;
+            let count = if n == 0 && explicit { min.max(1) } else { min };
+            let entries: Vec<String> = (0..count)
+                .filter_map(|j| {
+                    let base = 1000 + 100 * n + j;
+                    let k = match &r.key_ty {
+                        _ if rest_text(cx, r) => php_str(&format!("other-key-{n}-{j}")),
+                        TypeRef::Primitive(Primitive::Uint) => base.to_string(),
+                        TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        _ if n == 0 && j == 0 => php_value(
+                            cx,
+                            &r.key_ty,
+                            &Occurrence::Required,
+                            &[],
+                            explicit,
+                            depth + 1,
+                        ),
+                        _ => return None,
+                    };
+                    let v = php_value(
+                        cx,
+                        &r.val_ty,
+                        &Occurrence::Required,
+                        &[],
+                        explicit,
+                        depth + 1,
+                    );
+                    Some(format!("[{k}, {v}]"))
+                })
+                .collect();
+            if !entries.is_empty() {
+                args.push(format!("{}: [{}]", php_prop(&r.name), entries.join(", ")));
+            }
+        }
+    } else if let Some(r) = &s.rest {
         if explicit || matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
             let v = php_value(
                 cx,
@@ -2926,6 +3041,12 @@ fn php_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
         }
     }
     format!("new {}({})", fq(cx, &s.name), args.join(", "))
+}
+
+/// Whether an integer's constraints leave it only negative values: `nint`.
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
 }
 
 fn php_variant_value(cx: &Cx, e: &EnumDef, v: &EnumVariant, depth: usize) -> String {
