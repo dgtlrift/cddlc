@@ -31,7 +31,21 @@ impl Backend for CBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "C", true)?;
-        cddlc_codegen::check_several_rests(module, "C", false)?;
+        cddlc_codegen::check_several_rests(module, "C (JSON)", !opts.is_json())?;
+        for def in module.types.values() {
+            let TypeDef::Struct(s) = def else { continue };
+            if s.more_rests.is_empty() {
+                continue;
+            }
+            for r in s.rest.iter().chain(&s.more_rests) {
+                if c_try_key(&r.key_ty, "k", "&kd", "").is_none() {
+                    return Err(CodegenError::new(format!(
+                        "'{}': C can't yet tell this computed key's type from the others' (dgtlrift/cddlc#136)",
+                        s.name
+                    )));
+                }
+            }
+        }
         DCBOR.with(|d| d.set(opts.dcbor));
         if let Some(msg) = unsupported_recursion(module) {
             return Err(CodegenError::new(msg));
@@ -399,24 +413,20 @@ fn emit_struct_decl(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts
             w.line(&format!("bool {fname}_null;"));
         }
     }
-    // The map's other entries, up to their capacity (dgtlrift/cddlc#82).
-    if let Some(r) = &s.rest {
-        let cap = capacity_value(
-            r.occurrence
-                .capacity()
-                .unwrap_or(&Capacity::Bounded(opts.max_array)),
-            opts.max_array,
-        );
+    // The map's other entries, up to their capacity (dgtlrift/cddlc#82); with
+    // several members with computed keys, each holds those it takes
+    // (dgtlrift/cddlc#136).
+    for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        let cap = rest_cap(r, opts);
         let rname = to_snake_case(&r.name);
-        w.line("/* The map's other entries. */");
-        // Text keys, or integers or a choice of them (dgtlrift/cddlc#136).
-        let key = if text_rest(r) {
-            "cbor_str_t".to_owned()
+        if i == 0 {
+            w.line("/* The map's other entries. */");
         } else {
-            typeref_to_c(&r.key_ty, opts)
-        };
+            w.line("/* Other entries the members before it don't take. */");
+        }
         w.line(&format!(
-            "struct {{ {key} key; {} value; }} {rname}[{cap}];",
+            "struct {{ {} key; {} value; }} {rname}[{cap}];",
+            rest_key_c(r, opts),
             typeref_to_c(&r.val_ty, opts)
         ));
         w.line(&format!("size_t {rname}_count;"));
@@ -1213,6 +1223,7 @@ fn needs_release(name: &str, module: &IrModule) -> bool {
                         .any(|n| go(&n, module, seen))
                     || s.rest
                         .iter()
+                        .chain(&s.more_rests)
                         .flat_map(|r| refs(&r.val_ty))
                         .any(|n| go(&n, module, seen))
             }
@@ -1249,7 +1260,7 @@ fn unsupported_recursion(module: &IrModule) -> Option<String> {
                         return Some(format!("'{name}.{}': C can't hold a recursive member of an inline choice yet (dgtlrift/cddlc#156)", f.name));
                     }
                 }
-                if let Some(r) = &s.rest {
+                for r in s.rest.iter().chain(&s.more_rests) {
                     if indirect(name, &r.val_ty, module) {
                         return Some(format!("'{name}': C can't hold other entries whose value holds '{name}' again yet (dgtlrift/cddlc#156)"));
                     }
@@ -1372,7 +1383,7 @@ fn emit_release_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, pfx: 
                     release(w, &f.ty, &format!("val->{fname}"), false);
                 }
             }
-            if let Some(r) = &st.rest {
+            for r in st.rest.iter().chain(&st.more_rests) {
                 if named_of(&r.val_ty).is_some_and(|n| needs_release(n, module)) {
                     let rname = to_snake_case(&r.name);
                     w.line(&format!(
@@ -1529,6 +1540,54 @@ fn text_rest(r: &cddlc_ir::MapRest) -> bool {
     matches!(r.key_ty, TypeRef::Primitive(Primitive::Tstr))
 }
 
+/// The C type of a map's other entries' keys: text, or integers or a choice
+/// of them (dgtlrift/cddlc#136).
+fn rest_key_c(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> String {
+    if text_rest(r) {
+        "cbor_str_t".to_owned()
+    } else {
+        typeref_to_c(&r.key_ty, opts)
+    }
+}
+
+/// How many of a map's other entries its struct holds.
+fn rest_cap(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> usize {
+    capacity_value(
+        r.occurrence
+            .capacity()
+            .unwrap_or(&Capacity::Bounded(opts.max_array)),
+        opts.max_array,
+    )
+}
+
+/// Whether a choice's alternative takes only negative integers (`nint`):
+/// it mustn't take an unsigned one (dgtlrift/cddlc#136).
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
+}
+
+/// A test that reads a key of type `ty` from `src` into `dest`, true if it
+/// is one; a failed read reports nothing (dgtlrift/cddlc#136).
+fn c_try_key(ty: &TypeRef, dest: &str, src: &str, pfx: &str) -> Option<String> {
+    Some(match ty {
+        TypeRef::Primitive(Primitive::Tstr) => {
+            format!("nanocbor_get_tstr({src}, (const uint8_t **)&{dest}.ptr, &{dest}.len) >= 0")
+        }
+        TypeRef::Primitive(Primitive::Bstr) => {
+            format!("nanocbor_get_bstr({src}, &{dest}.ptr, &{dest}.len) >= 0")
+        }
+        TypeRef::Primitive(Primitive::Uint) => format!("nanocbor_get_uint64({src}, &{dest}) >= 0"),
+        TypeRef::Primitive(Primitive::Int) => format!("nanocbor_get_int64({src}, &{dest}) >= 0"),
+        TypeRef::Primitive(Primitive::Bool) => format!("nanocbor_get_bool({src}, &{dest}) >= 0"),
+        TypeRef::Named(n) => format!(
+            "{pfx}_{}_decode({src}, &{dest}, NULL, NULL) == 0",
+            to_snake_case(n)
+        ),
+        _ => return None,
+    })
+}
+
 /// Writes a map member's key: its text, or an integer key as an integer
 /// (dgtlrift/cddlc#176).
 fn c_key_write(key: &cddlc_ir::FieldKey) -> String {
@@ -1625,11 +1684,12 @@ fn emit_encode_fn(
                     None => w.line(&format!("nanocbor_fmt_array(enc, {req_count}u{opt_sum});")),
                 }
             } else {
-                let rest_count = s
+                let rest_count: String = s
                     .rest
-                    .as_ref()
+                    .iter()
+                    .chain(&s.more_rests)
                     .map(|r| format!(" + val->{}_count", to_snake_case(&r.name)))
-                    .unwrap_or_default();
+                    .collect();
                 let opt_sum: String = opt_fields
                     .iter()
                     .map(|f| {
@@ -1710,7 +1770,7 @@ fn emit_encode_fn(
                     }
                 }
             }
-            if let Some(r) = &s.rest {
+            for r in s.rest.iter().chain(&s.more_rests) {
                 let rname = to_snake_case(&r.name);
                 w.line(&format!(
                     "for (size_t i = 0; i < val->{rname}_count; i++) {{"
@@ -1967,6 +2027,67 @@ fn c_encode_call(p: &Primitive, expr: &str) -> String {
     }
 }
 
+/// The routing of a map's entries among several members with computed keys
+/// (dgtlrift/cddlc#136): an entry no named member takes goes to the first
+/// member, in schema order, whose key type it is and that has room for it.
+fn emit_c_routed_rests(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    pfx: &str,
+    pfx_upper: &str,
+    opts: &CodegenOptions,
+) {
+    w.line("{");
+    w.indent();
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let rname = to_snake_case(&r.name);
+        let cap = rest_cap(r, opts);
+        match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => w.line(&format!("if (out->{rname}_count < {max}) {{")),
+            None => w.line("{"),
+        }
+        w.indent();
+        w.line(&format!("{} k;", rest_key_c(r, opts)));
+        w.line("nanocbor_value_t kd = key_start;");
+        let test = c_try_key(&r.key_ty, "k", "&kd", pfx).expect("checked in generate");
+        w.line(&format!("if ({test}) {{"));
+        w.indent();
+        w.line(&format!(
+            "if (out->{rname}_count >= {cap}) {{ if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_OVERFLOW, \"{rname}\", 0}}); return -1; }}"
+        ));
+        w.line(&format!("out->{rname}[out->{rname}_count].key = k;"));
+        emit_c_decode_field(
+            w,
+            &r.val_ty,
+            &format!("out->{rname}[out->{rname}_count].value"),
+            &[],
+            &rname,
+            pfx,
+            pfx_upper,
+            "&map",
+            opts,
+        );
+        w.line(&format!("out->{rname}_count++;"));
+        w.line("continue;");
+        w.dedent();
+        w.line("}");
+        // A key that isn't this member's type isn't the decode's failure.
+        w.line("cddlc_fail_pos = NULL;");
+        w.dedent();
+        w.line("}");
+    }
+    // No member takes it.
+    w.line("if (cb && cb->on_unknown_field) {");
+    w.indent();
+    w.line("cbor_str_t uk = { (const char*)key_ptr, key_len };");
+    w.line("cb->on_unknown_field(ctx, uk);");
+    w.dedent();
+    w.line("}");
+    w.line("return -1;");
+    w.dedent();
+    w.line("}");
+}
+
 fn emit_decode_fn(
     w: &mut IndentWriter,
     def: &TypeDef,
@@ -2154,7 +2275,10 @@ fn emit_decode_fn(
             // an integer (dgtlrift/cddlc#176).
             // Other entries with typed keys are read again as their key type
             // from where the key starts (dgtlrift/cddlc#136).
-            let typed_rest = s.rest.as_ref().is_some_and(|r| !text_rest(r));
+            // With several members with computed keys, each is tried in turn
+            // on the key (dgtlrift/cddlc#136).
+            let several = !s.more_rests.is_empty();
+            let typed_rest = several || s.rest.as_ref().is_some_and(|r| !text_rest(r));
             let int_keys = cddlc_codegen::has_int_keys(s) || typed_rest;
             if typed_rest {
                 w.line("nanocbor_value_t key_start = map;");
@@ -2224,15 +2348,12 @@ fn emit_decode_fn(
                 w.dedent();
                 w.line("} else");
             }
-            if let Some(r) = &s.rest {
+            if several {
+                emit_c_routed_rests(w, s, &pfx, &pfx_upper, opts);
+            } else if let Some(r) = &s.rest {
                 // Other keys are the map's other entries (dgtlrift/cddlc#82).
                 let rname = to_snake_case(&r.name);
-                let cap = capacity_value(
-                    r.occurrence
-                        .capacity()
-                        .unwrap_or(&Capacity::Bounded(opts.max_array)),
-                    opts.max_array,
-                );
+                let cap = rest_cap(r, opts);
                 if int_keys && !typed_rest {
                     w.line(
                         "if (key_is_int) return -1; /* the other entries have text keys */ else",
@@ -2303,6 +2424,25 @@ fn emit_decode_fn(
                 w.line("return -1;");
                 w.dedent();
                 w.line("}");
+            }
+            // Each member with computed keys has its fewest entries
+            // (dgtlrift/cddlc#136).
+            if several {
+                for r in s.rest.iter().chain(&s.more_rests) {
+                    let min = cddlc_ir::member_bounds(&r.occurrence).0;
+                    if min == 0 {
+                        continue;
+                    }
+                    let rname = to_snake_case(&r.name);
+                    w.line(&format!("if (out->{rname}_count < {min}) {{"));
+                    w.indent();
+                    w.line(&format!(
+                        "if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_MISSING, \"{rname}\", out->{rname}_count}});"
+                    ));
+                    w.line("return -1;");
+                    w.dedent();
+                    w.line("}");
+                }
             }
             w.line("nanocbor_leave_container(dec, &map);");
             w.line("return NANOCBOR_OK;");
@@ -2392,6 +2532,11 @@ fn emit_decode_fn(
                     TypeRef::Primitive(Primitive::Uint) => {
                         format!("nanocbor_get_uint64(&probe, &out->value.{vname})")
                     }
+                    // A `nint` alternative doesn't take an unsigned integer
+                    // (dgtlrift/cddlc#136).
+                    TypeRef::Primitive(Primitive::Int) if negative_only(&v.constraints) => format!(
+                        "(nanocbor_get_type(&probe) == NANOCBOR_TYPE_NINT ? nanocbor_get_int64(&probe, &out->value.{vname}) : -1)"
+                    ),
                     TypeRef::Primitive(Primitive::Int) => {
                         format!("nanocbor_get_int64(&probe, &out->value.{vname})")
                     }
@@ -3096,6 +3241,47 @@ fn emit_c_struct_test(
         ));
         w.line(&format!("original.{fname}_count = {min};"));
     }
+    // Several members with computed keys: each gets the entries it needs,
+    // with keys the members before it don't take (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            let min = (cddlc_ir::member_bounds(&r.occurrence).0 as usize).min(rest_cap(r, opts));
+            let rname = to_snake_case(&r.name);
+            for j in 0..min {
+                let at = format!("original.{rname}[{j}]");
+                let base = 1000 + 100 * n + j;
+                let key = match &r.key_ty {
+                    TypeRef::Primitive(Primitive::Uint) => format!("{base}U"),
+                    TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                    TypeRef::Primitive(Primitive::Tstr) => {
+                        let t = format!("other-key-{n}-{j}");
+                        format!("(cbor_str_t){{ {}, {} }}", q_lit(&t), t.len())
+                    }
+                    _ => continue,
+                };
+                w.line(&format!("{at}.key = {key};"));
+                match &r.val_ty {
+                    TypeRef::Primitive(Primitive::Tstr) => {
+                        w.line(&format!("{at}.value = (cbor_str_t){{ \"x\", 1 }};"))
+                    }
+                    TypeRef::Primitive(Primitive::Bstr | Primitive::Any) => {
+                        w.line(&format!(
+                            "static const uint8_t _{rname}_{j}_cbor[1] = {{0xf6}};"
+                        ));
+                        w.line(&format!(
+                            "{at}.value = (cbor_bytes_t){{ _{rname}_{j}_cbor, 1 }};"
+                        ));
+                    }
+                    t => {
+                        if let Some(v) = c_default_value(t, opts) {
+                            w.line(&format!("{at}.value = {v};"));
+                        }
+                    }
+                }
+                w.line(&format!("original.{rname}_count = {};", j + 1));
+            }
+        }
+    }
     w.blank();
 
     // Encode
@@ -3117,6 +3303,12 @@ fn emit_c_struct_test(
     w.blank();
 
     // Assert equality for scalar fields
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let rname = to_snake_case(&r.name);
+        w.line(&format!(
+            "assert(original.{rname}_count == decoded.{rname}_count);"
+        ));
+    }
     for f in &s.fields {
         let fname = to_snake_case(&f.name);
         if f.occurrence.is_repeated() {
@@ -3172,6 +3364,16 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
     w.line(&format!("{type_name}_t original = {{0}};"));
     if let Some(set) = c_alias_pinned(a) {
         w.line(&format!("original.value = {set};"));
+    } else if let Some(max) = a.constraints.iter().find_map(|c| match c {
+        // A negative-only integer (`nint`): zero isn't one (dgtlrift/cddlc#136).
+        Constraint::ValueRangeInt {
+            max: Some(m),
+            inclusive,
+            ..
+        } if *m < 0 => Some(if *inclusive { *m } else { *m - 1 }),
+        _ => None,
+    }) {
+        w.line(&format!("original.value = {max};"));
     }
     if let Some(n) = tstr_size {
         let s_lit: String = "a".repeat(n);
@@ -3287,6 +3489,10 @@ fn emit_c_enum_test(
             to_screaming_snake(&v.name)
         );
         w.line(&format!("{type_name}_t original = {{ .tag = {vconst} }};"));
+        // A `nint` alternative's zero isn't one (dgtlrift/cddlc#136).
+        if matches!(v.ty, TypeRef::Primitive(Primitive::Int)) && negative_only(&v.constraints) {
+            w.line(&format!("original.value.{} = -1;", to_snake_case(&v.name)));
+        }
         // A pointer alternative points at a zero value of its type
         // (dgtlrift/cddlc#156).
         if indirect(&e.name, &v.ty, module) {
