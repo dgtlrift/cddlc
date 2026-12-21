@@ -643,6 +643,19 @@ final class R
     }
 
     /**
+     * The key `$f` reads, as `[$key]`, or null when it isn't one of `$f`'s
+     * type: a trial of one member with computed keys (dgtlrift/cddlc#136).
+     */
+    public static function tryKey(callable $f): ?array
+    {
+        try {
+            return [$f()];
+        } catch (CddlException $e) {
+            return null;
+        }
+    }
+
+    /**
      * An other entry's key, read by `$f`: one of another type is a member the
      * map doesn't have, as in a struct (dgtlrift/cddlc#318).
      */
