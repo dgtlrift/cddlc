@@ -32,7 +32,7 @@ impl Backend for CSharpBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "C#", true)?;
-        cddlc_codegen::check_several_rests(module, "C#", false)?;
+        cddlc_codegen::check_several_rests(module, "C# (JSON)", !opts.is_json())?;
         // A rule whose class would clash with a member of its JSON converter
         // (`write` → `Write`) is `<module>-<rule>` (dgtlrift/cddlc#191).
         let renamed =
@@ -439,8 +439,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     }
     // The map's other entries (dgtlrift/cddlc#82), typed as in CBOR. In JSON
     // the serializer's extension data carries them as JSON elements, which a
-    // non-public property converts to and from the values' type.
-    if let Some(r) = &s.rest {
+    // non-public property converts to and from the values' type. Several
+    // members with computed keys each hold their own (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         w.line("/// <summary>The map's other entries.</summary>");
         let pname = to_pascal_case(&r.name);
         if opts.is_json() {
@@ -1583,11 +1584,12 @@ fn emit_struct_encode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         s.fields.iter().collect()
     };
 
-    let rest_count = s
+    let rest_count: String = s
         .rest
-        .as_ref()
+        .iter()
+        .chain(&s.more_rests)
         .map(|r| format!(" + this.{}.Count", to_pascal_case(&r.name)))
-        .unwrap_or_default();
+        .collect();
     w.line(&format!(
         "writer.WriteStartMap({required}{present}{rest_count});"
     ));
@@ -1607,7 +1609,7 @@ fn emit_struct_encode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
             emit_cs_encode_value(w, &f.ty, &expr, &f.occurrence, opts);
         }
     }
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let named: Vec<String> = s
             .fields
             .iter()
@@ -1767,10 +1769,16 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     for (i, _) in required.iter().enumerate() {
         w.line(&format!("bool have{i} = false;"));
     }
-    if let Some(r) = &s.rest {
+    let several = !s.more_rests.is_empty();
+    for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
         let key = rest_key_cs(r, opts);
+        let name = if several {
+            format!("rest{i}")
+        } else {
+            "rest".into()
+        };
         w.line(&format!(
-            "var rest = new Dictionary<{key}, {}>({});",
+            "var {name} = new Dictionary<{key}, {}>({});",
             cs_typeref(&r.val_ty, opts),
             cs_dictionary_comparer(&key)
         ));
@@ -1788,9 +1796,13 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     // Other entries with typed keys: the key's encoding is read once, matched
     // against the members, and decoded as the key type if none has it
     // (dgtlrift/cddlc#136).
-    let typed_rest = s.rest.as_ref().filter(|r| !text_rest(r));
+    let typed_rest = s.rest.as_ref().filter(|r| several || !text_rest(r));
     let int_keys = cddlc_codegen::has_int_keys(s) || typed_rest.is_some();
-    if typed_rest.is_some() {
+    if several {
+        // Any key, its step in a path its diagnostic notation (dgtlrift/cddlc#136).
+        w.line("var keyBytes = reader.ReadEncodedValue();");
+        w.line("object key = Cddl_.KeyOf(new CborReader(keyBytes, reader.ConformanceMode));");
+    } else if typed_rest.is_some() {
         w.line("var keyBytes = reader.ReadEncodedValue();");
         w.line("var keyReader = new CborReader(keyBytes, reader.ConformanceMode);");
         w.line("object key = keyReader.PeekState() == CborReaderState.TextString ? keyReader.ReadTextString() : keyReader.ReadInt64();");
@@ -1837,6 +1849,7 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     w.line("default:");
     w.indent();
     match &s.rest {
+        Some(_) if several => emit_routed_rests(w, s, opts),
         Some(r) if typed_rest.is_some() => {
             w.line(&format!(
                 "static {} DecodeKey(CborReader reader) => {};",
@@ -1877,7 +1890,7 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         )),
     }
     // After a `throw`, a `break` is unreachable code (warning CS0162).
-    if s.rest.is_some() {
+    if s.rest.is_some() && !several {
         w.line("break;");
     }
     w.dedent();
@@ -1887,6 +1900,20 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     w.dedent();
     w.line("}"); // for
     w.line("reader.ReadEndMap();");
+    if several {
+        for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            let min = cddlc_ir::member_bounds(&r.occurrence).0;
+            if min > 0 {
+                w.line(&format!(
+                    "if (rest{i}.Count < {min}) throw Cddl_.Fail({});",
+                    q_lit(&format!(
+                        "at least {min} entries for '{}' ({type_name})",
+                        r.name
+                    ))
+                ));
+            }
+        }
+    }
     for (i, f) in required.iter().enumerate() {
         w.line(&format!(
             "if (!have{i}) throw Cddl_.Fail({});",
@@ -1906,7 +1933,11 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         let local = cs_local(&f.name);
         w.line(&format!("{pname} = {local},"));
     }
-    if let Some(r) = &s.rest {
+    if several {
+        for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            w.line(&format!("{} = rest{i},", to_pascal_case(&r.name)));
+        }
+    } else if let Some(r) = &s.rest {
         w.line(&format!("{} = rest,", to_pascal_case(&r.name)));
     }
     w.dedent();
@@ -1914,6 +1945,49 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
 
     w.dedent();
     w.line("}");
+}
+
+/// The `default:` case for several members with computed keys: an entry no
+/// named member takes goes to the first of them, in schema order, whose key
+/// type it matches and that has room for it (dgtlrift/cddlc#136); one no member
+/// takes is an error.
+fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+    let type_name = to_pascal_case(&s.name);
+    for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        w.line(&format!(
+            "static {} DecodeKey{i}(CborReader reader) => {};",
+            rest_key_cs(r, opts),
+            cs_decode_expr(&r.key_ty, opts)
+        ));
+        let room = match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => format!("rest{i}.Count < {max} && "),
+            None => String::new(),
+        };
+        w.line(&format!(
+            "if ({room}Cddl_.TryKey(() => DecodeKey{i}(new CborReader(keyBytes, reader.ConformanceMode)), out var k{i}))"
+        ));
+        w.line("{");
+        w.indent();
+        cs_enter(w, "Cddl_.Seg(key)", &r.val_ty);
+        w.line(&format!(
+            "rest{i}[k{i}] = {};",
+            cs_decode_expr(&r.val_ty, opts)
+        ));
+        cs_leave(w);
+        w.line("break;");
+        w.dedent();
+        w.line("}");
+    }
+    w.line(&format!(
+        "throw Cddl_.Fail({}, Cddl_.Seg(key));",
+        q_lit(&format!("no other members ({type_name})"))
+    ));
+}
+
+/// Whether an integer's constraints leave it only negative values: `nint`.
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
 }
 
 // ── Enum (sealed class hierarchy) ─────────────────────────────────────────────
@@ -2051,6 +2125,15 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, ns: &str, opts: &CodegenOptions)
                 "r => {} == {lit} ? {vname}.Instance : throw new CborContentException(\"not {vname}\"){sep}",
                 cs_decode_expr_from(&v.ty, "r", opts)
             )),
+            // A `nint` alternative takes no unsigned integer (dgtlrift/cddlc#136).
+            None if matches!(v.ty, TypeRef::Primitive(Primitive::Int))
+                && negative_only(&v.constraints) =>
+            {
+                w.line(&format!(
+                    "r => r.PeekState() == CborReaderState.NegativeInteger ? new {vname}({}) : throw new CborContentException(\"not {vname}\"){sep}",
+                    cs_decode_expr_from(&v.ty, "r", opts)
+                ))
+            }
             None => w.line(&format!("r => new {vname}({}){sep}", qualified(cs_decode_expr_from(&v.ty, "r", opts), &v.ty, ns))),
         }
     }
@@ -3541,6 +3624,32 @@ fn emit_cbor_helpers(w: &mut IndentWriter, matched: bool) {
         "        catch (Exception e) when (IsDecodeError(e)) { throw Fail(expected, step); }",
         "    }",
         "",
+        "    /// <summary>A key read by <paramref name=\"read\"/>, if it is one of its type: a",
+        "    /// trial of one member with computed keys, the path left as it was (dgtlrift/cddlc#136).</summary>",
+        "    public static bool TryKey<T>(Func<T> read, out T value)",
+        "    {",
+        "        var depth = Steps.Count;",
+        "        try { value = read(); return true; }",
+        "        catch (Exception e) when (IsDecodeError(e) || e is CborDecodeException)",
+        "        {",
+        "            Steps.RemoveRange(depth, Steps.Count - depth);",
+        "            Expects.RemoveRange(depth, Expects.Count - depth);",
+        "            value = default!;",
+        "            return false;",
+        "        }",
+        "    }",
+        "",
+        "    /// <summary>A map key, to match named members' keys and name a step: text, an",
+        "    /// integer, or another item as its diagnostic notation (dgtlrift/cddlc#136).</summary>",
+        "    public static object KeyOf(CborReader r) => r.PeekState() switch",
+        "    {",
+        "        CborReaderState.TextString => r.ReadTextString(),",
+        "        CborReaderState.UnsignedInteger or CborReaderState.NegativeInteger => r.ReadInt64(),",
+        "        _ => new DiagKey(Diag(r)),",
+        "    };",
+        "",
+        "    sealed record DiagKey(string Text) { public override string ToString() => Text; }",
+        "",
         "    static bool IsDecodeError(Exception e) => e is CborContentException or InvalidOperationException",
         "        or OverflowException or FormatException or CborValidationException;",
         "",
@@ -4314,6 +4423,7 @@ fn emit_struct_tests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions)
         };
         w.line(&format!("{pname} = {val},"));
     }
+    emit_test_rests(w, s, false, opts);
     w.dedent();
     w.line("};");
     if opts.is_json() {
@@ -4344,6 +4454,7 @@ fn emit_struct_tests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions)
         };
         w.line(&format!("{pname} = {val},"));
     }
+    emit_test_rests(w, s, true, opts);
     w.dedent();
     w.line("};");
     if opts.is_json() {
@@ -4388,6 +4499,39 @@ fn emit_struct_tests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions)
             w.line("Assert.NotEmpty(bytes);");
             w.dedent();
             w.line("}");
+        }
+    }
+}
+
+/// With several members with computed keys, the entries each needs, with keys
+/// the members before it don't take (dgtlrift/cddlc#136): a primitive key
+/// each; the first member gets one more when `explicit`.
+fn emit_test_rests(w: &mut IndentWriter, s: &StructDef, explicit: bool, opts: &CodegenOptions) {
+    if s.more_rests.is_empty() || opts.is_json() {
+        return;
+    }
+    for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0 as usize;
+        let count = if n == 0 && explicit { min.max(1) } else { min };
+        let entries: Vec<String> = (0..count)
+            .filter_map(|j| {
+                let base = 1000 + 100 * n + j;
+                let k = match &r.key_ty {
+                    _ if text_rest(r) => q_lit(&format!("other-key-{n}-{j}")),
+                    TypeRef::Primitive(Primitive::Uint) => format!("{base}UL"),
+                    TypeRef::Primitive(Primitive::Int) => format!("-{base}L"),
+                    _ => return None,
+                };
+                let v = cs_default_value(&r.val_ty, &Occurrence::Required, opts);
+                Some(format!("[{k}] = {}", v.trim()))
+            })
+            .collect();
+        if !entries.is_empty() {
+            w.line(&format!(
+                "{} = new() {{ {} }},",
+                to_pascal_case(&r.name),
+                entries.join(", ")
+            ));
         }
     }
 }

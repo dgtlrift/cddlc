@@ -97,7 +97,7 @@ const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[
     (
         "several-keys",
         &[
-            "rs", "py", "go", "java", "ts", "h", "hpp", "swift", "lua", "dart", "php",
+            "rs", "py", "go", "java", "ts", "h", "hpp", "swift", "lua", "dart", "php", "cs",
         ],
         true,
     ),

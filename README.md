@@ -843,8 +843,7 @@ and the test fails when one starts working, so the list stays current.
   goes to the first of them, in schema order, whose key type it matches and that still has
   room for it; each must then have its fewest entries. `cddlc validate`, `cddlc sample`,
   JSON Schema and zod handle them, and so do the Rust, Python, Go, Java, Node.js, C, C++,
-  Swift, Lua, Dart and PHP backends (CBOR). The other backends, and JSON output, refuse
-  them, naming #136, until each holds them.
+  Swift, Lua, Dart, PHP and C# backends (CBOR). JSON output refuses them, naming #136.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
