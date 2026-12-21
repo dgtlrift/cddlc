@@ -842,7 +842,7 @@ and the test fails when one starts working, so the list stays current.
   `{ uint => any, * (nint/text) => any, * uint => any }`): an entry no named member takes
   goes to the first of them, in schema order, whose key type it matches and that still has
   room for it; each must then have its fewest entries. `cddlc validate`, `cddlc sample`,
-  JSON Schema and zod handle them, and so do the Rust, Python, Go, Java and Node.js
+  JSON Schema and zod handle them, and so do the Rust, Python, Go, Java, Node.js and C
   backends (CBOR). The other backends, and JSON output, refuse them, naming #136, until
   each holds them.
 ### Validator gaps (`cddlc validate`)
