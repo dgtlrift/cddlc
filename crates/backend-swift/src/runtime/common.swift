@@ -652,6 +652,12 @@ public enum Cddl {
         return m
     }
 
+    /// A key read by `f` as a member's key type, or nil if it isn't one: with
+    /// several members with computed keys, the next is tried (dgtlrift/cddlc#136).
+    public static func tryKey<T>(_ f: () throws -> T) -> T? {
+        try? f()
+    }
+
     /// An other entry's key, read by `f`: one of another type is a member the
     /// map doesn't have, as in a struct.
     public static func otherKey<T>(_ value: CddlItem, _ expected: String, _ f: () throws -> T) throws -> T {
