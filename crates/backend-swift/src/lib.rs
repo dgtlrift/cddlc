@@ -49,7 +49,7 @@ impl Backend for SwiftBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Swift", true)?;
-        cddlc_codegen::check_several_rests(module, "Swift", false)?;
+        cddlc_codegen::check_several_rests(module, "Swift (JSON)", !opts.is_json())?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let target = swift_module(name, opts.namespace.as_deref());
@@ -551,7 +551,7 @@ pub fn case_names(e: &EnumDef) -> Vec<String> {
 
 /// Each member's property, unique within the struct, and its other entries'
 /// property, if it has them.
-pub fn prop_names(s: &StructDef) -> (Vec<String>, Option<String>) {
+pub fn prop_names(s: &StructDef) -> (Vec<String>, Vec<String>) {
     let mut used = HashSet::new();
     let mut uniq = |base: String| {
         let mut c = base.clone();
@@ -563,7 +563,13 @@ pub fn prop_names(s: &StructDef) -> (Vec<String>, Option<String>) {
         c
     };
     let fields = s.fields.iter().map(|f| uniq(swift_prop(&f.name))).collect();
-    let rest = s.rest.as_ref().map(|r| uniq(swift_prop(&r.name)));
+    // Each member with computed keys (dgtlrift/cddlc#136).
+    let rest = s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .map(|r| uniq(swift_prop(&r.name)))
+        .collect();
     (fields, rest)
 }
 
@@ -1282,6 +1288,13 @@ fn boxed(cx: &Cx, s: &StructDef, f: &FieldDef) -> bool {
     cddlc_codegen::is_indirect(&s.name, &f.ty, cx.module)
 }
 
+/// Whether a choice's alternative takes only negative integers (`nint`):
+/// it mustn't take an unsigned one (dgtlrift/cddlc#136).
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
+}
+
 /// The type of a map's other entries.
 fn rest_type(cx: &Cx, r: &cddlc_ir::MapRest) -> String {
     format!(
@@ -1301,7 +1314,8 @@ fn rest_key_type(cx: &Cx, r: &cddlc_ir::MapRest) -> String {
 
 fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     let t = cx.type_name(&s.name);
-    let (props, rest_prop) = prop_names(s);
+    let (props, rest_props) = prop_names(s);
+    let rests: Vec<&cddlc_ir::MapRest> = s.rest.iter().chain(&s.more_rests).collect();
     let kind = if s.encoding == StructEncoding::Array {
         "array"
     } else {
@@ -1332,8 +1346,12 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             w.line(&format!("public var {p}: {ty}"));
         }
     }
-    if let (Some(r), Some(p)) = (&s.rest, &rest_prop) {
-        w.line("/// The map's other entries, in order.");
+    for (i, (r, p)) in rests.iter().zip(&rest_props).enumerate() {
+        if i == 0 {
+            w.line("/// The map's other entries, in order.");
+        } else {
+            w.line("/// Other entries the members before it don't take, in order.");
+        }
         w.line(&format!("public var {p}: {}", rest_type(cx, r)));
     }
     w.blank();
@@ -1347,7 +1365,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             None => format!("{p}: {ty}"),
         });
     }
-    if let (Some(r), Some(p)) = (&s.rest, &rest_prop) {
+    for (r, p) in rests.iter().zip(&rest_props) {
         params.push(format!("{p}: {} = []", rest_type(cx, r)));
     }
     w.line(&format!("public init({}) {{", params.join(", ")));
@@ -1359,7 +1377,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             w.line(&format!("self.{p} = {p}"));
         }
     }
-    if let Some(p) = &rest_prop {
+    for p in &rest_props {
         w.line(&format!("self.{p} = {p}"));
     }
     w.dedent();
@@ -1415,7 +1433,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         }
     }
     // The map's other entries: keys no member has.
-    if let (Some(r), Some(p)) = (&s.rest, &rest_prop) {
+    for (r, p) in rests.iter().zip(&rest_props) {
         let m = format!("v.{p}");
         let at = format!("{t}.{}", r.name);
         if rest_text(cx, r) {
@@ -1444,7 +1462,22 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             w.dedent();
             w.line("}");
         }
-        if matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
+        if rests.len() > 1 {
+            // Each member with computed keys has from its fewest to its most
+            // entries (dgtlrift/cddlc#136).
+            let (min, max) = cddlc_ir::member_bounds(&r.occurrence);
+            let at = swift_str(&at);
+            if min > 0 {
+                w.line(&format!(
+                    "if {m}.count < {min} {{ try Cddl.fail({at}, \"needs at least {min} entries, got \\({m}.count)\") }}"
+                ));
+            }
+            if let Some(max) = max {
+                w.line(&format!(
+                    "if {m}.count > {max} {{ try Cddl.fail({at}, \"has more than {max} entries, got \\({m}.count)\") }}"
+                ));
+            }
+        } else if matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
             w.line(&format!(
                 "if {m}.isEmpty {{ try Cddl.fail({}, \"needs at least one other entry\") }}",
                 swift_str(&at)
@@ -1458,7 +1491,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     if s.encoding == StructEncoding::Array {
         emit_record_items(w, cx, s, &t, &props);
     } else {
-        emit_map_items(w, cx, s, &t, &props, rest_prop.as_deref());
+        emit_map_items(w, cx, s, &t, &props, &rest_props);
     }
     emit_encode_decode(w, cx, &t, &t);
     w.dedent();
@@ -1502,8 +1535,9 @@ fn emit_map_items(
     s: &StructDef,
     t: &str,
     props: &[String],
-    rest_prop: Option<&str>,
+    rest_props: &[String],
 ) {
+    let rests: Vec<&cddlc_ir::MapRest> = s.rest.iter().chain(&s.more_rests).collect();
     let prop_of = |f: &FieldDef| -> &str {
         let i = s
             .fields
@@ -1557,7 +1591,10 @@ fn emit_map_items(
             }
         }
     }
-    if let (Some(r), Some(p)) = (&s.rest, rest_prop) {
+    if !rests.is_empty() {
+        w.line("var rest: [CddlEntry] = []");
+    }
+    for (r, p) in rests.iter().zip(rest_props) {
         let at = format!("{t}.{}", r.name);
         let k = if rest_text(cx, r) {
             E::n("Cddl.text(e.key)")
@@ -1565,7 +1602,6 @@ fn emit_map_items(
             to_item(cx, &r.key_ty, "e.key", &format!("{at} key"))
         };
         let x = to_item(cx, &r.val_ty, "e.value", &at);
-        w.line("var rest: [CddlEntry] = []");
         w.line(&format!(
             "for e in v.{p} {{ {} }}",
             stmt(
@@ -1573,6 +1609,8 @@ fn emit_map_items(
                 &format!("rest.append(CddlEntry({}, {}))", k.s, x.s)
             )
         ));
+    }
+    if !rests.is_empty() {
         if cx.opts.dcbor {
             w.line("rest = try Cddl.sortPairs(rest)");
         }
@@ -1591,13 +1629,17 @@ fn emit_map_items(
     ));
     w.indent();
     w.line(&format!("let map = {}", untagged(s.tagged, t).tr()));
-    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
+    // With several members with computed keys, each is tried in turn on the
+    // key (dgtlrift/cddlc#136).
+    let several = rests.len() > 1;
+    let typed = several || s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
     if typed {
         // `1` and `"1"` may both be keys: the named members are those whose
         // keys match by type.
         let (texts, ints) = typed_named_keys(s);
         w.line(&format!(
-            "let m = try Cddl.namedMembers(map, {}, [{texts}], [{ints}])",
+            "{} = try Cddl.namedMembers(map, {}, [{texts}], [{ints}])",
+            if s.fields.is_empty() { "_" } else { "let m" },
             swift_str(t)
         ));
     } else {
@@ -1661,7 +1703,12 @@ fn emit_map_items(
         w.line(&format!("let f{i}: {ty} = {}", e.tr()));
         args.push(format!("{}: f{i}", props[i]));
     }
-    if let (Some(r), Some(p)) = (s.rest.as_ref().filter(|_| typed), rest_prop) {
+    if several {
+        emit_routed_rests(w, cx, s, t, &rests);
+        for (i, p) in rest_props.iter().enumerate() {
+            args.push(format!("{p}: rest{}", rest_suffix(i)));
+        }
+    } else if let (Some(r), Some(p)) = (s.rest.as_ref().filter(|_| typed), rest_props.first()) {
         let (texts, ints) = typed_named_keys(s);
         let kt = cx.swift_type(&r.key_ty);
         let vt = cx.swift_type(&r.val_ty);
@@ -1686,7 +1733,7 @@ fn emit_map_items(
         w.dedent();
         w.line("}");
         args.push(format!("{p}: rest"));
-    } else if let (Some(r), Some(p)) = (&s.rest, rest_prop) {
+    } else if let (Some(r), Some(p)) = (&s.rest, rest_props.first()) {
         let vt = cx.swift_type(&r.val_ty);
         w.line(&format!("let named: [String] = [{}]", named_keys(s)));
         w.line(&format!("var rest: [CddlPair<String, {vt}>] = []"));
@@ -1703,6 +1750,75 @@ fn emit_map_items(
         args.push(format!("{p}: rest"));
     }
     emit_validated(w, t, &format!("{t}({})", args.join(", ")));
+    w.dedent();
+    w.line("}");
+}
+
+/// The local a member with computed keys is read into: `rest`, `rest2`, ...
+fn rest_suffix(i: usize) -> String {
+    if i == 0 {
+        String::new()
+    } else {
+        (i + 1).to_string()
+    }
+}
+
+/// The routing of a map's entries among several members with computed keys
+/// (dgtlrift/cddlc#136): an entry no named member takes goes to the first
+/// member, in schema order, whose key type it is and that has room for it.
+fn emit_routed_rests(
+    w: &mut IndentWriter,
+    cx: &Cx,
+    s: &StructDef,
+    t: &str,
+    rests: &[&cddlc_ir::MapRest],
+) {
+    let (texts, ints) = typed_named_keys(s);
+    for (i, r) in rests.iter().enumerate() {
+        w.line(&format!(
+            "var rest{}: {} = []",
+            rest_suffix(i),
+            rest_type(cx, r)
+        ));
+    }
+    w.line(&format!(
+        "for p in try Cddl.asPairs(map, {}) where !Cddl.isNamedKey(p.key, [{texts}], [{ints}]) {{",
+        swift_str(t)
+    ));
+    w.indent();
+    for (i, r) in rests.iter().enumerate() {
+        let local = format!("rest{}", rest_suffix(i));
+        let k = if rest_text(cx, r) {
+            E::t("Cddl.asText(p.key, \"\")")
+        } else {
+            from_item(cx, &r.key_ty, &E::n("p.key"), &format!("{t} key"))
+        };
+        let room = match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => format!("{local}.count < {max}, "),
+            None => String::new(),
+        };
+        w.line(&format!(
+            "if {room}let k: {} = Cddl.tryKey({}) {{",
+            rest_key_type(cx, r),
+            k.closure()
+        ));
+        w.indent();
+        let x = from_item(cx, &r.val_ty, &E::n("p.value"), &format!("{t} value"));
+        w.line(&format!(
+            "let x: {} = {}",
+            cx.swift_type(&r.val_ty),
+            step("Cddl.keyStep(p.key)", &x).tr()
+        ));
+        w.line(&format!("{local}.append(CddlPair(k, x))"));
+        w.line("continue");
+        w.dedent();
+        w.line("}");
+    }
+    // No member takes it.
+    w.line(&format!(
+        "try Cddl.step(Cddl.keyStep(p.key)) {{ try Cddl.bad(\"\", {0}, p.value, {0}) }}",
+        swift_str(&format!("no other members ({t})"))
+    ));
     w.dedent();
     w.line("}");
 }
@@ -2395,7 +2511,9 @@ fn emit_cases_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
         .filter_map(|v| int_literal(v).map(|n| (v, n)))
         .filter(|(_, n)| *n < 0)
         .collect();
-    if !pos_lits.is_empty() || uint.is_some() || int.is_some() || float.is_some() {
+    // A `nint` alternative doesn't take an unsigned integer (dgtlrift/cddlc#136).
+    let uint_int = int.filter(|v| !negative_only(&v.constraints));
+    if !pos_lits.is_empty() || uint.is_some() || uint_int.is_some() || float.is_some() {
         w.line("if case let .uint(n) = item.kind {");
         w.indent();
         for (v, n) in &pos_lits {
@@ -2403,7 +2521,7 @@ fn emit_cases_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
         }
         if let Some(v) = uint {
             w.line(&format!("return .{}(n)", case_of(v)));
-        } else if let Some(v) = int {
+        } else if let Some(v) = uint_int {
             w.line(&format!(
                 "if n <= UInt64(Int64.max) {{ return .{}(Int64(n)) }}",
                 case_of(v)
@@ -3027,7 +3145,7 @@ const MAX_FIXTURE_DEPTH: usize = 4;
 const OMITTED: &str = "nil";
 
 fn swift_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> String {
-    let (props, rest_prop) = prop_names(s);
+    let (props, rest_props) = prop_names(s);
     let mut args: Vec<String> = s
         .fields
         .iter()
@@ -3044,8 +3162,52 @@ fn swift_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> S
             (v != OMITTED).then(|| format!("{p}: {v}"))
         })
         .collect();
-    // One other entry when explicit or when the map needs one.
-    if let (Some(r), Some(p)) = (&s.rest, &rest_prop) {
+    // One other entry when explicit or when the map needs one; with several
+    // members with computed keys, each gets the entries it needs, with keys
+    // the members before it don't take (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        for (n, (r, p)) in s
+            .rest
+            .iter()
+            .chain(&s.more_rests)
+            .zip(&rest_props)
+            .enumerate()
+        {
+            let min = cddlc_ir::member_bounds(&r.occurrence).0 as usize;
+            let count = if n == 0 && explicit { min.max(1) } else { min };
+            let entries: Vec<String> = (0..count)
+                .filter_map(|j| {
+                    let base = 1000 + 100 * n + j;
+                    let k = match &r.key_ty {
+                        _ if rest_text(cx, r) => swift_str(&format!("other-key-{n}-{j}")),
+                        TypeRef::Primitive(Primitive::Uint) => base.to_string(),
+                        TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        _ if n == 0 && j == 0 => swift_value(
+                            cx,
+                            &r.key_ty,
+                            &Occurrence::Required,
+                            &[],
+                            explicit,
+                            depth + 1,
+                        ),
+                        _ => return None,
+                    };
+                    let v = swift_value(
+                        cx,
+                        &r.val_ty,
+                        &Occurrence::Required,
+                        &[],
+                        explicit,
+                        depth + 1,
+                    );
+                    Some(format!("CddlPair({k}, {v})"))
+                })
+                .collect();
+            if !entries.is_empty() {
+                args.push(format!("{p}: [{}]", entries.join(", ")));
+            }
+        }
+    } else if let (Some(r), Some(p)) = (&s.rest, rest_props.first()) {
         if explicit || matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
             let v = swift_value(
                 cx,
