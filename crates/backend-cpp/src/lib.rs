@@ -31,7 +31,7 @@ impl Backend for CppBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "C++", true)?;
-        cddlc_codegen::check_several_rests(module, "C++", false)?;
+        cddlc_codegen::check_several_rests(module, "C++ (JSON)", !opts.is_json())?;
         // A rule named like a runtime type (`ErrorCode`) is `<module>-<rule>`.
         let renamed =
             cddlc_codegen::rename_types(module, &cddlc_codegen::cpp_reserved_renames(module));
@@ -428,14 +428,20 @@ fn emit_struct_hpp(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             }
         })
         .collect();
-    if let Some(r) = &s.rest {
+    // With several members with computed keys, each holds those it takes
+    // (dgtlrift/cddlc#136).
+    for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
         let rname = cddlc_codegen::cpp_ident(&r.name);
         let entry = format!(
             "std::pair<{}, {}>",
             rest_key_cpp(r, opts),
             cpp_typeref(&r.val_ty, opts)
         );
-        w.line("/// The map's other entries.");
+        if i == 0 {
+            w.line("/// The map's other entries.");
+        } else {
+            w.line("/// Other entries the members before it don't take.");
+        }
         if is_heap(opts) {
             w.line(&format!("std::vector<{entry}> {rname}{{}};"));
             eqs.push(format!("{rname} == o.{rname}"));
@@ -1403,7 +1409,7 @@ fn recursive_types(module: &IrModule) -> std::collections::HashSet<String> {
                 .fields
                 .iter()
                 .map(|f| &f.ty)
-                .chain(s.rest.iter().map(|r| &r.val_ty))
+                .chain(s.rest.iter().chain(&s.more_rests).map(|r| &r.val_ty))
                 .collect(),
             TypeDef::Enum(e) => e.variants.iter().map(|v| &v.ty).collect(),
             TypeDef::Array(a) => vec![&a.element],
@@ -1506,7 +1512,7 @@ fn unsupported_recursion(module: &IrModule, opts: &CodegenOptions) -> Option<Str
                         return Some(format!("'{name}.{}': C++ can't hold a recursive member that isn't a named type yet (dgtlrift/cddlc#156)", f.name));
                     }
                 }
-                if let Some(r) = &s.rest {
+                for r in s.rest.iter().chain(&s.more_rests) {
                     if cddlc_codegen::is_indirect(name, &r.val_ty, module) {
                         return Some(format!("'{name}': C++ can't hold other entries whose value holds '{name}' again yet (dgtlrift/cddlc#156)"));
                     }
@@ -1760,6 +1766,33 @@ fn text_rest(r: &cddlc_ir::MapRest) -> bool {
     matches!(r.key_ty, TypeRef::Primitive(Primitive::Tstr))
 }
 
+/// Whether a choice's alternative takes only negative integers (`nint`):
+/// it mustn't take an unsigned one (dgtlrift/cddlc#136).
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
+}
+
+/// How many entries a map's other entries hold now, in `obj`.
+fn rest_len(r: &cddlc_ir::MapRest, obj: &str, opts: &CodegenOptions) -> String {
+    let rname = cddlc_codegen::cpp_ident(&r.name);
+    if is_heap(opts) {
+        format!("{obj}.{rname}.size()")
+    } else {
+        format!("{obj}.{rname}_count")
+    }
+}
+
+/// How many of a map's other entries its struct holds.
+fn rest_cap(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> usize {
+    capacity_value(
+        r.occurrence
+            .capacity()
+            .unwrap_or(&Capacity::Bounded(opts.max_array)),
+        opts.max_array,
+    )
+}
+
 /// The C++ type of a map's other entries' keys.
 fn rest_key_cpp(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> String {
     if text_rest(r) {
@@ -1862,13 +1895,12 @@ fn emit_encode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     None => w.line(&format!("nanocbor_fmt_array(enc, {req_count}u{opt_sum});")),
                 }
             } else {
-                let rest_count = match &s.rest {
-                    Some(r) if is_heap(opts) => {
-                        format!(" + val.{}.size()", cddlc_codegen::cpp_ident(&r.name))
-                    }
-                    Some(r) => format!(" + val.{}_count", cddlc_codegen::cpp_ident(&r.name)),
-                    None => String::new(),
-                };
+                let rest_count: String = s
+                    .rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .map(|r| format!(" + {}", rest_len(r, "val", opts)))
+                    .collect();
                 let opt_sum: String = opt_fields
                     .iter()
                     .map(|f| {
@@ -1931,7 +1963,7 @@ fn emit_encode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     }
                 }
             }
-            if let Some(r) = &s.rest {
+            for r in s.rest.iter().chain(&s.more_rests) {
                 let rname = cddlc_codegen::cpp_ident(&r.name);
                 if is_heap(opts) {
                     w.line(&format!("for (const auto &e : val.{rname}) {{"));
@@ -2316,7 +2348,10 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             // an integer (dgtlrift/cddlc#176).
             // Other entries with typed keys are read again as their key type
             // from where the key starts (dgtlrift/cddlc#136).
-            let typed_rest = s.rest.as_ref().is_some_and(|r| !text_rest(r));
+            // With several members with computed keys, each is tried in turn
+            // on the key (dgtlrift/cddlc#136).
+            let several = !s.more_rests.is_empty();
+            let typed_rest = several || s.rest.as_ref().is_some_and(|r| !text_rest(r));
             let int_keys = cddlc_codegen::has_int_keys(s) || typed_rest;
             if typed_rest {
                 w.line("nanocbor_value_t key_start = map;");
@@ -2384,6 +2419,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             w.line("{");
             w.indent();
             match &s.rest {
+                _ if several => emit_cpp_routed_rests(w, s, opts),
                 // Other keys are the map's other entries (dgtlrift/cddlc#82).
                 Some(r) => {
                     let rname = cddlc_codegen::cpp_ident(&r.name);
@@ -2442,12 +2478,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     if is_heap(opts) {
                         w.line(&format!("out.{rname}.push_back(e);"));
                     } else {
-                        let cap = capacity_value(
-                            r.occurrence
-                                .capacity()
-                                .unwrap_or(&Capacity::Bounded(opts.max_array)),
-                            opts.max_array,
-                        );
+                        let cap = rest_cap(r, opts);
                         w.line(&format!("if (out.{rname}_count >= {cap}) return -1;"));
                         w.line(&format!("out.{rname}[out.{rname}_count++] = e;"));
                     }
@@ -2481,6 +2512,24 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                         to_pascal_case(&s.name)
                     ))
                 ));
+            }
+            // Each member with computed keys has its fewest entries
+            // (dgtlrift/cddlc#136).
+            if several {
+                for r in s.rest.iter().chain(&s.more_rests) {
+                    let min = cddlc_ir::member_bounds(&r.occurrence).0;
+                    if min > 0 {
+                        w.line(&format!(
+                            "if ({} < {min}) {}",
+                            rest_len(r, "out", opts),
+                            cpp_fail(&format!(
+                                "at least {min} entries for '{}' ({})",
+                                r.name,
+                                to_pascal_case(&s.name)
+                            ))
+                        ));
+                    }
+                }
             }
             w.line("nanocbor_leave_container(dec, &map);");
             w.line("return NANOCBOR_OK;");
@@ -2727,7 +2776,9 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
     } else if let Some(v) = e
         .variants
         .iter()
-        .find(|v| payload_is(v, &|p| matches!(p, Primitive::Int)))
+        // A `nint` alternative doesn't take an unsigned integer
+        // (dgtlrift/cddlc#136).
+        .find(|v| payload_is(v, &|p| matches!(p, Primitive::Int)) && !negative_only(&v.constraints))
     {
         w.line(&format!(
             "if (u <= static_cast<uint64_t>(INT64_MAX)) {{ {} }}",
@@ -2910,6 +2961,69 @@ fn cpp_enter_index(w: &mut IndentWriter, index: &str, ty: &TypeRef) {
 
 fn cpp_leave(w: &mut IndentWriter) {
     w.line("detail::leave();");
+}
+
+/// The routing of a map's entries among several members with computed keys
+/// (dgtlrift/cddlc#136): an entry no named member takes goes to the first
+/// member, in schema order, whose key type it is and that has room for it.
+fn emit_cpp_routed_rests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+    // A key that isn't a member's type isn't the decode's failure.
+    w.line("const std::size_t _depth = detail::depth();");
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let rname = cddlc_codegen::cpp_ident(&r.name);
+        match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => w.line(&format!("if ({} < {max}) {{", rest_len(r, "out", opts))),
+            None => w.line("{"),
+        }
+        w.indent();
+        w.line(&format!(
+            "std::pair<{}, {}> e{{}};",
+            rest_key_cpp(r, opts),
+            cpp_typeref(&r.val_ty, opts)
+        ));
+        w.line("if ([&]() -> int {");
+        w.indent();
+        // A trial reports nothing.
+        w.line(
+            "Callbacks _quiet = cb; _quiet.on_error = nullptr; _quiet.on_unknown_field = nullptr;",
+        );
+        w.line("const Callbacks &cb = _quiet; (void)cb;");
+        w.line("nanocbor_value_t kd = key_start;");
+        emit_cpp_decode_field(w, &r.key_ty, "e.first", &[], &r.name, "&kd", opts);
+        w.line("return 0;");
+        w.dedent();
+        w.line("}() == 0) {");
+        w.indent();
+        w.line(&format!(
+            "if (key_is_int) detail::enter_index(key_int, {0}); else detail::enter(key, {0});",
+            q_lit(&cddlc_codegen::cddl_type_text(&r.val_ty))
+        ));
+        emit_cpp_decode_field(w, &r.val_ty, "e.second", &[], &r.name, "&map", opts);
+        cpp_leave(w);
+        if is_heap(opts) {
+            w.line(&format!("out.{rname}.push_back(e);"));
+        } else {
+            w.line(&format!(
+                "if (out.{rname}_count >= {}) return -1;",
+                rest_cap(r, opts)
+            ));
+            w.line(&format!("out.{rname}[out.{rname}_count++] = e;"));
+        }
+        w.line("continue;");
+        w.dedent();
+        w.line("}");
+        w.line("detail::state().steps.resize(_depth);");
+        w.line("detail::state().failed = false;");
+        w.dedent();
+        w.line("}");
+    }
+    // No member takes it.
+    w.line("if (cb.on_unknown_field) cb.on_unknown_field(ctx, key);");
+    w.line("if (key_is_int) detail::enter_index(key_int, \"\"); else detail::enter(key, \"\");");
+    w.line(&cpp_fail(&format!(
+        "no other members ({})",
+        to_pascal_case(&s.name)
+    )));
 }
 
 /// `return detail::fail("...")`: fails, saying what was expected.
@@ -3416,6 +3530,13 @@ fn emit_cpp_type_test(
                     cddlc_ir::Constraint::ValueRangeInt { min: Some(lo), .. } if *lo > 0 => {
                         Some(format!("{}", *lo))
                     }
+                    // A negative-only integer (`nint`): zero isn't one
+                    // (dgtlrift/cddlc#136).
+                    cddlc_ir::Constraint::ValueRangeInt {
+                        max: Some(hi),
+                        inclusive,
+                        ..
+                    } if *hi < 0 => Some(format!("{}", if *inclusive { *hi } else { *hi - 1 })),
                     _ => None,
                 });
                 match value {
@@ -3503,6 +3624,49 @@ fn emit_cpp_type_test(
                         w.line(&format!("original.{fname}.resize({min});"));
                     } else {
                         w.line(&format!("original.{fname}_count = {min};"));
+                    }
+                }
+            }
+            // Several members with computed keys: each gets the entries it
+            // needs, with keys the members before it don't take
+            // (dgtlrift/cddlc#136).
+            if !s.more_rests.is_empty() {
+                for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+                    let min =
+                        (cddlc_ir::member_bounds(&r.occurrence).0 as usize).min(rest_cap(r, _opts));
+                    let rname = cddlc_codegen::cpp_ident(&r.name);
+                    for j in 0..min {
+                        let base = 1000 + 100 * n + j;
+                        let key = match &r.key_ty {
+                            TypeRef::Primitive(Primitive::Uint) => format!("{base}u"),
+                            TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                            TypeRef::Primitive(Primitive::Tstr) => {
+                                format!("std::string_view(\"other-key-{n}-{j}\")")
+                            }
+                            _ => continue,
+                        };
+                        let value = match &r.val_ty {
+                            TypeRef::Primitive(Primitive::Tstr) => "std::string_view(\"x\")".into(),
+                            TypeRef::Primitive(Primitive::Any) => {
+                                "std::string_view(\"\\xf6\", 1)".into()
+                            }
+                            TypeRef::Primitive(Primitive::Uint) => "42u".into(),
+                            TypeRef::Primitive(Primitive::Int) => "-1".into(),
+                            TypeRef::Primitive(Primitive::Bool) => "true".into(),
+                            _ => "{}".to_owned(),
+                        };
+                        let entry = format!(
+                            "std::pair<{}, {}>{{{key}, {value}}}",
+                            rest_key_cpp(r, _opts),
+                            cpp_typeref(&r.val_ty, _opts)
+                        );
+                        if is_heap(_opts) {
+                            w.line(&format!("original.{rname}.push_back({entry});"));
+                        } else {
+                            w.line(&format!(
+                                "original.{rname}[original.{rname}_count++] = {entry};"
+                            ));
+                        }
                     }
                 }
             }
