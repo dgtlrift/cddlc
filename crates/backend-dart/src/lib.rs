@@ -33,7 +33,7 @@ impl Backend for DartBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Dart", true)?;
-        cddlc_codegen::check_several_rests(module, "Dart", false)?;
+        cddlc_codegen::check_several_rests(module, "Dart (JSON)", !opts.is_json())?;
         // A rule whose class would hide a type the generated code uses
         // (`list` → `List`) is `<module>-<rule>` (dgtlrift/cddlc#222).
         let renamed =
@@ -381,8 +381,9 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
         let fname = dart_field(&f.name);
         w.line(&format!("final {dart_type} {fname};"));
     }
-    // The map's other entries (dgtlrift/cddlc#82).
-    if let Some(r) = &s.rest {
+    // The map's other entries (dgtlrift/cddlc#82); with several members with
+    // computed keys, each holds its own (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         w.line("/// The map's other entries.");
         // Keys of their own type (an int, a choice) where they aren't text
         // (dgtlrift/cddlc#181).
@@ -415,7 +416,7 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
                 w.line(&format!("required this.{fname},"));
             }
         }
-        if let Some(r) = &s.rest {
+        for r in s.rest.iter().chain(&s.more_rests) {
             w.line(&format!("this.{} = const {{}},", dart_field(&r.name)));
         }
         w.dedent();
@@ -1245,6 +1246,9 @@ fn emit_struct_from_cbor(
             named_keys(s)
         ));
     }
+    if !s.more_rests.is_empty() {
+        emit_routed_rests(w, module, s, class_name, opts);
+    }
     w.line(&format!("final v = {class_name}("));
     w.indent();
     for f in &s.fields {
@@ -1274,7 +1278,11 @@ fn emit_struct_from_cbor(
             ));
         }
     }
-    if let Some(r) = &s.rest {
+    if !s.more_rests.is_empty() {
+        for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            w.line(&format!("{}: rest{i},", dart_field(&r.name)));
+        }
+    } else if let Some(r) = &s.rest {
         let conv = format!(
             "_step(_seg(e.key), () => {})",
             cbor_from_expr(&r.val_ty, "e.value", module, opts)
@@ -1302,6 +1310,79 @@ fn emit_struct_from_cbor(
     w.line("return v;");
     w.dedent();
     w.line("}");
+}
+
+/// Reads the entries no named member takes into locals `rest0`, `rest1`, …:
+/// each into the first member with computed keys, in schema order, whose key
+/// type it matches and that has room for it (dgtlrift/cddlc#136). One no
+/// member takes is an error, as is a member left short of its fewest entries.
+fn emit_routed_rests(
+    w: &mut IndentWriter,
+    module: &IrModule,
+    s: &StructDef,
+    class_name: &str,
+    opts: &CodegenOptions,
+) {
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    for (i, r) in rests.iter().enumerate() {
+        w.line(&format!(
+            "final rest{i} = <{}, {}>{{}};",
+            rest_key_dart(r, module, opts),
+            typeref_to_dart(&r.val_ty, opts)
+        ));
+    }
+    w.line("for (final e in m.entries) {");
+    w.indent();
+    if !s.fields.is_empty() {
+        w.line(&format!("if ({}) continue;", typed_named_test(s, "e.key")));
+    }
+    for (i, r) in rests.iter().enumerate() {
+        let key = if cddlc_codegen::rest_keys_are_text(r, module) {
+            "_text(e.key)".to_owned()
+        } else {
+            cbor_from_expr(&r.key_ty, "e.key", module, opts)
+        };
+        let val = cbor_from_expr(&r.val_ty, "e.value", module, opts);
+        let room = match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => format!("if (rest{i}.length < {max}) "),
+            None => String::new(),
+        };
+        w.line(&format!("{room}{{"));
+        w.indent();
+        w.line(&format!("final k = _tryKey(() => {key});"));
+        w.line("if (k != null) {");
+        w.indent();
+        w.line(&format!("rest{i}[k.$1] = _step(_seg(e.key), () => {val});"));
+        w.line("continue;");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+    }
+    w.line(&format!(
+        "throw DecodeError('no other members ({class_name})', e.value)..steps.insert(0, _seg(e.key));"
+    ));
+    w.dedent();
+    w.line("}");
+    for (i, r) in rests.iter().enumerate() {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            w.line(&format!(
+                "if (rest{i}.length < {min}) throw DecodeError(\"at least {min} entries for '{}' ({class_name})\", m);",
+                r.name
+            ));
+        }
+    }
+}
+
+/// The Dart type of a member's computed keys: text keys as `String`, others
+/// of their own type (dgtlrift/cddlc#181).
+fn rest_key_dart(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptions) -> String {
+    if cddlc_codegen::rest_keys_are_text(r, module) {
+        "String".to_owned()
+    } else {
+        typeref_to_dart(&r.key_ty, opts)
+    }
 }
 
 fn emit_struct_to_cbor(
@@ -1339,7 +1420,7 @@ fn emit_struct_to_cbor(
             w.line(&format!("{cbor_key}: {val},"));
         }
     }
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let val = cbor_to_expr(&r.val_ty, "e.value", module, opts);
         let key = if cddlc_codegen::rest_keys_are_text(r, module) {
             "CborString(e.key)".to_owned()
@@ -1817,6 +1898,23 @@ fn emit_enum_cbor(
             ));
             w.dedent();
             w.line("}");
+        } else if negative_only(&int_variants[0].constraints) {
+            // A `nint` alternative takes no unsigned integer (dgtlrift/cddlc#136):
+            // that is the next integer alternative's, if there is one.
+            let vname = to_pascal_case(&int_variants[0].name);
+            w.line(&format!(
+                "if (v.toBigInt().isNegative) return {class_name}.{vname}(v.toInt());"
+            ));
+            if let Some(v2) = int_variants
+                .iter()
+                .skip(1)
+                .find(|v2| variant_int_literal(&v2.name).is_none())
+            {
+                w.line(&format!(
+                    "return {class_name}.{}(v.toInt());",
+                    to_pascal_case(&v2.name)
+                ));
+            }
         } else {
             let vname = to_pascal_case(&int_variants[0].name);
             w.line(&format!("return {class_name}.{vname}(v.toInt());"));
@@ -1851,6 +1949,13 @@ fn emit_enum_cbor(
     }
     w.dedent();
     w.line("}");
+}
+
+/// Whether an integer's constraints leave it only negative values: `nint`.
+fn negative_only(cs: &[cddlc_ir::Constraint]) -> bool {
+    cs.iter().any(|c| {
+        matches!(c, cddlc_ir::Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0)
+    })
 }
 
 // ── Array ─────────────────────────────────────────────────────────────────────
@@ -1947,6 +2052,48 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
     if skip {
         return;
     }
+    // With several members with computed keys, each gets the entries it
+    // needs, with keys the members before it don't take (dgtlrift/cddlc#136);
+    // a member that needs one this can't make skips the test.
+    let mut routed = Vec::new();
+    if !s.more_rests.is_empty() {
+        for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            let min = cddlc_ir::member_bounds(&r.occurrence).0 as usize;
+            let count = if n == 0 { min.max(1) } else { min };
+            let entries: Vec<String> = (0..count)
+                .map_while(|j| {
+                    let base = 1000 + 100 * n + j;
+                    let k = match &r.key_ty {
+                        _ if cddlc_codegen::rest_keys_are_text(r, module) => {
+                            format!("'other-key-{n}-{j}'")
+                        }
+                        TypeRef::Primitive(Primitive::Uint) => base.to_string(),
+                        TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        _ => return None,
+                    };
+                    let TypeRef::Primitive(_) = &r.val_ty else {
+                        return None;
+                    };
+                    Some(format!(
+                        "{k}: {}",
+                        test_default_for(&r.val_ty, &Occurrence::Required, opts)
+                    ))
+                })
+                .collect();
+            if entries.len() < min {
+                return;
+            }
+            if !entries.is_empty() {
+                routed.push(format!(
+                    "{}: <{}, {}>{{{}}},",
+                    dart_field(&r.name),
+                    rest_key_dart(r, module, opts),
+                    typeref_to_dart(&r.val_ty, opts),
+                    entries.join(", ")
+                ));
+            }
+        }
+    }
 
     w.line(&format!("test('{class_name} roundtrip', () {{"));
     w.indent();
@@ -1985,8 +2132,11 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
         };
         w.line(&format!("{fname}: {default},"));
     }
+    for m in &routed {
+        w.line(m);
+    }
     // One other entry when its value is a primitive.
-    if let Some(r) = &s.rest {
+    if let (Some(r), true) = (&s.rest, s.more_rests.is_empty()) {
         let text = cddlc_codegen::rest_keys_are_text(r, module);
         // A key of its own type where it isn't text (dgtlrift/cddlc#181): a
         // primitive one; a named key type is left out, as a named value is.
@@ -2029,7 +2179,7 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
         let fname = dart_field(&f.name);
         w.line(&format!("expect(decoded.{fname}, equals(obj.{fname}));"));
     }
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let fname = dart_field(&r.name);
         w.line(&format!("expect(decoded.{fname}, equals(obj.{fname}));"));
     }
