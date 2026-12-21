@@ -126,8 +126,12 @@ class LoadTest:
         if "block" in self.features:
             # The large pack first, so a GET before any client's POST gets it.
             async with self.client() as c:
-                await c.post("/3303/0", self.large, SENML_CBOR)
-            out.append(await self.mix(t.id + "/block", BLOCK, False, False, max_error_rate))
+                r = await c.post("/3303/0", self.large, SENML_CBOR)
+            if r.code == "2.04":
+                out.append(await self.mix(t.id + "/block", BLOCK, False, False, max_error_rate))
+            else:
+                why = f"the large pack's first POST: expected 2.04, got {r.code}"
+                out.append(Result(f'LOAD {t.id}/block first_error="{why}"', False))
         for f in ("dedup", "multicast", "oscore"):
             if f in self.features:
                 out.append(skip(f"{t.id}/{f}", f"the Python load test doesn't do {f} yet"))
