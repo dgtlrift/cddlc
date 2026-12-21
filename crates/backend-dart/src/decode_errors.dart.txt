@@ -124,6 +124,16 @@ K _otherKey<K>(MapEntry<CborValue, CborValue> e, K Function(CborValue) f, String
   }
 }
 
+/// The key [f] reads, as a record, or null when it isn't one of [f]'s type: a
+/// trial of one member with computed keys (dgtlrift/cddlc#136).
+(K,)? _tryKey<K>(K Function() f) {
+  try {
+    return (f(),);
+  } on DecodeError {
+    return null;
+  }
+}
+
 /// An array's items, each read by [f].
 List<T> _listOf<T>(CborValue v, T Function(CborValue) f) {
   final l = _list(v);
