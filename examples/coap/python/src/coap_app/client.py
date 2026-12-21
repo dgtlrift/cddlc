@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
 
 import aiocoap
-from aiocoap import Code, Message
+from aiocoap import NON, Code, Message
 
 from .transports import Pki, by_scheme, use_client_certificate
 
@@ -31,7 +31,7 @@ class Reply:
 
 
 class DeviceClient:
-    def __init__(self, base: str, pki: Optional[Pki], timeout: float) -> None:
+    def __init__(self, base: str, pki: Optional[Pki], timeout: float, non: bool = False) -> None:
         self.base = base.rstrip("/")
         self.transport = by_scheme(base)
         if self.transport.unsupported:
@@ -41,6 +41,8 @@ class DeviceClient:
                 raise ValueError(f"{self.transport.id} needs certificates: --pki DIR")
             use_client_certificate(pki)
         self.timeout = timeout
+        # Non-confirmable requests (UDP and DTLS; the load test's /non phase).
+        self.non = non
         self.ctx: Optional[aiocoap.Context] = None
 
     async def __aenter__(self) -> "DeviceClient":
@@ -60,6 +62,15 @@ class DeviceClient:
         accept: Optional[int] = None,
     ) -> Reply:
         req = Message(code=code, uri=self.base + path, payload=payload)
+        if self.non:
+            req.mtype = NON
+        if self.transport.id in ("udp", "dtls"):
+            # Blocks of 512 bytes, not aiocoap's 1024. Californium and libcoap
+            # ask for 512 in their 2.31 Continue (RFC 7959 §2.3), and libcoap
+            # 4.3.5b, after that renegotiation, answers the last block with an
+            # empty ACK and never sends the response. Starting at the size they
+            # want leaves nothing to renegotiate.
+            req.remote.maximum_block_size_exp = 5
         if fmt is not None:
             req.opt.content_format = fmt
         if accept is not None:
