@@ -39,7 +39,7 @@ impl Backend for LuaBackend {
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
         cddlc_codegen::check_rest_keys(module, opts, "Lua", true)?;
-        cddlc_codegen::check_several_rests(module, "Lua", false)?;
+        cddlc_codegen::check_several_rests(module, "Lua (JSON)", !opts.is_json())?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let modname = lua_module_name(name, opts.namespace.as_deref());
@@ -798,6 +798,13 @@ fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
     cddlc_codegen::rest_keys_are_text(r, cx.module)
 }
 
+/// Whether a member with computed keys holds a list of { key, value } pairs
+/// rather than a table from text key to value: when its keys aren't text, or
+/// when the map has several such members (dgtlrift/cddlc#136).
+fn rest_pairs(cx: &Cx, s: &StructDef, r: &cddlc_ir::MapRest) -> bool {
+    !s.more_rests.is_empty() || !rest_text(cx, r)
+}
+
 /// The named members' keys by type, as Lua tables: texts, and integers.
 fn typed_named_keys(s: &StructDef) -> (String, String) {
     let mut texts = Vec::new();
@@ -836,12 +843,14 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     for m in members {
         w.line(&m);
     }
-    if let Some(r) = &s.rest {
-        let what = if rest_text(cx, r) {
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let what = if !rest_pairs(cx, s, r) {
             "a table from text key to value"
         } else {
             // Keys of their own type (an integer, a choice), which a table
-            // can't key reliably (dgtlrift/cddlc#181).
+            // can't key reliably (dgtlrift/cddlc#181); with several members
+            // with computed keys, each holds its entries in wire order
+            // (dgtlrift/cddlc#136).
             "a list of { key, value } pairs"
         };
         w.line(&format!(
@@ -892,8 +901,24 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         }
     }
     // The map's other entries (dgtlrift/cddlc#82): text keys no member has.
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let m = format!("v.{}", lua_member_name(&r.name));
+        // Each of several members has its fewest and most entries
+        // (dgtlrift/cddlc#136).
+        if !s.more_rests.is_empty() {
+            let (min, max) = cddlc_ir::member_bounds(&r.occurrence);
+            let at = lua_str(&format!("{t}.{}", r.name));
+            if min > 0 {
+                w.line(&format!(
+                    "if {m} == nil or #{m} < {min} then R.fail({at}, \"needs at least {min} entries, got \" .. ({m} and #{m} or 0)) end"
+                ));
+            }
+            if let Some(max) = max {
+                w.line(&format!(
+                    "if {m} ~= nil and #{m} > {max} then R.fail({at}, \"has more than {max} entries\") end"
+                ));
+            }
+        }
         let at = format!("{t}.{}", r.name);
         let named: Vec<String> = s
             .fields
@@ -908,7 +933,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         w.line(&format!("if {m} ~= nil then"));
         w.indent();
         w.line(&format!("R.want_table({m}, {})", lua_str(&at)));
-        if rest_text(cx, r) {
+        if !rest_pairs(cx, s, r) {
             w.line(&format!("local named = {{ {} }}", named.join(", ")));
             w.line(&format!("for k, x in pairs({m}) do"));
             w.indent();
@@ -988,11 +1013,11 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             _ => w.line(&format!("m[#m + 1] = {{ {key}, {} }}", to_raw(&f.ty, &m))),
         }
     }
-    if let Some(r) = &s.rest {
+    for r in s.rest.iter().chain(&s.more_rests) {
         let m = format!("v.{}", lua_member_name(&r.name));
         w.line(&format!("if {m} ~= nil then"));
         w.indent();
-        if rest_text(cx, r) {
+        if !rest_pairs(cx, s, r) {
             w.line("local keys = {}");
             w.line(&format!("for k in pairs({m}) do keys[#keys + 1] = k end"));
             w.line("table.sort(keys)");
@@ -1031,7 +1056,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         Some(tag) => format!("R.untag(raw, {}, {})", lua_int(tag.0 as i128), lua_str(&t)),
         None => "raw".into(),
     };
-    let typed = s.rest.as_ref().is_some_and(|r| !rest_text(cx, r));
+    let typed = s.rest.as_ref().is_some_and(|r| rest_pairs(cx, s, r));
     if typed {
         // `1` and `"1"` may both be keys: the named members are those whose
         // keys match by type (dgtlrift/cddlc#181).
@@ -1133,13 +1158,17 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
                 "if not R.is_named_key(p[1], {texts}, {ints}) then"
             ));
             w.indent();
-            w.line(&format!("{field} = {field} or {{}}"));
-            w.line(&format!(
+            if !s.more_rests.is_empty() {
+                emit_routed_rests(w, s, &t);
+            } else {
+                w.line(&format!("{field} = {field} or {{}}"));
+                w.line(&format!(
                 "{field}[#{field} + 1] = {{ R.other_key(function() return {} end, p[2], {}), {} }}",
                 from_raw(&r.key_ty, "p[1]", &format!("{t} key")),
                 lua_str(&format!("no other members ({t})")),
                 from_raw(&r.val_ty, "p[2]", &format!("{t} value"))
             ));
+            }
             w.dedent();
             w.line("end");
             w.dedent();
@@ -1171,6 +1200,43 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     w.dedent();
     w.line("end");
     emit_encode_decode(w, cx, &t);
+}
+
+/// Reads entry `p`, which no named member takes, into the first member with
+/// computed keys, in schema order, whose key type it matches and that has room
+/// for it (dgtlrift/cddlc#136); one no member takes is an error. Each member's
+/// fewest entries are `validate`'s to check.
+fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
+    w.line("local taken = false");
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let field = format!("v.{}", lua_member_name(&r.name));
+        let room = match cddlc_ir::member_bounds(&r.occurrence).1 {
+            Some(max) => format!("not taken and ({field} == nil or #{field} < {max})"),
+            None => "not taken".into(),
+        };
+        w.line(&format!("if {room} then"));
+        w.indent();
+        w.line(&format!(
+            "local ok, k = pcall(function() return {} end)",
+            from_raw(&r.key_ty, "p[1]", &format!("{t} key"))
+        ));
+        w.line("if ok then");
+        w.indent();
+        w.line(&format!("{field} = {field} or {{}}"));
+        w.line(&format!(
+            "{field}[#{field} + 1] = {{ k, {} }}",
+            from_raw(&r.val_ty, "p[2]", &format!("{t} value"))
+        ));
+        w.line("taken = true");
+        w.dedent();
+        w.line("end");
+        w.dedent();
+        w.line("end");
+    }
+    let expected = lua_str(&format!("no other members ({t})"));
+    w.line(&format!(
+        "if not taken then R.fail({expected}, \"found \" .. R.kind_name(p[2]), p[2], {expected}) end"
+    ));
 }
 
 /// A record's `to_raw` / `from_raw` (RFC 8610 §3.4): an array of the members'
@@ -1533,6 +1599,12 @@ pub fn int_literal(v: &EnumVariant) -> Option<i128> {
     }
 }
 
+/// Whether an integer's constraints leave it only negative values: `nint`.
+fn negative_only(cs: &[Constraint]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, Constraint::ValueRangeInt { min: None, max: Some(m), .. } if *m < 0))
+}
+
 /// Whether a variant carries a value (not a text, nil or integer literal).
 pub fn has_payload(v: &EnumVariant) -> bool {
     if int_literal(v).is_some() {
@@ -1748,9 +1820,10 @@ fn emit_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
                 ctor(v, None)
             ));
         }
+        // A `nint` alternative takes no unsigned integer (dgtlrift/cddlc#136).
         if let Some(v) = uint {
             w.line(&format!("return {}", ctor(v, Some("item.v"))));
-        } else if let Some(v) = int {
+        } else if let Some(v) = int.filter(|v| !negative_only(&v.constraints)) {
             w.line(&format!(
                 "if item.v >= 0 then return {} end",
                 ctor(v, Some("item.v"))
@@ -2291,8 +2364,50 @@ fn lua_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
             (v != "nil").then(|| format!("{} = {v}", lua_member_name(&f.name)))
         })
         .collect();
-    // One other entry when explicit or when the map needs one.
-    if let Some(r) = &s.rest {
+    // One other entry when explicit or when the map needs one; with several
+    // members with computed keys, each gets the entries it needs, with keys
+    // the members before it don't take (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            let min = cddlc_ir::member_bounds(&r.occurrence).0 as usize;
+            let count = if n == 0 && explicit { min.max(1) } else { min };
+            let entries: Vec<String> = (0..count)
+                .filter_map(|j| {
+                    let base = 1000 + 100 * n + j;
+                    let k = match &r.key_ty {
+                        _ if rest_text(cx, r) => lua_str(&format!("other-key-{n}-{j}")),
+                        TypeRef::Primitive(Primitive::Uint) => base.to_string(),
+                        TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        _ if n == 0 && j == 0 => lua_value(
+                            cx,
+                            &r.key_ty,
+                            &Occurrence::Required,
+                            &[],
+                            explicit,
+                            depth + 1,
+                        ),
+                        _ => return None,
+                    };
+                    let v = lua_value(
+                        cx,
+                        &r.val_ty,
+                        &Occurrence::Required,
+                        &[],
+                        explicit,
+                        depth + 1,
+                    );
+                    Some(format!("{{ {k}, {v} }}"))
+                })
+                .collect();
+            if !entries.is_empty() {
+                members.push(format!(
+                    "{} = {{ {} }}",
+                    lua_member_name(&r.name),
+                    entries.join(", ")
+                ));
+            }
+        }
+    } else if let Some(r) = &s.rest {
         if explicit || matches!(r.occurrence, Occurrence::OneOrMore { .. }) {
             let v = lua_value(
                 cx,
