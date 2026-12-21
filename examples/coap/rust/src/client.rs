@@ -44,6 +44,13 @@ impl Reply {
     }
 }
 
+/// Block1 is ours, in 512-byte blocks (SZX 5), not coap-rs's: coap-rs fails a
+/// transfer whose server asks for smaller blocks ("negotiating block size is
+/// currently unsupported"), and Californium and libcoap ask for 512; and it
+/// wants Block1 in the final response, which libcoap 4.3.5b leaves out.
+const BLOCK1_SIZE: usize = 512;
+const BLOCK1_SZX: u32 = 5;
+
 /// coap-rs has a client type per transport.
 enum Inner {
     Udp(UdpCoAPClient),
@@ -53,7 +60,12 @@ enum Inner {
 pub struct Client {
     inner: Inner,
     domain: String,
+    /// Requests go non-confirmable (the load test's non phase).
+    pub non: bool,
 }
+
+/// Stops an observation that `observe_start` began.
+pub type ObserveStop = tokio::sync::oneshot::Sender<ObserveMessage>;
 
 impl Client {
     pub async fn open(uri: &str, pki: Option<&Pki>, timeout: Duration) -> Result<Client, String> {
@@ -76,6 +88,7 @@ impl Client {
             Kind::Udp => {
                 let mut c = UdpCoAPClient::new(addr).await.map_err(|e| e.to_string())?;
                 c.set_receive_timeout(timeout);
+                c.set_block1_size(usize::MAX);
                 Inner::Udp(c)
             }
             Kind::Dtls => {
@@ -88,6 +101,7 @@ impl Client {
                     .await
                     .map_err(|e| e.to_string())?;
                 c.set_receive_timeout(timeout);
+                c.set_block1_size(usize::MAX);
                 Inner::Dtls(c)
             }
             Kind::None => return Err(t.unsupported.unwrap_or("unsupported").into()),
@@ -95,6 +109,7 @@ impl Client {
         Ok(Client {
             inner,
             domain: authority.to_string(),
+            non: false,
         })
     }
 
@@ -107,25 +122,83 @@ impl Client {
     ) -> CoapRequest<std::net::SocketAddr> {
         RequestBuilder::new(path, method)
             .domain(self.domain.clone())
+            .confirmable(!self.non)
             .options(opts)
             .data(body)
             .build()
     }
 
-    async fn send(&self, req: CoapRequest<std::net::SocketAddr>) -> Reply {
+    /// One exchange (coap-rs follows Block2), as a packet, or the Reply that
+    /// says why not.
+    async fn exchange(&self, req: CoapRequest<std::net::SocketAddr>) -> Result<Packet, Reply> {
         let r = match &self.inner {
             Inner::Udp(c) => c.send(req).await,
             Inner::Dtls(c) => c.send(req).await,
         };
         match r {
-            Ok(resp) => Reply::of(&resp.message),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Reply {
+            Ok(resp) => Ok(resp.message),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(Reply {
                 code: "timeout".into(),
                 format: None,
                 payload: vec![],
-            },
-            Err(e) => Reply::failed(e),
+            }),
+            Err(e) => Err(Reply::failed(e)),
         }
+    }
+
+    async fn send(&self, req: CoapRequest<std::net::SocketAddr>) -> Reply {
+        match self.exchange(req).await {
+            Ok(p) => Reply::of(&p),
+            Err(r) => r,
+        }
+    }
+
+    /// A PUT or POST, its body in Block1 blocks when it doesn't fit in one.
+    async fn send_body(
+        &self,
+        method: RequestType,
+        path: &str,
+        body: Vec<u8>,
+        format: u32,
+    ) -> Reply {
+        let format = (CoapOption::ContentFormat, uint(format));
+        if body.len() <= BLOCK1_SIZE {
+            return self
+                .send(self.request(method, path, vec![format], Some(body)))
+                .await;
+        }
+        let blocks: Vec<&[u8]> = body.chunks(BLOCK1_SIZE).collect();
+        for (num, chunk) in blocks.iter().enumerate() {
+            let more = num + 1 < blocks.len();
+            let block1 = ((num as u32) << 4) | (u32::from(more) << 3) | BLOCK1_SZX;
+            let req = self.request(
+                method,
+                path,
+                vec![format.clone(), (CoapOption::Block1, uint(block1))],
+                Some(chunk.to_vec()),
+            );
+            let p = match self.exchange(req).await {
+                Ok(p) => p,
+                Err(r) => return r,
+            };
+            let reply = Reply::of(&p);
+            // Every block but the last gets a 2.31 Continue for it.
+            if !more {
+                return reply;
+            }
+            if reply.code != "2.31" {
+                return reply;
+            }
+            match option_uint(&p, CoapOption::Block1) {
+                Some(b) if b >> 4 == num as u32 && b & 7 == BLOCK1_SZX => {}
+                b => {
+                    return Reply::failed(format!(
+                        "block {num}: the 2.31's Block1 is {b:?}, not block {num} of 512 bytes"
+                    ))
+                }
+            }
+        }
+        unreachable!("the last block returns")
     }
 
     pub async fn get(&self, path: &str, accept: Option<u32>) -> Reply {
@@ -137,23 +210,11 @@ impl Client {
     }
 
     pub async fn put(&self, path: &str, body: Vec<u8>, format: u32) -> Reply {
-        self.send(self.request(
-            RequestType::Put,
-            path,
-            vec![(CoapOption::ContentFormat, uint(format))],
-            Some(body),
-        ))
-        .await
+        self.send_body(RequestType::Put, path, body, format).await
     }
 
     pub async fn post(&self, path: &str, body: Vec<u8>, format: u32) -> Reply {
-        self.send(self.request(
-            RequestType::Post,
-            path,
-            vec![(CoapOption::ContentFormat, uint(format))],
-            Some(body),
-        ))
-        .await
+        self.send_body(RequestType::Post, path, body, format).await
     }
 
     /// The links in /.well-known/core.
@@ -183,21 +244,14 @@ impl Client {
         let arrived = Arc::new(Notify::new());
         let handler = {
             let (got, arrived) = (got.clone(), arrived.clone());
-            move |m: std::io::Result<Packet>| {
-                if let Ok(p) = m {
-                    if matches!(p.header.code, MessageClass::Response(_)) {
-                        got.lock().unwrap().push(Reply::of(&p));
-                        arrived.notify_one();
-                    }
-                }
+            move |r: Reply| {
+                got.lock().unwrap().push(r);
+                arrived.notify_one();
             }
         };
-        let req = self.request(RequestType::Get, path, vec![], None);
-        let stop = match &self.inner {
-            Inner::Udp(c) => c.observe_with(req, handler).await,
-            Inner::Dtls(c) => c.observe_with(req, handler).await,
+        let Ok(stop) = self.observe_start(path, handler).await else {
+            return vec![];
         };
-        let Ok(stop) = stop else { return vec![] };
         let deadline = tokio::time::Instant::now() + wait;
         let mut seen = 0;
         loop {
@@ -217,11 +271,44 @@ impl Client {
                 break;
             }
         }
-        // Deregisters (a GET with Observe 1).
-        let _ = stop.send(ObserveMessage::Terminate);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        Client::observe_stop(stop).await;
         let mut v = got.lock().unwrap().clone();
         v.truncate(count);
         v
+    }
+
+    /// Observes `path` until the returned sender stops it: `on` gets the
+    /// registration's response and each notification.
+    pub async fn observe_start(
+        &self,
+        path: &str,
+        on: impl FnMut(Reply) + Send + 'static,
+    ) -> Result<ObserveStop, String> {
+        let req = self.request(RequestType::Get, path, vec![], None);
+        let handler = handler_of(on);
+        match &self.inner {
+            Inner::Udp(c) => c.observe_with(req, handler).await,
+            Inner::Dtls(c) => c.observe_with(req, handler).await,
+        }
+        .map_err(|e| format!("observe {path}: {e}"))
+    }
+
+    /// Deregisters (a GET with Observe 1), and gives it a moment to go.
+    pub async fn observe_stop(stop: ObserveStop) {
+        let _ = stop.send(ObserveMessage::Terminate);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// coap-rs hands an observation's handler every packet; ours gets responses.
+fn handler_of(
+    mut on: impl FnMut(Reply) + Send + 'static,
+) -> impl FnMut(std::io::Result<Packet>) + Send + 'static {
+    move |m| {
+        if let Ok(p) = m {
+            if matches!(p.header.code, MessageClass::Response(_)) {
+                on(Reply::of(&p));
+            }
+        }
     }
 }
