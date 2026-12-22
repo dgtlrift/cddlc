@@ -384,9 +384,70 @@ fn emit_type_decl_h(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts
     }
 }
 
-fn emit_struct_decl(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts: &CodegenOptions) {
-    emit_c_doc(w, s.doc.as_deref());
+/// The names a map with several computed members gets for its other entries'
+/// wire order (dgtlrift/cddlc#136): the enum of its members, its constants'
+/// prefix and the order field; with a `cddlc` part if the schema takes them.
+struct WireOrderNames {
+    member_t: String,
+    constant: String,
+    field: String,
+}
+
+fn wire_order_names(s: &StructDef, module: &IrModule) -> WireOrderNames {
     let type_name = to_snake_case(&s.name);
+    let taken = module
+        .types
+        .keys()
+        .any(|t| to_snake_case(t) == format!("{type_name}_other"));
+    let field_taken = s
+        .fields
+        .iter()
+        .map(|f| to_snake_case(&f.name))
+        .chain(
+            s.rest
+                .iter()
+                .chain(&s.more_rests)
+                .map(|r| to_snake_case(&r.name)),
+        )
+        .any(|f| f == "other_order" || f == "other_order_count");
+    let other = if taken { "cddlc_other" } else { "other" };
+    WireOrderNames {
+        member_t: format!("{type_name}_{other}_t"),
+        constant: format!("{}_{}", to_screaming_snake(&s.name), other.to_uppercase()),
+        field: if field_taken {
+            "cddlc_other_order".into()
+        } else {
+            "other_order".into()
+        },
+    }
+}
+
+/// The constant naming a computed member in a map's wire order.
+fn wire_member_const(n: &WireOrderNames, r: &cddlc_ir::MapRest) -> String {
+    format!("{}_{}", n.constant, to_screaming_snake(&r.name))
+}
+
+fn emit_struct_decl(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts: &CodegenOptions) {
+    let type_name = to_snake_case(&s.name);
+    // The computed members, to say which one each other entry went to
+    // (dgtlrift/cddlc#136).
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(s, module));
+    if let Some(n) = &wire {
+        w.line(&format!(
+            "/* A computed member of {type_name}_t, in its wire order. */"
+        ));
+        w.line("typedef enum {");
+        w.indent();
+        let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+        for (i, r) in rests.iter().enumerate() {
+            let sep = if i + 1 < rests.len() { "," } else { "" };
+            w.line(&format!("{}{sep}", wire_member_const(n, r)));
+        }
+        w.dedent();
+        w.line(&format!("}} {};", n.member_t));
+        w.blank();
+    }
+    emit_c_doc(w, s.doc.as_deref());
     w.line(&format!("typedef struct {{"));
     w.indent();
     for f in &s.fields {
@@ -430,6 +491,22 @@ fn emit_struct_decl(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts
             typeref_to_c(&r.val_ty, opts)
         ));
         w.line(&format!("size_t {rname}_count;"));
+    }
+    if let Some(n) = &wire {
+        let cap: usize = s
+            .rest
+            .iter()
+            .chain(&s.more_rests)
+            .map(|r| rest_cap(r, opts))
+            .sum();
+        w.line("/* The order the other entries were decoded in: the member each went to");
+        w.line(" * and its index there. Decoding sets it; encoding doesn't read it, so");
+        w.line(" * after changing the entries, change it to match or clear it. */");
+        w.line(&format!(
+            "struct {{ {} member; size_t index; }} {}[{cap}];",
+            n.member_t, n.field
+        ));
+        w.line(&format!("size_t {}_count;", n.field));
     }
     w.dedent();
     w.line(&format!("}} {type_name}_t;"));
@@ -2033,6 +2110,7 @@ fn c_encode_call(p: &Primitive, expr: &str) -> String {
 fn emit_c_routed_rests(
     w: &mut IndentWriter,
     s: &StructDef,
+    wire: &WireOrderNames,
     pfx: &str,
     pfx_upper: &str,
     opts: &CodegenOptions,
@@ -2055,6 +2133,17 @@ fn emit_c_routed_rests(
         w.line(&format!(
             "if (out->{rname}_count >= {cap}) {{ if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_OVERFLOW, \"{rname}\", 0}}); return -1; }}"
         ));
+        // Its place in the wire order: the order holds as many as the members together.
+        w.line(&format!(
+            "out->{f}[out->{f}_count].member = {};",
+            wire_member_const(wire, r),
+            f = wire.field
+        ));
+        w.line(&format!(
+            "out->{f}[out->{f}_count].index = out->{rname}_count;",
+            f = wire.field
+        ));
+        w.line(&format!("out->{f}_count++;", f = wire.field));
         w.line(&format!("out->{rname}[out->{rname}_count].key = k;"));
         emit_c_decode_field(
             w,
@@ -2349,7 +2438,7 @@ fn emit_decode_fn(
                 w.line("} else");
             }
             if several {
-                emit_c_routed_rests(w, s, &pfx, &pfx_upper, opts);
+                emit_c_routed_rests(w, s, &wire_order_names(s, module), &pfx, &pfx_upper, opts);
             } else if let Some(r) = &s.rest {
                 // Other keys are the map's other entries (dgtlrift/cddlc#82).
                 let rname = to_snake_case(&r.name);
@@ -3308,6 +3397,40 @@ fn emit_c_struct_test(
         w.line(&format!(
             "assert(original.{rname}_count == decoded.{rname}_count);"
         ));
+    }
+    // Decoding records each other entry's member and index, in the order the
+    // encoder wrote them: each member's in turn (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        let n = wire_order_names(s, module);
+        let total: Vec<String> = s
+            .rest
+            .iter()
+            .chain(&s.more_rests)
+            .map(|r| format!("decoded.{}_count", to_snake_case(&r.name)))
+            .collect();
+        let f = &n.field;
+        w.line(&format!(
+            "assert(decoded.{f}_count == {});",
+            total.join(" + ")
+        ));
+        w.line(&format!(
+            "for (size_t i = 0; i < decoded.{f}_count; i++) {{"
+        ));
+        w.indent();
+        w.line(&format!(
+            "if (i > 0) assert(decoded.{f}[i].member > decoded.{f}[i - 1].member || decoded.{f}[i].index == decoded.{f}[i - 1].index + 1);"
+        ));
+        w.line(&format!("switch (decoded.{f}[i].member) {{"));
+        for r in s.rest.iter().chain(&s.more_rests) {
+            w.line(&format!(
+                "case {}: assert(decoded.{f}[i].index < decoded.{}_count); break;",
+                wire_member_const(&n, r),
+                to_snake_case(&r.name)
+            ));
+        }
+        w.line("}");
+        w.dedent();
+        w.line("}");
     }
     for f in &s.fields {
         let fname = to_snake_case(&f.name);

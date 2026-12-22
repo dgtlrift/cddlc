@@ -857,6 +857,9 @@ and the test fails when one starts working, so the list stays current.
   In Node.js, `<type>Others(val)` returns them as `{ member, key, value }`; the order is
   kept in `other_order`, a property that isn't enumerable, so comparisons leave it out
   (and a spread copy doesn't carry it).
+  In C, the struct's `other_order` array holds, in wire order, each other entry's member
+  (`<type>_other_t`, e.g. `ETIME_FRAMEWORK_OTHER_EXTRA_3`) and its index there; decoding
+  sets it, and code that changes the entries keeps it in step or clears it.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
