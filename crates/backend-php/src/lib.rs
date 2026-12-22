@@ -1293,6 +1293,69 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         emit_map_raw(w, cx, s, &t);
     }
     emit_encode_decode(w, cx, &t, "self");
+    if !s.more_rests.is_empty() {
+        emit_wire_order(w, s);
+    }
+    w.dedent();
+    w.line("}");
+}
+
+/// A map with several computed members' walk over its other entries in wire
+/// order, with the member each went to (dgtlrift/cddlc#136). Methods, so a
+/// member named `others` doesn't clash.
+fn emit_wire_order(w: &mut IndentWriter, s: &StructDef) {
+    let members: Vec<String> = s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .map(|r| php_prop(&r.name))
+        .collect();
+    w.blank();
+    w.line("/**");
+    w.line(" * The order the other entries were decoded in: [member, index] for each, the");
+    w.line(" * member's property name and the entry's place in it; empty for a value built");
+    w.line(" * in code. It is kept beside the value, not in it, so comparisons leave it out.");
+    w.line(" *");
+    w.line(" * @return list<array{0: string, 1: int}>");
+    w.line(" */");
+    w.line("public function otherOrder(): array");
+    w.line("{");
+    w.line("    return R::wireOrder($this);");
+    w.line("}");
+    w.blank();
+    w.line("/**");
+    w.line(" * The other entries as ['member' => name, 'key' => k, 'value' => x]: in the order");
+    w.line(" * they were decoded, then any others, each member's in turn.");
+    w.line(" *");
+    w.line(" * @return list<array{member: string, key: mixed, value: mixed}>");
+    w.line(" */");
+    w.line("public function others(): array");
+    w.line("{");
+    w.indent();
+    w.line(&format!(
+        "$lists = [{}];",
+        members
+            .iter()
+            .map(|m| format!("{} => $this->{m}", php_str(m)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    w.line("$out = [];");
+    w.line("$seen = [];");
+    w.line("foreach ($this->otherOrder() as [$m, $i]) {");
+    w.line("    if (isset($lists[$m][$i]) && !isset($seen[$m . '#' . $i])) {");
+    w.line("        $seen[$m . '#' . $i] = true;");
+    w.line("        $out[] = ['member' => $m, 'key' => $lists[$m][$i][0], 'value' => $lists[$m][$i][1]];");
+    w.line("    }");
+    w.line("}");
+    w.line("foreach ($lists as $m => $list) {");
+    w.line("    foreach ($list as $i => $e) {");
+    w.line("        if (!isset($seen[$m . '#' . $i])) {");
+    w.line("            $out[] = ['member' => $m, 'key' => $e[0], 'value' => $e[1]];");
+    w.line("        }");
+    w.line("    }");
+    w.line("}");
+    w.line("return $out;");
     w.dedent();
     w.line("}");
 }
@@ -1474,6 +1537,10 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
         for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
             args.push(format!("{}: $rest{i}", php_prop(&r.name)));
         }
+        emit_new_self_ordered(w, &args);
+        w.dedent();
+        w.line("}");
+        return;
     } else if let Some(r) = s.rest.as_ref().filter(|_| typed) {
         let prop = php_prop(&r.name);
         let (texts, ints) = typed_named_keys(s);
@@ -1526,6 +1593,7 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
     for i in 0..rests.len() {
         w.line(&format!("$rest{i} = [];"));
     }
+    w.line("$order = [];");
     w.line(&format!(
         "foreach (R::asPairs($map, {}) as [$k, $x]) {{",
         php_str(t)
@@ -1547,6 +1615,10 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
         w.line("if ($key !== null) {");
         w.indent();
         w.line(&format!(
+            "$order[] = [{}, count($rest{i})];",
+            php_str(&php_prop(&r.name))
+        ));
+        w.line(&format!(
             "$rest{i}[] = R::step(R::keyStep($k), static fn () => [$key[0], {}]);",
             from_raw(&r.val_ty, "$x", &format!("{t} value"))
         ));
@@ -1562,6 +1634,18 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
     ));
     w.dedent();
     w.line("}");
+}
+
+/// `emit_new_self`, the value's other entries' wire order recorded beside it
+/// (dgtlrift/cddlc#136).
+fn emit_new_self_ordered(w: &mut IndentWriter, args: &[String]) {
+    w.line("return R::validating($raw, static fn () => R::withWireOrder(self::validate(new self(");
+    w.indent();
+    for a in args {
+        w.line(&format!("{a},"));
+    }
+    w.dedent();
+    w.line(")), $order));");
 }
 
 /// `return self::validate(new self(...));` with named arguments.
@@ -2785,6 +2869,18 @@ fn struct_tests(cx: &Cx, s: &StructDef) -> Vec<(String, Vec<String>)> {
             roundtrip(cx, &s.name, &php_struct_value(cx, s, true, 0)),
         ),
     ];
+    // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        out.push((
+            "keeps its other entries' wire order".into(),
+            vec![
+                format!("$original = {};", php_struct_value(cx, s, true, 0)),
+                format!("$decoded = {c}::decode({c}::encode($original));"),
+                "$this->assertEquals($original->others(), $decoded->others());".into(),
+                "$this->assertCount(count($decoded->others()), $decoded->otherOrder());".into(),
+            ],
+        ));
+    }
     if s.tagged.is_some() && !cx.json() {
         out.push((
             "encodes its CBOR tag".into(),

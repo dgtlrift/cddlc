@@ -870,6 +870,9 @@ and the test fails when one starts working, so the list stays current.
   In Dart, the `others` getter returns them as `<Type>Other(member, key, value)`, with a
   `<Type>OtherMember` enum; the order is kept in `otherOrder`, `(member, key)` records,
   empty for a value built in code.
+  In PHP, `$v->others()` returns them as `['member' => ..., 'key' => ..., 'value' => ...]`;
+  the order (`$v->otherOrder()`) is kept beside the value in a `WeakMap`, not in it, so
+  `==` and `assertEquals` leave it out (and a clone doesn't carry it).
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
