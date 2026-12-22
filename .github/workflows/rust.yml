@@ -213,11 +213,17 @@ jobs:
       # Each app's load test against every app's server, 2 s per transport:
       # that it holds up and every response decodes, not how fast (shared
       # runners). On a failure, the failing phases' full LOAD lines (with
-      # first_error), which the summary leaves out.
+      # first_error), which the summary leaves out, and the log of any load
+      # test that printed no result.
       if: matrix.lang == 'java'
       run: |
         examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 -o "$RUNNER_TEMP/load-run" java python go c rust \
-          || { grep -h 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv"; exit 1; }
+          || { grep -h 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv"
+               # A load test that printed nothing (a hang, stopped by run.sh's
+               # timeout, or a crash): the end of its log.
+               grep -ho 'no result (see [^)]*)' "$RUNNER_TEMP/load-run/summary.txt" | sed 's/.*see //; s/)$//' |
+                 while read -r log; do echo "== $log"; tail -n 400 "$log"; done
+               exit 1; }
     - name: CoAP → S3 pipeline
       # The gateway, consumer and relay (examples/coap/s3/README.md) on
       # versitygw, a light S3 server, then both response paths under load.
