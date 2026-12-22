@@ -1152,6 +1152,9 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         let field = format!("v.{}", lua_member_name(&r.name));
         if typed {
             let (texts, ints) = typed_named_keys(s);
+            if !s.more_rests.is_empty() {
+                w.line("R.wire_order[v] = {}");
+            }
             w.line("for _, p in ipairs(whole.v) do");
             w.indent();
             w.line(&format!(
@@ -1178,6 +1181,9 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             w.dedent();
             w.line("end");
             emit_encode_decode(w, cx, &t);
+            if !s.more_rests.is_empty() {
+                emit_wire_order(w, s, &t);
+            }
             return;
         }
         w.line(&format!("local named = {{ {} }}", named.join(", ")));
@@ -1202,12 +1208,64 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     emit_encode_decode(w, cx, &t);
 }
 
+/// A map with several computed members' walk over its other entries in wire
+/// order, with the member each went to (dgtlrift/cddlc#136).
+fn emit_wire_order(w: &mut IndentWriter, s: &StructDef, t: &str) {
+    let members: Vec<String> = s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .map(|r| lua_member_name(&r.name))
+        .collect();
+    w.blank();
+    w.line("--- The order v's other entries were decoded in: a list of { member, index },");
+    w.line("--- the member's name and the entry's place in its list; empty for a value");
+    w.line("--- built in code. It is kept beside v, not in it, so comparisons leave it out.");
+    w.line(&format!("function M.{t}.other_order(v)"));
+    w.line("    return R.wire_order[v] or {}");
+    w.line("end");
+    w.blank();
+    w.line("--- v's other entries as { member = name, key = k, value = x }: in the order they");
+    w.line("--- were decoded, then those added since, each member's in turn.");
+    w.line(&format!("function M.{t}.others(v)"));
+    w.indent();
+    w.line("local out, seen = {}, {}");
+    w.line(&format!("for _, o in ipairs(M.{t}.other_order(v)) do"));
+    w.indent();
+    w.line("local list = v[o[1]]");
+    w.line("local id = o[1] .. \"#\" .. o[2]");
+    w.line("if list and list[o[2]] and not seen[id] then");
+    w.line("    seen[id] = true");
+    w.line("    out[#out + 1] = { member = o[1], key = list[o[2]][1], value = list[o[2]][2] }");
+    w.line("end");
+    w.dedent();
+    w.line("end");
+    w.line(&format!(
+        "for _, name in ipairs({{ {} }}) do",
+        members
+            .iter()
+            .map(|m| lua_str(m))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    w.indent();
+    w.line("for i, e in ipairs(v[name] or {}) do");
+    w.line("    if not seen[name .. \"#\" .. i] then out[#out + 1] = { member = name, key = e[1], value = e[2] } end");
+    w.line("end");
+    w.dedent();
+    w.line("end");
+    w.line("return out");
+    w.dedent();
+    w.line("end");
+}
+
 /// Reads entry `p`, which no named member takes, into the first member with
 /// computed keys, in schema order, whose key type it matches and that has room
 /// for it (dgtlrift/cddlc#136); one no member takes is an error. Each member's
 /// fewest entries are `validate`'s to check.
 fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
     w.line("local taken = false");
+    w.line("local order = R.wire_order[v]");
     for r in s.rest.iter().chain(&s.more_rests) {
         let field = format!("v.{}", lua_member_name(&r.name));
         let room = match cddlc_ir::member_bounds(&r.occurrence).1 {
@@ -1226,6 +1284,10 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
         w.line(&format!(
             "{field}[#{field} + 1] = {{ k, {} }}",
             from_raw(&r.val_ty, "p[2]", &format!("{t} value"))
+        ));
+        w.line(&format!(
+            "order[#order + 1] = {{ {}, #{field} }}",
+            lua_str(&lua_member_name(&r.name))
         ));
         w.line("taken = true");
         w.dedent();
@@ -2192,6 +2254,18 @@ fn struct_specs(cx: &Cx, s: &StructDef) -> Vec<(String, Vec<String>)> {
             roundtrip(&t, &lua_struct_value(cx, s, true, 0)),
         ),
     ];
+    // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() && !cx.json() {
+        out.push((
+            "keeps its other entries' wire order".into(),
+            vec![
+                format!("local original = {}", lua_struct_value(cx, s, true, 0)),
+                format!("local decoded = M.{t}.decode(M.{t}.encode(original))"),
+                format!("assert.same(M.{t}.others(original), M.{t}.others(decoded))"),
+                format!("assert.equal(#M.{t}.others(decoded), #M.{t}.other_order(decoded))"),
+            ],
+        ));
+    }
     if s.tagged.is_some() && !cx.json() {
         out.push((
             "encodes its CBOR tag".into(),

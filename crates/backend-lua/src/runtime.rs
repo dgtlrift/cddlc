@@ -25,6 +25,10 @@ local whole = setmetatable({}, { __mode = "k" })
 -- beside the item, not in it, as an `any` member is the item itself.
 local offsets = setmetatable({}, { __mode = "k" })
 R.whole = whole
+-- The order a map's other entries were decoded in, when it has several members
+-- with computed keys (dgtlrift/cddlc#136): { member, index } for each. Beside
+-- the value, not in it, so comparing values leaves it out.
+R.wire_order = setmetatable({}, { __mode = "k" })
 -- The item read last, which a member's constraint checks refer to.
 local last
 
