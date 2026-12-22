@@ -854,6 +854,9 @@ and the test fails when one starts working, so the list stays current.
   In Java, `others()` returns them as `Other(member, key, value)` records, kept in the
   `otherOrder` component, which `equals` and `hashCode` leave out; a constructor without
   it builds a value with no recorded order.
+  In Node.js, `<type>Others(val)` returns them as `{ member, key, value }`; the order is
+  kept in `other_order`, a property that isn't enumerable, so comparisons leave it out
+  (and a spread copy doesn't carry it).
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,

@@ -840,7 +840,7 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
 
 fn emit_type(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: &CodegenOptions) {
     match def {
-        TypeDef::Struct(s) => emit_struct(w, s, opts),
+        TypeDef::Struct(s) => emit_struct(w, s, module, opts),
         TypeDef::Enum(e) => emit_enum(w, e, opts),
         TypeDef::Array(a) => emit_array(w, a, flat_width(a, module), opts),
         TypeDef::Alias(a) => emit_alias(w, a, opts),
@@ -850,7 +850,155 @@ fn emit_type(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: &Code
 
 // ── Interface + encode/decode ─────────────────────────────────────────────────
 
-fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+/// The names a map with several computed members gets for walking its other
+/// entries in wire order (dgtlrift/cddlc#136): the entry and member-and-key
+/// types, the order property and the function; each with a `Cddlc` / `cddlc_`
+/// prefix if the schema takes it.
+struct WireOrderNames {
+    entry: String,
+    key: String,
+    prop: String,
+    func: String,
+}
+
+fn wire_order_names(s: &StructDef, module: &IrModule) -> WireOrderNames {
+    let base = to_pascal_case(&s.name);
+    let type_taken = |n: &str| module.types.keys().any(|t| to_pascal_case(t) == n);
+    let prop_taken = |n: &str| {
+        s.fields
+            .iter()
+            .map(|f| to_snake_case(&f.name))
+            .chain(
+                s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .map(|r| to_snake_case(&r.name)),
+            )
+            .any(|p| p == n)
+    };
+    let ty = |n: String| {
+        if type_taken(&n) {
+            format!("Cddlc{n}")
+        } else {
+            n
+        }
+    };
+    let mut func = format!("{base}Others");
+    func.replace_range(..1, &func[..1].to_lowercase());
+    WireOrderNames {
+        entry: ty(format!("{base}Other")),
+        key: ty(format!("{base}OtherKey")),
+        prop: if prop_taken("other_order") {
+            "cddlc_other_order".into()
+        } else {
+            "other_order".into()
+        },
+        func,
+    }
+}
+
+/// The TypeScript type of a computed member's keys.
+fn rest_key_ts(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> String {
+    if rest_text(r) {
+        "string".to_owned()
+    } else {
+        ts_typeref(&r.key_ty, opts)
+    }
+}
+
+/// A map with several computed members' types and function for walking its
+/// other entries in wire order, with the member each went to (dgtlrift/cddlc#136).
+fn emit_wire_order(w: &mut IndentWriter, s: &StructDef, n: &WireOrderNames, opts: &CodegenOptions) {
+    let iname = to_pascal_case(&s.name);
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    w.blank();
+    w.line(&format!(
+        "/** An other entry of {iname}: the computed member it went to, its key and its value. */"
+    ));
+    w.line(&format!("export type {} =", n.entry));
+    w.indent();
+    for r in &rests {
+        w.line(&format!(
+            "| {{ readonly member: {}; readonly key: {}; readonly value: {} }}",
+            lit(&to_snake_case(&r.name)),
+            rest_key_ts(r, opts),
+            ts_typeref(&r.val_ty, opts)
+        ));
+    }
+    w.dedent();
+    w.line(";");
+    w.blank();
+    w.line(&format!(
+        "/** A computed member of {iname} and the key of an entry it took. */"
+    ));
+    w.line(&format!("export type {} =", n.key));
+    w.indent();
+    for r in &rests {
+        w.line(&format!(
+            "| {{ readonly member: {}; readonly key: {} }}",
+            lit(&to_snake_case(&r.name)),
+            rest_key_ts(r, opts)
+        ));
+    }
+    w.dedent();
+    w.line(";");
+    w.blank();
+    w.line("/**");
+    w.line(&format!(
+        " * The other entries of a {iname} in the order they were decoded, with the"
+    ));
+    w.line(" * computed member each went to; then those added since, each member's in turn.");
+    w.line(" */");
+    w.line(&format!(
+        "export function {}(val: {iname}): {}[] {{",
+        n.func, n.entry
+    ));
+    w.indent();
+    w.line(&format!("const out: {}[] = [];", n.entry));
+    for (i, r) in rests.iter().enumerate() {
+        w.line(&format!(
+            "const seen_{i} = new Set<{}>();",
+            rest_key_ts(r, opts)
+        ));
+    }
+    w.line(&format!("for (const o of val.{} ?? []) {{", n.prop));
+    w.indent();
+    w.line("switch (o.member) {");
+    w.indent();
+    for (i, r) in rests.iter().enumerate() {
+        let p = to_snake_case(&r.name);
+        w.line(&format!("case {}:", lit(&p)));
+        w.indent();
+        w.line(&format!(
+            "if (!seen_{i}.has(o.key) && val.{p}.has(o.key)) {{"
+        ));
+        w.line(&format!("    seen_{i}.add(o.key);"));
+        w.line(&format!(
+            "    out.push({{ member: o.member, key: o.key, value: val.{p}.get(o.key)! }});"
+        ));
+        w.line("}");
+        w.line("break;");
+        w.dedent();
+    }
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    for (i, r) in rests.iter().enumerate() {
+        let p = to_snake_case(&r.name);
+        w.line(&format!("for (const [key, value] of val.{p}) {{"));
+        w.line(&format!(
+            "    if (!seen_{i}.has(key)) out.push({{ member: {}, key, value }});",
+            lit(&p)
+        ));
+        w.line("}");
+    }
+    w.line("return out;");
+    w.dedent();
+    w.line("}");
+}
+
+fn emit_struct(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts: &CodegenOptions) {
     let iname = to_pascal_case(&s.name);
     let fname = encode_fn_name(&s.name);
     let dname = decode_fn_name(&s.name);
@@ -897,6 +1045,17 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             ts_typeref(&r.val_ty, opts)
         ));
     }
+    let wire = (!s.more_rests.is_empty() && !opts.is_json()).then(|| wire_order_names(s, module));
+    if let Some(n) = &wire {
+        w.line("/**");
+        w.line(&format!(
+            " * The order the other entries were decoded in; see `{}`. Not enumerable, so",
+            n.func
+        ));
+        w.line(" * it takes no part in comparisons.");
+        w.line(" */");
+        w.line(&format!("readonly {}?: ReadonlyArray<{}>;", n.prop, n.key));
+    }
     w.dedent();
     w.line("}");
     w.blank();
@@ -910,7 +1069,10 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     } else {
         emit_struct_encode_cbor(w, s, &iname, &fname, opts);
         w.blank();
-        emit_struct_decode_cbor(w, s, &iname, opts);
+        emit_struct_decode_cbor(w, s, &iname, wire.as_ref(), opts);
+    }
+    if let Some(n) = &wire {
+        emit_wire_order(w, s, n, opts);
     }
 }
 
@@ -1872,6 +2034,7 @@ fn emit_struct_decode_cbor(
     w: &mut IndentWriter,
     s: &StructDef,
     iname: &str,
+    wire: Option<&WireOrderNames>,
     opts: &CodegenOptions,
 ) {
     open_cbor_decoder(w, &s.name, iname);
@@ -1955,8 +2118,8 @@ fn emit_struct_decode_cbor(
     }
     w.blank();
 
-    if several {
-        emit_routed_rests(w, s, iname, opts);
+    if let Some(n) = wire {
+        emit_routed_rests(w, s, iname, n, opts);
     } else if let Some(r) = &s.rest {
         let named: Vec<String> = s
             .fields
@@ -1981,7 +2144,11 @@ fn emit_struct_decode_cbor(
             ));
         }
     }
-    w.line("return {");
+    if wire.is_some() {
+        w.line(&format!("const out: {iname} = {{"));
+    } else {
+        w.line("return {");
+    }
     w.indent();
     for f in &s.fields {
         let prop = to_snake_case(&f.name);
@@ -1997,6 +2164,14 @@ fn emit_struct_decode_cbor(
     }
     w.dedent();
     w.line("};");
+    // Not enumerable, so comparisons leave it out (dgtlrift/cddlc#136).
+    if let Some(n) = wire {
+        w.line(&format!(
+            "Object.defineProperty(out, {}, {{ value: order, enumerable: false }});",
+            lit(&n.prop)
+        ));
+        w.line("return out;");
+    }
     w.dedent();
     w.line("}");
 }
@@ -2014,7 +2189,13 @@ fn rest_local(i: usize) -> String {
 /// (dgtlrift/cddlc#136). In wire order, an entry no named member takes goes to
 /// the first of them, in schema order, whose key type it matches and that has
 /// room for it; then each must have its fewest entries.
-fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, iname: &str, opts: &CodegenOptions) {
+fn emit_routed_rests(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    iname: &str,
+    wire: &WireOrderNames,
+    opts: &CodegenOptions,
+) {
     let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
     for (i, r) in rests.iter().enumerate() {
         let key = if rest_text(r) {
@@ -2028,6 +2209,7 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, iname: &str, opts: &Co
             ts_typeref(&r.val_ty, opts)
         ));
     }
+    w.line(&format!("const order: {}[] = [];", wire.key));
     // The decoded map keeps its entries in wire order.
     w.line("for (const [key, value] of $entries(m)) {");
     w.indent();
@@ -2054,6 +2236,10 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, iname: &str, opts: &Co
         w.line(&format!(
             "{l}.set(k, {});",
             ts_convert_expr(&r.val_ty, "value", "at + $seg(key)", opts)
+        ));
+        w.line(&format!(
+            "order.push({{ member: {}, key: k }});",
+            lit(&to_snake_case(&r.name))
         ));
         w.line("continue;");
         w.dedent();
@@ -3867,6 +4053,11 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
         if matches!(def, TypeDef::Alias(a) if alias_has_validator(a)) {
             imports.push(format!("validate{}", to_pascal_case(n)));
         }
+        if let TypeDef::Struct(s) = def {
+            if !s.more_rests.is_empty() && !opts.is_json() {
+                imports.push(wire_order_names(s, module).func);
+            }
+        }
     }
     imports.dedup();
     w.line(&format!(
@@ -3922,7 +4113,7 @@ fn emit_struct_tests(
     w.line("};");
     w.line(&format!("const encoded = {fname}(original);"));
     w.line(&format!("const decoded = {dname}(encoded);"));
-    emit_ts_roundtrip_assert(w, s);
+    emit_ts_roundtrip_assert(w, s, module, opts);
     w.dedent();
     w.line("});");
     w.blank();
@@ -3943,7 +4134,7 @@ fn emit_struct_tests(
     w.line("};");
     w.line(&format!("const encoded = {fname}(original);"));
     w.line(&format!("const decoded = {dname}(encoded);"));
-    emit_ts_roundtrip_assert(w, s);
+    emit_ts_roundtrip_assert(w, s, module, opts);
     w.dedent();
     w.line("});");
 
@@ -3973,7 +4164,12 @@ fn emit_struct_tests(
     w.line("});");
 }
 
-fn emit_ts_roundtrip_assert(w: &mut IndentWriter, s: &StructDef) {
+fn emit_ts_roundtrip_assert(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
     for f in &s.fields {
         let prop = to_snake_case(&f.name);
         w.line(&format!("expect(decoded.{prop}).toEqual(original.{prop});"));
@@ -3981,6 +4177,20 @@ fn emit_ts_roundtrip_assert(w: &mut IndentWriter, s: &StructDef) {
     for r in s.rest.iter().chain(&s.more_rests) {
         let prop = to_snake_case(&r.name);
         w.line(&format!("expect(decoded.{prop}).toEqual(original.{prop});"));
+    }
+    // Decoding keeps the order the other entries came in, which comparisons
+    // leave out (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() && !opts.is_json() {
+        let n = wire_order_names(s, module);
+        w.line("expect(decoded).toEqual(original);");
+        w.line(&format!(
+            "expect({f}(decoded)).toEqual({f}(original));",
+            f = n.func
+        ));
+        w.line(&format!(
+            "expect(decoded.{}?.length).toBe({}(decoded).length);",
+            n.prop, n.func
+        ));
     }
 }
 
