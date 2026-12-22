@@ -938,7 +938,8 @@ pub fn rename_types(
 /// The C library's and the runtime's `<name>_t` types, which a rule's type
 /// can't be named after: POSIX (`<sys/types.h>`, `<time.h>`, `<signal.h>`,
 /// `<pthread.h>`), ISO C (`<stddef.h>`, `<stdint.h>`, `<stdio.h>`, `<wchar.h>`)
-/// and nanocbor / the generated runtime.
+/// and nanocbor / the generated runtime. `sig_t` is `<signal.h>`'s on BSD,
+/// macOS and (by default) glibc.
 #[rustfmt::skip]
 const RESERVED_C_TYPES: &[&str] = &[
     "blkcnt",
@@ -988,6 +989,7 @@ const RESERVED_C_TYPES: &[&str] = &[
     "pthread_mutex",
     "pthread_once",
     "ptrdiff",
+    "sig",
     "sig_atomic",
     "sigset",
     "size",
