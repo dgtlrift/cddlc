@@ -190,8 +190,12 @@ class LoadTest:
             arrived = False
             try:
                 async with (make(i) if make else self.client(non)) as c:
-                    # Connect (and handshake) before the clock starts: a GET, untimed.
+                    # Connect (and handshake) before the clock starts: a GET,
+                    # untimed, and confirmable whatever the phase, so a lost
+                    # datagram is sent again.
+                    c.non = False
                     await c.get("/config", CBOR)
+                    c.non = non
                     observation = None
                     if observe:
                         observation = self.observe(c, t)
