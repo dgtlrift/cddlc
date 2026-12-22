@@ -85,11 +85,11 @@ class DeviceClient:
             # Over TCP too, 512-byte blocks, and not BERT (RFC 8323 §6), which
             # aiocoap starts with. A server without BERT, such as go-coap's,
             # asks for 1024 in its first 2.31, and aiocoap then sends block 2,
-            # not block 1, so the server answers 4.08. libcoap asks for 512
-            # over TCP as well, and never answers the last block after that
-            # renegotiation, as over UDP. A TCP remote's maximum_block_size_exp
-            # is read-only; a Block1 of block 0 is aiocoap's other way to set
-            # the size.
+            # not block 1, so the server answers 4.08 (chrysn/aiocoap#438).
+            # libcoap asks for 512 over TCP as well, and never answers the
+            # last block after that renegotiation, as over UDP. A TCP remote's
+            # maximum_block_size_exp is read-only; a Block1 of block 0 is
+            # aiocoap's other way to set the size.
             req.opt.block1 = BlockwiseTuple(0, False, 5)
         if fmt is not None:
             req.opt.content_format = fmt

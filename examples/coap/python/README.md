@@ -145,7 +145,8 @@ The server takes every phase of the contract's load test (`capabilities`):
   §6), which aiocoap starts with (SZX 7).
   - A server without BERT, such as go-coap, asks for 1024 in its 2.31.
     aiocoap then sends block 2, not block 1, and the server rightly answers
-    4.08.
+    4.08
+    ([chrysn/aiocoap#438](https://github.com/chrysn/aiocoap/issues/438)).
   - libcoap asks for 512 over TCP as well, and, as over UDP, never answers
     the last block after that renegotiation.
 
