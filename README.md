@@ -844,8 +844,9 @@ and the test fails when one starts working, so the list stays current.
   room for it; each must then have its fewest entries. `cddlc validate`, `cddlc sample`,
   JSON Schema and zod handle them, and so do the Rust, Python, Go, Java, Node.js, C, C++,
   Swift, Lua, Dart, PHP and C# backends (CBOR). JSON output refuses them, naming #136.
-  In Rust, such a map's `others()` walks its other entries in the order they were decoded,
-  each with the member it went to (`EtimeFrameworkOther::Extra3(&5, &v)`); the order is
+  In Rust and Python, such a map's `others()` walks its other entries in the order they
+  were decoded, each with the member it went to: in Rust as
+  `EtimeFrameworkOther::Extra3(&5, &v)`, in Python as `(member, key, value)`. The order is
   kept in `other_order`, which takes no part in comparisons.
 ### Validator gaps (`cddlc validate`)
 

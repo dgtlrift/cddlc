@@ -505,7 +505,15 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         w.line("import struct");
     }
     w.line("from dataclasses import dataclass, field");
-    w.line("from typing import Any, Literal, Optional");
+    if module
+        .types
+        .values()
+        .any(|t| matches!(t, TypeDef::Struct(s) if !s.more_rests.is_empty()))
+    {
+        w.line("from typing import Any, Iterator, Literal, Optional");
+    } else {
+        w.line("from typing import Any, Literal, Optional");
+    }
     w.blank();
     w.blank();
 
@@ -725,6 +733,14 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             py_typeref(&r.val_ty, opts)
         ));
     }
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(s));
+    if let Some((order, _)) = &wire {
+        w.line("# The order the other entries were decoded in, as (member, key); see");
+        w.line("# `others`. It takes no part in comparisons.");
+        w.line(&format!(
+            "{order}: list[tuple[str, Any]] = field(default_factory=list, compare=False, repr=False)"
+        ));
+    }
     if s.fields.is_empty() && s.rest.is_none() {
         w.line("pass");
     }
@@ -909,9 +925,81 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     w.line(&format!("return cls({})", args.join(", ")));
     w.dedent();
     w.blank();
+    if let Some((order, others)) = &wire {
+        emit_others(w, s, order, others);
+    }
     emit_encode_decode(w, &class_name);
 
     w.dedent();
+}
+
+/// The names of the field holding a map's wire order and of the method
+/// walking it (dgtlrift/cddlc#136): `other_order` and `others`, or with a
+/// `cddlc_` prefix if a member takes the name.
+fn wire_order_names(s: &StructDef) -> (String, String) {
+    let taken = |n: &str| {
+        s.fields
+            .iter()
+            .map(|f| py_field(&f.name))
+            .chain(
+                s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .map(|r| py_field(&r.name)),
+            )
+            .any(|f| f == n)
+    };
+    let free = |n: &str| {
+        if taken(n) {
+            format!("cddlc_{n}")
+        } else {
+            n.to_string()
+        }
+    };
+    (free("other_order"), free("others"))
+}
+
+/// A map with several computed members' walk over its other entries in wire
+/// order, with the member each went to (dgtlrift/cddlc#136).
+fn emit_others(w: &mut IndentWriter, s: &StructDef, order: &str, others: &str) {
+    w.line(&format!(
+        "def {others}(self) -> Iterator[tuple[str, Any, Any]]:"
+    ));
+    w.indent();
+    w.line("\"\"\"The other entries as (member, key, value): in the order they were");
+    w.line("decoded, then those added since, each member's in turn.\"\"\"");
+    let members: Vec<String> = s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .map(|r| {
+            let f = py_field(&r.name);
+            format!("{f:?}: self.{f}")
+        })
+        .collect();
+    w.line(&format!("members = {{{}}}", members.join(", ")));
+    w.line("seen: set[tuple[str, Any]] = set()");
+    w.line(&format!("for name, key in self.{order}:"));
+    w.indent();
+    w.line("entries = members.get(name)");
+    w.line("if entries is not None and key in entries and (name, key) not in seen:");
+    w.indent();
+    w.line("seen.add((name, key))");
+    w.line("yield name, key, entries[key]");
+    w.dedent();
+    w.dedent();
+    w.line("for name, entries in members.items():");
+    w.indent();
+    w.line("for key, value in entries.items():");
+    w.indent();
+    w.line("if (name, key) not in seen:");
+    w.indent();
+    w.line("yield name, key, value");
+    w.dedent();
+    w.dedent();
+    w.dedent();
+    w.dedent();
+    w.blank();
 }
 
 /// The other entries of a map with several members with computed keys
@@ -929,6 +1017,8 @@ fn emit_routed_rests(
     for r in &rests {
         w.line(&format!("f_{}: dict[Any, Any] = {{}}", py_field(&r.name)));
     }
+    let (order, _) = wire_order_names(s);
+    w.line("order: list[tuple[str, Any]] = []");
     let named: Vec<String> = s.fields.iter().map(|f| py_key(&f.key, opts)).collect();
     w.line("for key, value in raw.items():");
     w.indent();
@@ -958,6 +1048,7 @@ fn emit_routed_rests(
             "{local}[k] = {}",
             py_from_raw(&r.val_ty, "value", "at_k", opts)
         ));
+        w.line(&format!("order.append(({:?}, k))", py_field(&r.name)));
         w.line("continue");
         w.dedent();
     }
@@ -982,6 +1073,7 @@ fn emit_routed_rests(
         let name = py_field(&r.name);
         args.push(format!("{name}=f_{name}"));
     }
+    args.push(format!("{order}=order"));
 }
 
 /// A record's `_to_raw` / `_from_raw` (RFC 8610 §3.4): a list of the members'
@@ -2746,6 +2838,16 @@ fn emit_struct_tests(
         ));
         w.line(&format!("decoded = {class_name}.decode(original.encode())"));
         w.line("assert decoded == original");
+        // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
+        if !s.more_rests.is_empty() {
+            let (order, others) = wire_order_names(s);
+            w.line(&format!(
+                "assert list(decoded.{others}()) == list(original.{others}())"
+            ));
+            w.line(&format!(
+                "assert len(decoded.{order}) == len(list(decoded.{others}()))"
+            ));
+        }
         w.dedent();
         w.blank();
     }
