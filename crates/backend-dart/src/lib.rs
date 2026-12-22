@@ -365,6 +365,153 @@ fn emit_typedef_codec(w: &mut IndentWriter, module: &IrModule, name: &str, opts:
 
 // ── Struct ────────────────────────────────────────────────────────────────────
 
+/// The names a map with several computed members gets for its other entries'
+/// wire order (dgtlrift/cddlc#136): its member enum and entry class, and its
+/// order field and walk getter; with a `Cddlc` / `cddlc` prefix if the schema
+/// takes them.
+struct WireOrderNames {
+    member: String,
+    entry: String,
+    order: String,
+    others: String,
+}
+
+fn wire_order_names(module: &IrModule, s: &StructDef) -> WireOrderNames {
+    let class_name = to_pascal_case(&s.name);
+    let ty = |suffix: &str| {
+        let n = format!("{class_name}{suffix}");
+        if module.types.keys().any(|t| to_pascal_case(t) == n) {
+            format!("Cddlc{n}")
+        } else {
+            n
+        }
+    };
+    let taken: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| dart_field(&f.name))
+        .chain(
+            s.rest
+                .iter()
+                .chain(&s.more_rests)
+                .map(|r| dart_field(&r.name)),
+        )
+        .collect();
+    let field = |n: &str| {
+        if taken.iter().any(|t| t == n) {
+            format!("cddlc{}{}", n[..1].to_uppercase(), &n[1..])
+        } else {
+            n.to_string()
+        }
+    };
+    WireOrderNames {
+        member: ty("OtherMember"),
+        entry: ty("Other"),
+        order: field("otherOrder"),
+        others: field("others"),
+    }
+}
+
+/// A computed member's value in the member enum: its field name, stepping
+/// aside from an enum's own members.
+fn wire_member(name: &str) -> String {
+    let n = dart_field(name);
+    if matches!(n.as_str(), "values" | "index" | "name") {
+        format!("{n}_")
+    } else {
+        n
+    }
+}
+
+/// A map with several computed members' types for its other entries' wire
+/// order, emitted after its class (dgtlrift/cddlc#136).
+fn emit_wire_order_types(w: &mut IndentWriter, s: &StructDef, n: &WireOrderNames) {
+    let class_name = to_pascal_case(&s.name);
+    let members: Vec<String> = s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .map(|r| wire_member(&r.name))
+        .collect();
+    w.blank();
+    w.line(&format!(
+        "/// A computed member of [{class_name}], in the wire order."
+    ));
+    w.line(&format!("enum {} {{ {} }}", n.member, members.join(", ")));
+    w.blank();
+    w.line(&format!(
+        "/// An other entry of [{class_name}]: the computed member it went to, its key and its value."
+    ));
+    w.line(&format!("class {} {{", n.entry));
+    w.indent();
+    w.line(&format!("final {} member;", n.member));
+    w.line("final Object? key;");
+    w.line("final Object? value;");
+    w.line(&format!(
+        "const {}(this.member, this.key, this.value);",
+        n.entry
+    ));
+    w.blank();
+    w.line("@override");
+    w.line(&format!(
+        "String toString() => '{}(${{member.name}}, $key, $value)';",
+        n.entry
+    ));
+    w.dedent();
+    w.line("}");
+}
+
+/// A map with several computed members' walk over its other entries in wire
+/// order, with the member each went to (dgtlrift/cddlc#136).
+fn emit_wire_order_walk(w: &mut IndentWriter, s: &StructDef, n: &WireOrderNames) {
+    let pairs: Vec<String> = s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .map(|r| {
+            format!(
+                "{}.{}: {}",
+                n.member,
+                wire_member(&r.name),
+                dart_field(&r.name)
+            )
+        })
+        .collect();
+    w.line("/// The other entries in the order they were decoded, with the computed member");
+    w.line("/// each went to; then any others, each member's in turn.");
+    w.line(&format!("List<{}> get {} {{", n.entry, n.others));
+    w.indent();
+    w.line(&format!(
+        "final members = <{}, Map<Object?, Object?>>{{{}}};",
+        n.member,
+        pairs.join(", ")
+    ));
+    w.line(&format!("final out = <{}>[];", n.entry));
+    w.line(&format!(
+        "final seen = {{for (final m in {}.values) m: <Object?>{{}}}};",
+        n.member
+    ));
+    w.line(&format!("for (final (m, k) in {}) {{", n.order));
+    w.line("  final rest = members[m]!;");
+    w.line(&format!(
+        "  if (rest.containsKey(k) && seen[m]!.add(k)) out.add({}(m, k, rest[k]));",
+        n.entry
+    ));
+    w.line("}");
+    w.line("for (final MapEntry(key: m, value: rest) in members.entries) {");
+    w.line("  for (final e in rest.entries) {");
+    w.line(&format!(
+        "    if (!seen[m]!.contains(e.key)) out.add({}(m, e.key, e.value));",
+        n.entry
+    ));
+    w.line("  }");
+    w.line("}");
+    w.line("return out;");
+    w.dedent();
+    w.line("}");
+    w.blank();
+}
+
 fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &CodegenOptions) {
     cddlc_codegen::emit_doc_lines(w, s.doc.as_deref(), cddlc_codegen::DocStyle::Line("///"));
     if s.deprecated {
@@ -398,6 +545,15 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
             dart_field(&r.name)
         ));
     }
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(module, s));
+    if let Some(n) = &wire {
+        w.line("/// The order the other entries were decoded in: the member each went to and");
+        w.line(&format!(
+            "/// its key; see [{}]. Leave it empty when building a value.",
+            n.others
+        ));
+        w.line(&format!("final List<({}, Object?)> {};", n.member, n.order));
+    }
     w.blank();
 
     // Constructor. No members, no braces: `({})` isn't Dart (dgtlrift/cddlc#328).
@@ -419,10 +575,16 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
         for r in s.rest.iter().chain(&s.more_rests) {
             w.line(&format!("this.{} = const {{}},", dart_field(&r.name)));
         }
+        if let Some(n) = &wire {
+            w.line(&format!("this.{} = const [],", n.order));
+        }
         w.dedent();
         w.line("});");
     }
     w.blank();
+    if let Some(n) = &wire {
+        emit_wire_order_walk(w, s, n);
+    }
 
     if s.encoding == cddlc_ir::StructEncoding::Array {
         emit_record_codec(w, module, s, &class_name, opts);
@@ -444,6 +606,9 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
 
     w.dedent();
     w.line("}");
+    if let Some(n) = &wire {
+        emit_wire_order_types(w, s, n);
+    }
 }
 
 /// A record's encode / decode (RFC 8610 §3.4): a list of the members' values, in
@@ -1282,6 +1447,7 @@ fn emit_struct_from_cbor(
         for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
             w.line(&format!("{}: rest{i},", dart_field(&r.name)));
         }
+        w.line(&format!("{}: order,", wire_order_names(module, s).order));
     } else if let Some(r) = &s.rest {
         let conv = format!(
             "_step(_seg(e.key), () => {})",
@@ -1324,6 +1490,7 @@ fn emit_routed_rests(
     opts: &CodegenOptions,
 ) {
     let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    let n = wire_order_names(module, s);
     for (i, r) in rests.iter().enumerate() {
         w.line(&format!(
             "final rest{i} = <{}, {}>{{}};",
@@ -1331,6 +1498,7 @@ fn emit_routed_rests(
             typeref_to_dart(&r.val_ty, opts)
         ));
     }
+    w.line(&format!("final order = <({}, Object?)>[];", n.member));
     w.line("for (final e in m.entries) {");
     w.indent();
     if !s.fields.is_empty() {
@@ -1353,6 +1521,11 @@ fn emit_routed_rests(
         w.line("if (k != null) {");
         w.indent();
         w.line(&format!("rest{i}[k.$1] = _step(_seg(e.key), () => {val});"));
+        w.line(&format!(
+            "order.add(({}.{}, k.$1));",
+            n.member,
+            wire_member(&r.name)
+        ));
         w.line("continue;");
         w.dedent();
         w.line("}");
@@ -2182,6 +2355,18 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
     for r in s.rest.iter().chain(&s.more_rests) {
         let fname = dart_field(&r.name);
         w.line(&format!("expect(decoded.{fname}, equals(obj.{fname}));"));
+    }
+    // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        let n = wire_order_names(module, s);
+        w.line(&format!(
+            "expect(decoded.{o}.map((e) => '${{e.member}} ${{e.key}}').toList(), equals(obj.{o}.map((e) => '${{e.member}} ${{e.key}}').toList()));",
+            o = n.others
+        ));
+        w.line(&format!(
+            "expect(decoded.{}.length, equals(decoded.{}.length));",
+            n.order, n.others
+        ));
     }
 
     w.dedent();
