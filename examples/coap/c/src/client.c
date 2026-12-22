@@ -30,6 +30,8 @@ struct client {
     void (*on_note)(void *, const reply_t *);
     void *note_arg;
     bool non;
+    /* Tokens: a random base per client, and a count of requests. */
+    uint64_t token_base, tokens;
 };
 
 static uint64_t now_ms(void) {
@@ -110,6 +112,11 @@ static bool split(const char *uri, char *host, size_t size, unsigned *port) {
 
 client_t *client_open(coap_context_t *ctx, const char *uri, const pki_t *pki,
                       unsigned timeout_ms, char *why, size_t size) {
+    return client_open_oscore(ctx, uri, pki, timeout_ms, NULL, why, size);
+}
+
+client_t *client_open_oscore(coap_context_t *ctx, const char *uri, const pki_t *pki, unsigned timeout_ms,
+                             coap_oscore_conf_t *oscore, char *why, size_t size) {
     const transport_t *t = transport_by_scheme(uri);
     if (!t) {
         snprintf(why, size, "unknown URI scheme in %s", uri);
@@ -125,6 +132,11 @@ client_t *client_open(coap_context_t *ctx, const char *uri, const pki_t *pki,
     }
     client_t *c = calloc(1, sizeof *c);
     c->ctx = ctx;
+    FILE *rnd = fopen("/dev/urandom", "rb");
+    if (!rnd || fread(&c->token_base, sizeof c->token_base, 1, rnd) != 1) {
+        c->token_base = (uint64_t)(uintptr_t)c ^ (uint64_t)time(NULL) << 32;
+    }
+    if (rnd) fclose(rnd);
     c->timeout_ms = timeout_ms;
     unsigned port;
     bool stream = t->proto == COAP_PROTO_TCP || t->proto == COAP_PROTO_TLS;
@@ -149,7 +161,15 @@ client_t *client_open(coap_context_t *ctx, const char *uri, const pki_t *pki,
 
     coap_register_response_handler(ctx, on_response);
     coap_register_nack_handler(ctx, on_nack);
-    if (t->secure) {
+    if (oscore && t->proto != COAP_PROTO_UDP) {
+        coap_delete_oscore_conf(oscore);
+        snprintf(why, size, "OSCORE over %s: the load test uses it over UDP only", t->id);
+        free(c);
+        return NULL;
+    }
+    if (oscore) {
+        c->session = coap_new_client_session_oscore(ctx, NULL, &dst, t->proto, oscore);
+    } else if (t->secure) {
         coap_dtls_pki_t setup;
         pki_client(pki, c->host, &setup);
         c->session = coap_new_client_session_pki(ctx, NULL, &dst, t->proto, &setup);
@@ -186,9 +206,14 @@ static bool request(client_t *c, coap_pdu_code_t code, const char *path, const b
                     int format, int accept, bool observe, reply_t *r) {
     coap_pdu_t *pdu = coap_new_pdu(c->non && !observe ? COAP_MESSAGE_NON : COAP_MESSAGE_CON, code, c->session);
     if (!pdu) return false;
+    /* A token of our own: libcoap's (coap_session_new_token) count from 1 in
+     * every session, so two clients' tokens collide, and a server that finds a response's OSCORE context
+     * by token (Californium) mixed up two clients' requests. A random base
+     * per client, then a count. */
     uint8_t tok[8];
-    size_t tok_len;
-    coap_session_new_token(c->session, &tok_len, tok);
+    size_t tok_len = sizeof tok;
+    uint64_t t = c->token_base ^ c->tokens++;
+    for (int i = 0; i < 8; i++) tok[i] = (uint8_t)(t >> (56 - 8 * i));
     coap_add_token(pdu, tok_len, tok);
     uint8_t buf[4];
     /* Options in number order: Observe 6, Uri-Path 11, Content-Format 12, Accept 17. */

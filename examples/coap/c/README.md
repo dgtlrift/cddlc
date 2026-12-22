@@ -139,7 +139,25 @@ libcoap sends the CSM that RFC 8323 asks for over TCP and TLS.
 `coap-device load --uri URI` is the contract's load test, in
 [`src/load.c`](src/load.c). It runs the mix (confirmable), `/non`, `/observe`
 and `/block`, with the same output and checks as the other apps' load tests.
-`dedup`, `multicast` and `oscore` aren't in it yet.
+`/dedup` and `/multicast` are in [`src/load_phases.c`](src/load_phases.c),
+and `/oscore` is in `load.c`, since it runs the mix. All three run over UDP.
+
+- **`/dedup` and `/multicast`** send their own datagrams from a plain
+  socket, since libcoap gives every message of a session a new Message ID
+  and sends one copy. A small encoder and decoder there cover what they send
+  and read. `/multicast` sets `IP_MULTICAST_IF` to `--mcast-if`'s IPv4
+  address, from `getifaddrs`, with TTL 1.
+- **`/oscore`** opens each client with `coap_new_client_session_oscore`.
+  - Client `i`'s configuration (`oscore_client`) is libcoap's text format:
+    the master secret and salt, Sender ID `i`, and the server's
+    `server_id_base + i` as its Recipient ID.
+  - `start_seq_num` comes from the clock, as in the other apps.
+  - The wrong-key client has a Sender ID of its own.
+- **Tokens are the client's own:** a random 8-byte base per client, then a
+  count. libcoap 4.3.5b's `coap_session_new_token` counts from 1 in every
+  session unless `coap_session_init_token` sets a start. Against Californium, which finds a response's OSCORE
+  context by token, two or more OSCORE clients got 4.01 ("Context is null",
+  "Replay detected" in its log).
 
 - The client in [`src/client.c`](src/client.c) is synchronous, so each load
   client is a POSIX thread with its own libcoap context and session. libcoap

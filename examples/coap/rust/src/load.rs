@@ -185,12 +185,13 @@ impl Load {
                 let fail = |why: String| {
                     setup_error.lock().unwrap().get_or_insert(why);
                 };
-                let client = match Client::open(&me.uri, me.pki.as_ref(), me.timeout).await {
+                let client = match open(&me).await {
                     Ok(mut c) => {
-                        c.non = non;
                         // Connect (and handshake) before the clock starts: a
-                        // GET, untimed.
+                        // GET, untimed, and confirmable whatever the phase, so
+                        // a lost datagram is sent again.
                         let r = c.get("/config", Some(CBOR)).await;
+                        c.non = non;
                         if r.code == "2.05" {
                             Some(c)
                         } else {
@@ -357,6 +358,24 @@ impl Load {
             }
         }
     }
+}
+
+/// A client, its DTLS handshake tried up to three times: with eight clients
+/// handshaking at once on a loaded machine (CI), webrtc-dtls now and then
+/// gives up on one ("Received no response on DTLS handshake"), and a real
+/// client would try again.
+async fn open(l: &Load) -> Result<Client, String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        match Client::open(&l.uri, l.pki.as_ref(), l.timeout).await {
+            Ok(c) => return Ok(c),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 fn print_outcome(o: &Outcome) {

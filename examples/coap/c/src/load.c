@@ -9,9 +9,11 @@
  *            POSTs making the notifications;
  *   block    a ~4 KB pack up (Block1) and down (Block2).
  *
+ *   dedup, multicast, oscore: dedup and multicast in load_phases.c, oscore
+ *            here (it runs the mix).
+ *
  * A phase runs when its feature is asked for (--features): run.sh asks for
- * those both this client and the server under test have. dedup, multicast and
- * oscore aren't here yet (capabilities says so).
+ * those both this client and the server under test have.
  *
  * The client is synchronous (client.c), so each load client is a thread with
  * its own libcoap context and session. */
@@ -23,6 +25,7 @@
 #include <time.h>
 
 #include "app.h"
+#include "load_phases.h"
 
 typedef enum { GET_CONFIG, PUT_CONFIG, POST_READINGS, GET_READINGS, POST_LARGE, GET_LARGE } op_t;
 
@@ -56,6 +59,7 @@ typedef struct {
     const op_t *ops;
     size_t nops;
     bool non, observe;
+    const oscore_conf_t *osc; /* the oscore phase: client i has Sender ID i+1 */
     pthread_barrier_t *ready, *go;
     const double *from, *until; /* set between the two barriers */
     tally_t tally;
@@ -170,15 +174,32 @@ static void *worker(void *arg) {
     worker_t *w = arg;
     const load_args_t *a = w->b->a;
     coap_context_t *ctx = new_context();
-    client_t *c = ctx ? client_open(ctx, a->uri, a->pki, a->timeout_ms, w->setup_error, sizeof w->setup_error) : NULL;
+    client_t *c = NULL;
     if (!ctx) snprintf(w->setup_error, sizeof w->setup_error, "can't make a libcoap context");
+    /* Connect (and handshake) before the clock starts: a GET, untimed, and
+     * confirmable whatever the phase, so a lost datagram is sent again. A
+     * session that gets no answer at all is opened again, up to three times:
+     * with eight handshakes at once, a DTLS server (webrtc-dtls, in the Rust
+     * app) now and then drops one, and an OSCORE request retransmitted after
+     * a lost datagram can be taken for a replay. A retry's OSCORE context
+     * starts 5,000 sequence numbers on, past what the last one used. */
+    for (int attempt = 0; ctx && attempt < 3; attempt++) {
+        w->setup_error[0] = 0;
+        c = w->osc ? client_open_oscore(ctx, a->uri, a->pki, a->timeout_ms,
+                                        oscore_client_from(w->osc, w->index + 1, false, 5000u * (unsigned)attempt),
+                                        w->setup_error, sizeof w->setup_error)
+                   : client_open(ctx, a->uri, a->pki, a->timeout_ms, w->setup_error, sizeof w->setup_error);
+        if (!c) continue;
+        reply_t r;
+        bool got = client_get(c, "/config", CBOR, &r);
+        if (got && !strcmp(r.code, "2.05")) break;
+        snprintf(w->setup_error, sizeof w->setup_error, "setup GET /config: %s", got ? r.code : "can't send");
+        client_close(c);
+        c = NULL;
+    }
     if (c) {
         client_set_non(c, w->non);
-        /* Connect (and handshake) before the clock starts: a GET, untimed. */
-        reply_t r;
-        if (!client_get(c, "/config", CBOR, &r) || strcmp(r.code, "2.05") != 0) {
-            snprintf(w->setup_error, sizeof w->setup_error, "setup GET /config: %s", r.code);
-        } else if (w->observe && !client_observe_start(c, "/3303/0", on_note, &w->tally)) {
+        if (w->observe && !client_observe_start(c, "/3303/0", on_note, &w->tally)) {
             snprintf(w->setup_error, sizeof w->setup_error, "can't observe /3303/0");
         }
     }
@@ -211,7 +232,9 @@ static double pct(const double *sorted, size_t n, double p) {
 
 /* One phase: the clients, each sending ops in turn. Prints its line; true
  * when it passes. */
-static bool mix(const bodies_t *b, const char *label, const op_t *ops, size_t nops, bool non, bool observe) {
+/* note, when not NULL, goes on the line and fails the phase. */
+static bool mix(const bodies_t *b, const char *label, const op_t *ops, size_t nops, bool non, bool observe,
+                const oscore_conf_t *osc, const char *note) {
     const load_args_t *a = b->a;
     int n = a->clients;
     worker_t *ws = calloc((size_t)n, sizeof *ws);
@@ -223,7 +246,7 @@ static bool mix(const bodies_t *b, const char *label, const op_t *ops, size_t no
     int started = 0;
     char setup_error[256] = "";
     for (int i = 0; i < n; i++) {
-        ws[i] = (worker_t){.b = b, .index = i, .ops = ops, .nops = nops, .non = non, .observe = observe,
+        ws[i] = (worker_t){.b = b, .index = i, .ops = ops, .nops = nops, .non = non, .observe = observe, .osc = osc,
                            .ready = &ready, .go = &go, .from = &from, .until = &until};
         if (pthread_create(&th[i], NULL, worker, &ws[i]) != 0) break;
         started++;
@@ -279,6 +302,7 @@ static bool mix(const bodies_t *b, const char *label, const op_t *ops, size_t no
             if (*p == '"') *p = '\'';
         printf(" first_error=\"%s\"", first_error);
     }
+    if (note) printf(" %s", note), pass = false;
     printf(" result=%s\n", pass ? "PASS" : "FAIL");
     fflush(stdout);
 
@@ -299,6 +323,32 @@ static void skip(const char *label, const char *why) {
     fflush(stdout);
 }
 
+/* First, a client whose key is wrong must be refused: a 4.xx, or no answer
+ * (RFC 8613 §8.2: a server that can't decrypt a request "MUST stop
+ * processing" it and only "MAY" answer). Then the mix, every request and
+ * response protected, client i with Sender ID i+1. */
+static bool oscore_phase(const bodies_t *b, const char *label, const oscore_conf_t *osc) {
+    const load_args_t *a = b->a;
+    /* A Sender ID of its own: a mix client's context, made in the same
+     * second, would start at the same sequence number, and the server could
+     * take it for a replay. */
+    int bad_id = a->clients < osc->clients ? a->clients + 1 : a->clients;
+    char refused[160] = "", why[256] = "";
+    coap_context_t *ctx = new_context();
+    client_t *c = ctx ? client_open_oscore(ctx, a->uri, a->pki, 3000, oscore_client(osc, bad_id, true), why, sizeof why)
+                      : NULL;
+    reply_t r = {.code = "error"};
+    if (c && client_get(c, "/config", CBOR, &r) && !(r.code[0] == '4' || !strcmp(r.code, "timeout") ||
+                                                     !strcmp(r.code, "error"))) {
+        snprintf(refused, sizeof refused, "a request with a wrong OSCORE key got %s, not 4.xx or no answer", r.code);
+    }
+    client_close(c);
+    if (ctx) coap_free_context(ctx);
+    char note[200];
+    snprintf(note, sizeof note, "oscore_error=\"%s\"", refused);
+    return mix(b, label, MIX, 4, false, false, osc, refused[0] ? note : NULL);
+}
+
 bool load_run(const load_args_t *a, const transport_t *t) {
     bodies_t b = {.a = a};
     if (!fixture("config-update", &b.config) || !fixture("readings", &b.readings) ||
@@ -309,15 +359,15 @@ bool load_run(const load_args_t *a, const transport_t *t) {
     bool datagram = !strcmp(t->id, "udp") || !strcmp(t->id, "dtls");
     char label[64];
     /* The mix, confirmable: the baseline every server gets. */
-    bool ok = mix(&b, t->id, MIX, 4, false, false);
+    bool ok = mix(&b, t->id, MIX, 4, false, false, NULL, NULL);
     if (has(a, "non")) {
         snprintf(label, sizeof label, "%s/non", t->id);
-        if (datagram) ok = mix(&b, label, MIX, 4, true, false) && ok;
+        if (datagram) ok = mix(&b, label, MIX, 4, true, false, NULL, NULL) && ok;
         else skip(label, "TCP has no message types (RFC 8323)");
     }
     if (has(a, "observe")) {
         snprintf(label, sizeof label, "%s/observe", t->id);
-        ok = mix(&b, label, MIX, 4, false, true) && ok;
+        ok = mix(&b, label, MIX, 4, false, true, NULL, NULL) && ok;
     }
     if (has(a, "block")) {
         snprintf(label, sizeof label, "%s/block", t->id);
@@ -330,7 +380,7 @@ bool load_run(const load_args_t *a, const transport_t *t) {
         client_close(c);
         if (ctx) coap_free_context(ctx);
         if (!strcmp(r.code, "2.04")) {
-            ok = mix(&b, label, BLOCK, 2, false, false) && ok;
+            ok = mix(&b, label, BLOCK, 2, false, false, NULL, NULL) && ok;
         } else {
             printf("LOAD %s first_error=\"the large pack's first POST: expected 2.04, got %s\" result=FAIL\n", label,
                    why[0] ? why : r.code);
@@ -338,13 +388,32 @@ bool load_run(const load_args_t *a, const transport_t *t) {
             ok = false;
         }
     }
-    static const char *const LATER[] = {"dedup", "multicast", "oscore"};
-    for (size_t i = 0; i < 3; i++) {
-        if (!has(a, LATER[i])) continue;
-        snprintf(label, sizeof label, "%s/%s", t->id, LATER[i]);
-        char why[64];
-        snprintf(why, sizeof why, "the C load test doesn't do %s yet", LATER[i]);
-        skip(label, why);
+    bool udp = !strcmp(t->id, "udp");
+    if (has(a, "dedup")) {
+        snprintf(label, sizeof label, "%s/dedup", t->id);
+        if (udp) ok = dedup_phase(a, label, &b.readings) && ok;
+        else skip(label, "the load test sends duplicates over UDP only");
+    }
+    if (has(a, "multicast")) {
+        snprintf(label, sizeof label, "%s/multicast", t->id);
+        if (!udp) skip(label, "multicast is UDP only");
+        else if (!a->mcast) skip(label, "no multicast group (--mcast GROUP:PORT --mcast-if IFACE)");
+        else ok = multicast_phase(a, label, a->max_errors) && ok;
+    }
+    if (has(a, "oscore")) {
+        snprintf(label, sizeof label, "%s/oscore", t->id);
+        oscore_conf_t osc;
+        char why[96];
+        if (!udp) {
+            skip(label, "the load test uses OSCORE over UDP only");
+        } else if (!oscore_conf_read(a->pki_dir, &osc)) {
+            skip(label, "no oscore.conf in --pki DIR (pki/make-pki.sh DIR oscore)");
+        } else if (a->clients > osc.clients) {
+            snprintf(why, sizeof why, "more clients than oscore.conf's %d", osc.clients);
+            skip(label, why);
+        } else {
+            ok = oscore_phase(&b, label, &osc) && ok;
+        }
     }
     return ok;
 }

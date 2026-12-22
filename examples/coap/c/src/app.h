@@ -34,6 +34,7 @@ void hex(const bytes_t *b, char *out, size_t size);
  * point into in. */
 bool decode_pack(const bytes_t *in, senml_pack_t *out, char *why, size_t size);
 bool decode_config(const bytes_t *in, device_config_t *out, char *why, size_t size);
+bool decode_stats(const bytes_t *in, device_stats_t *out, char *why, size_t size);
 bool encode_pack(const senml_pack_t *in, bytes_t *out);
 bool encode_config(const device_config_t *in, bytes_t *out);
 
@@ -93,6 +94,10 @@ typedef struct client client_t;
 
 client_t *client_open(coap_context_t *ctx, const char *uri, const pki_t *pki,
                       unsigned timeout_ms, char *why, size_t size);
+/* client_open with every request OSCORE-protected (UDP only); oscore is
+ * consumed, as by coap_new_client_session_oscore. */
+client_t *client_open_oscore(coap_context_t *ctx, const char *uri, const pki_t *pki, unsigned timeout_ms,
+                             coap_oscore_conf_t *oscore, char *why, size_t size);
 void client_close(client_t *c);
 bool client_get(client_t *c, const char *path, int accept, reply_t *r);
 bool client_put(client_t *c, const char *path, const bytes_t *body, int format, reply_t *r);
@@ -125,6 +130,8 @@ typedef struct {
     double seconds, rate;
     double max_errors; /* the highest error rate a phase passes with, a fraction */
     unsigned features; /* bit load_feature(name) for each feature asked for */
+    const char *mcast, *mcast_if; /* multicast: GROUP:PORT and the interface, or NULL */
+    const char *pki_dir;          /* oscore: DIR/oscore.conf, or NULL */
 } load_args_t;
 
 /* The index of a load-test feature (con, non, observe, dedup, block,
