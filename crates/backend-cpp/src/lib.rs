@@ -322,7 +322,7 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
         let Some(def) = module.get(&tname) else {
             continue;
         };
-        emit_type_decl_hpp(&mut w, def, opts);
+        emit_type_decl_hpp(&mut w, def, module, opts);
         w.blank();
     }
 
@@ -384,9 +384,14 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
     w.finish()
 }
 
-fn emit_type_decl_hpp(w: &mut IndentWriter, def: &TypeDef, opts: &CodegenOptions) {
+fn emit_type_decl_hpp(
+    w: &mut IndentWriter,
+    def: &TypeDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
     match def {
-        TypeDef::Struct(s) => emit_struct_hpp(w, s, opts),
+        TypeDef::Struct(s) => emit_struct_hpp(w, s, module, opts),
         TypeDef::Enum(e) => emit_enum_hpp(w, e, opts),
         TypeDef::Array(a) => emit_array_hpp(w, a, opts),
         TypeDef::Alias(a) => emit_alias_hpp(w, a, opts),
@@ -394,11 +399,84 @@ fn emit_type_decl_hpp(w: &mut IndentWriter, def: &TypeDef, opts: &CodegenOptions
     }
 }
 
-fn emit_struct_hpp(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+/// The names a map with several computed members gets for its other entries'
+/// wire order (dgtlrift/cddlc#136): its nested member enum and place struct,
+/// and the order member; with a `Cddlc` / `cddlc_` prefix if the schema takes them.
+struct WireOrderNames {
+    member: String,
+    place: String,
+    field: String,
+}
+
+fn wire_order_names(s: &StructDef, module: &IrModule) -> WireOrderNames {
+    let type_taken = |n: &str| module.types.keys().any(|t| to_pascal_case(t) == n);
+    let ty = |n: &str| {
+        if type_taken(n) {
+            format!("Cddlc{n}")
+        } else {
+            n.to_string()
+        }
+    };
+    let field_taken = s
+        .fields
+        .iter()
+        .map(|f| cddlc_codegen::cpp_ident(&f.name))
+        .chain(
+            s.rest
+                .iter()
+                .chain(&s.more_rests)
+                .map(|r| cddlc_codegen::cpp_ident(&r.name)),
+        )
+        .any(|f| f == "other_order" || f == "other_order_count");
+    WireOrderNames {
+        member: ty("Other"),
+        place: ty("OtherPlace"),
+        field: if field_taken {
+            "cddlc_other_order".into()
+        } else {
+            "other_order".into()
+        },
+    }
+}
+
+/// The enumerator naming a computed member in a map's wire order.
+fn wire_member(s: &StructDef, n: &WireOrderNames, r: &cddlc_ir::MapRest) -> String {
+    format!(
+        "{}::{}::{}",
+        to_pascal_case(&s.name),
+        n.member,
+        to_pascal_case(&r.name)
+    )
+}
+
+fn emit_struct_hpp(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts: &CodegenOptions) {
     cddlc_codegen::emit_doc_lines(w, s.doc.as_deref(), cddlc_codegen::DocStyle::Line("///"));
     let type_name = to_pascal_case(&s.name);
     w.line(&format!("struct {type_name} {{"));
     w.indent();
+    // The computed members, to say which one each other entry went to
+    // (dgtlrift/cddlc#136); declared first, so the members' types can't be
+    // read as them.
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(s, module));
+    if let Some(n) = &wire {
+        w.line("/// A computed member, in the wire order.");
+        let names: Vec<String> = s
+            .rest
+            .iter()
+            .chain(&s.more_rests)
+            .map(|r| to_pascal_case(&r.name))
+            .collect();
+        w.line(&format!(
+            "enum class {} : std::uint8_t {{ {} }};",
+            n.member,
+            names.join(", ")
+        ));
+        w.line("/// An other entry's member and its index there.");
+        w.line(&format!(
+            "struct {} {{ {} member; std::size_t index; }};",
+            n.place, n.member
+        ));
+    }
     for f in &s.fields {
         cddlc_codegen::emit_doc_lines(w, f.doc.as_deref(), cddlc_codegen::DocStyle::Line("///"));
         // A member that holds this type again is a `Box`, empty when an
@@ -457,6 +535,25 @@ fn emit_struct_hpp(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
             eqs.push(format!(
                 "{rname}_count == o.{rname}_count && std::equal({rname}.begin(), {rname}.begin() + {rname}_count, o.{rname}.begin())"
             ));
+        }
+    }
+    // The wire order takes no part in equality.
+    if let Some(n) = &wire {
+        w.line("/// The order the other entries were decoded in: the member each went to");
+        w.line("/// and its index there. Decoding sets it; encoding doesn't read it, and");
+        w.line("/// equality leaves it out. After changing the entries, change it to match");
+        w.line("/// or clear it.");
+        if is_heap(opts) {
+            w.line(&format!("std::vector<{}> {}{{}};", n.place, n.field));
+        } else {
+            let cap: usize = s
+                .rest
+                .iter()
+                .chain(&s.more_rests)
+                .map(|r| rest_cap(r, opts))
+                .sum();
+            w.line(&format!("std::array<{}, {cap}> {}{{}};", n.place, n.field));
+            w.line(&format!("std::size_t {}_count{{0}};", n.field));
         }
     }
     w.blank();
@@ -2419,7 +2516,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             w.line("{");
             w.indent();
             match &s.rest {
-                _ if several => emit_cpp_routed_rests(w, s, opts),
+                _ if several => emit_cpp_routed_rests(w, s, module, opts),
                 // Other keys are the map's other entries (dgtlrift/cddlc#82).
                 Some(r) => {
                     let rname = cddlc_codegen::cpp_ident(&r.name);
@@ -2966,7 +3063,13 @@ fn cpp_leave(w: &mut IndentWriter) {
 /// The routing of a map's entries among several members with computed keys
 /// (dgtlrift/cddlc#136): an entry no named member takes goes to the first
 /// member, in schema order, whose key type it is and that has room for it.
-fn emit_cpp_routed_rests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+fn emit_cpp_routed_rests(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
+    let wire = wire_order_names(s, module);
     // A key that isn't a member's type isn't the decode's failure.
     w.line("const std::size_t _depth = detail::depth();");
     for r in s.rest.iter().chain(&s.more_rests) {
@@ -3000,12 +3103,21 @@ fn emit_cpp_routed_rests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOpti
         ));
         emit_cpp_decode_field(w, &r.val_ty, "e.second", &[], &r.name, "&map", opts);
         cpp_leave(w);
+        let member = wire_member(s, &wire, r);
+        let f = &wire.field;
         if is_heap(opts) {
+            w.line(&format!(
+                "out.{f}.push_back({{{member}, out.{rname}.size()}});"
+            ));
             w.line(&format!("out.{rname}.push_back(e);"));
         } else {
             w.line(&format!(
                 "if (out.{rname}_count >= {}) return -1;",
                 rest_cap(r, opts)
+            ));
+            // The order holds as many as the members together.
+            w.line(&format!(
+                "out.{f}[out.{f}_count++] = {{{member}, out.{rname}_count}};"
             ));
             w.line(&format!("out.{rname}[out.{rname}_count++] = e;"));
         }
@@ -3859,6 +3971,43 @@ fn emit_cpp_type_test(
         w.line("assert(nanocbor_encoded_len(&enc2) == enc_len && std::memcmp(buf, buf2, enc_len) == 0);");
     } else {
         w.line("assert(original == decoded);");
+    }
+    // Decoding records each other entry's member and index, in the order the
+    // encoder wrote them: each member's in turn (dgtlrift/cddlc#136).
+    if let TypeDef::Struct(s) = def {
+        if !s.more_rests.is_empty() {
+            let n = wire_order_names(s, module);
+            let f = &n.field;
+            let len = if is_heap(_opts) {
+                format!("decoded.{f}.size()")
+            } else {
+                format!("decoded.{f}_count")
+            };
+            let at = format!("decoded.{f}");
+            let total: Vec<String> = s
+                .rest
+                .iter()
+                .chain(&s.more_rests)
+                .map(|r| rest_len(r, "decoded", _opts))
+                .collect();
+            w.line(&format!("assert({len} == {});", total.join(" + ")));
+            w.line(&format!("for (std::size_t i = 0; i < {len}; i++) {{"));
+            w.indent();
+            w.line(&format!(
+                "if (i > 0) assert({at}[i].member > {at}[i - 1].member || {at}[i].index == {at}[i - 1].index + 1);"
+            ));
+            w.line(&format!("switch ({at}[i].member) {{"));
+            for r in s.rest.iter().chain(&s.more_rests) {
+                w.line(&format!(
+                    "case {}: assert({at}[i].index < {}); break;",
+                    wire_member(s, &n, r),
+                    rest_len(r, "decoded", _opts)
+                ));
+            }
+            w.line("}");
+            w.dedent();
+            w.line("}");
+        }
     }
     if enum_loop {
         w.dedent();
