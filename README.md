@@ -860,6 +860,8 @@ and the test fails when one starts working, so the list stays current.
   In C, the struct's `other_order` array holds, in wire order, each other entry's member
   (`<type>_other_t`, e.g. `ETIME_FRAMEWORK_OTHER_EXTRA_3`) and its index there; decoding
   sets it, and code that changes the entries keeps it in step or clears it.
+  C++ is the same, with a nested `Other` enum class and an `other_order` that `==` leaves
+  out.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
