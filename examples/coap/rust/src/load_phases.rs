@@ -89,6 +89,24 @@ fn iface_v4(name: &str) -> Option<Ipv4Addr> {
     found
 }
 
+/// The dedup phase's socket, on a random port from 20000 to 32767: outside
+/// the ephemeral ports (Linux 32768 to 60999, macOS from 49152), so no
+/// earlier client of this run can have just used it. A server keeps each
+/// exchange by address and Message ID for EXCHANGE_LIFETIME (247 s); a reused
+/// port whose Message IDs it has seen gets the old answers, and the POSTs
+/// aren't processed.
+async fn dedup_socket() -> std::io::Result<UdpSocket> {
+    let mut last = None;
+    for _ in 0..50 {
+        let port = 20000 + u16::from_be_bytes(random::<2>()) % 12768;
+        match UdpSocket::bind(("0.0.0.0", port)).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free port")))
+}
+
 impl Load {
     /// /stats's count of POSTs processed.
     async fn posts(&self) -> Result<u64, String> {
@@ -115,7 +133,7 @@ impl Load {
             Ok(n) => n,
             Err(e) => return failed(label, e),
         };
-        let sock = match UdpSocket::bind("0.0.0.0:0").await {
+        let sock = match dedup_socket().await {
             Ok(s) => s,
             Err(e) => return failed(label, e),
         };
