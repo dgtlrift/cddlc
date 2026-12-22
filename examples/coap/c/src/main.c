@@ -16,6 +16,8 @@ static const char USAGE[] =
     "      get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover\n"
     "  coap-device scenario   --uri URI [--pki DIR] [--node NAME]\n"
     "  coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]\n"
+    "  coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R]\n"
+    "                         [--max-errors PCT] [--features LIST]\n"
     "  coap-device transports\n"
     "  coap-device capabilities\n"
     "\n"
@@ -34,13 +36,13 @@ static const char CAPABILITIES[] =
     "server block yes\n"
     "server multicast yes\n"
     "server oscore no libcoap's server has one Sender ID for all its recipients (coap_new_oscore_recipient); the contract gives each client its own server Sender ID (RFC 8613 §3.3)\n"
-    "client con no no load test yet\n"
-    "client non no no load test yet\n"
-    "client observe no no load test yet\n"
-    "client dedup no no load test yet\n"
-    "client block no no load test yet\n"
-    "client multicast no no load test yet\n"
-    "client oscore no no load test yet\n";
+    "client con yes\n"
+    "client non yes\n"
+    "client observe yes\n"
+    "client dedup no not in the C load test yet\n"
+    "client block yes\n"
+    "client multicast no not in the C load test yet\n"
+    "client oscore no not in the C load test yet\n";
 
 typedef struct {
     const char *command;
@@ -59,6 +61,9 @@ typedef struct {
     const char *rest[4];
     int nrest;
     pki_t pki;
+    int clients;
+    double seconds, rate, max_errors;
+    const char *features;
 } args_t;
 
 static int usage(const char *why) {
@@ -70,6 +75,7 @@ static int usage(const char *why) {
 /* Options go before or after the command. */
 static bool parse(int argc, char **argv, args_t *a) {
     *a = (args_t){.host = "127.0.0.1", .port = 5683, .node = "localhost", .count = 3, .timeout_ms = 10000,
+                  .clients = 8, .seconds = 10, .max_errors = 1, .features = "con",
                   .transports = "udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"};
     for (int i = 1; i < argc; i++) {
         const char *s = argv[i];
@@ -101,6 +107,19 @@ static bool parse(int argc, char **argv, args_t *a) {
             a->tick_ms = (unsigned)atoi(argv[++i]);
         } else if (!strcmp(s, "--timeout-ms")) {
             a->timeout_ms = (unsigned)atoi(argv[++i]);
+        } else if (!strcmp(s, "--clients")) {
+            a->clients = atoi(argv[++i]);
+            if (a->clients < 1) a->clients = 1;
+        } else if (!strcmp(s, "--seconds") || !strcmp(s, "--rate") || !strcmp(s, "--max-errors")) {
+            char *end;
+            double v = strtod(argv[++i], &end);
+            if (*end || !(v >= 0) || v > 1e9) {
+                fprintf(stderr, "coap-device: %s: '%s' isn't a number\n", s, argv[i]);
+                return false;
+            }
+            *(!strcmp(s, "--seconds") ? &a->seconds : !strcmp(s, "--rate") ? &a->rate : &a->max_errors) = v;
+        } else if (!strcmp(s, "--features")) {
+            a->features = argv[++i];
         } else if (!a->command) {
             a->command = s;
         } else if (a->nrest < 4) {
@@ -132,7 +151,7 @@ static const char *skip_reason(const transport_t *t, const pki_t *pki) {
     return NULL;
 }
 
-static coap_context_t *new_context(void) {
+coap_context_t *new_context(void) {
     coap_context_t *ctx = coap_new_context(NULL);
     if (!ctx) return NULL;
     coap_context_set_block_mode(ctx, COAP_BLOCK_USE_LIBCOAP | COAP_BLOCK_SINGLE_BODY);
@@ -299,6 +318,32 @@ static int cmd_loopback(args_t *a) {
     return ok ? 0 : 1;
 }
 
+/* The load test against one server URI: a LOAD or SKIP line per phase; exit
+ * 0 when every phase passes. */
+static int cmd_load(args_t *a) {
+    if (!a->uri) return usage("load needs --uri");
+    const transport_t *t = transport_by_scheme(a->uri);
+    if (!t) return usage("unknown URI scheme");
+    const char *skip = skip_reason(t, &a->pki);
+    if (skip) {
+        printf("SKIP %s: %s\n", t->id, skip);
+        return 0;
+    }
+    load_args_t l = {.uri = a->uri, .pki = &a->pki, .timeout_ms = a->timeout_ms, .clients = a->clients,
+                     .seconds = a->seconds, .rate = a->rate, .max_errors = a->max_errors / 100};
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", a->features);
+    for (char *save = NULL, *f = strtok_r(buf, ", ", &save); f; f = strtok_r(NULL, ", ", &save)) {
+        int i = load_feature(f);
+        if (i < 0) {
+            fprintf(stderr, "coap-device: unknown feature '%s' (con, non, observe, dedup, block, multicast, oscore)\n", f);
+            return 2;
+        }
+        l.features |= 1u << i;
+    }
+    return load_run(&l, t) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     args_t a;
     if (argc < 2) return usage(NULL);
@@ -327,5 +372,6 @@ int main(int argc, char **argv) {
     if (!strcmp(a.command, "client")) return cmd_client(&a);
     if (!strcmp(a.command, "scenario")) return cmd_scenario(&a);
     if (!strcmp(a.command, "loopback")) return cmd_loopback(&a);
+    if (!strcmp(a.command, "load")) return cmd_load(&a);
     return usage("unknown command");
 }

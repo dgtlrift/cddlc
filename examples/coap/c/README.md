@@ -133,3 +133,25 @@ libcoap sends the CSM that RFC 8323 asks for over TCP and TLS.
 | oscore | **no:** libcoap's server has one Sender ID for all its recipients (`coap_new_oscore_recipient`), and the contract gives each client its own |
 
 `COAP_LOG_LEVEL=7 ./build/coap-device server …` shows libcoap's debug log.
+
+## The client's side: `load`
+
+`coap-device load --uri URI` is the contract's load test, in
+[`src/load.c`](src/load.c). It runs the mix (confirmable), `/non`, `/observe`
+and `/block`, with the same output and checks as the other apps' load tests.
+`dedup`, `multicast` and `oscore` aren't in it yet.
+
+- The client in [`src/client.c`](src/client.c) is synchronous, so each load
+  client is a POSIX thread with its own libcoap context and session. libcoap
+  is built thread-safe (`COAP_THREAD_SAFE`), and contexts aren't shared. Two
+  barriers start the clock once every client has done an untimed GET.
+- `/non` sends its requests as `COAP_MESSAGE_NON`.
+- `/observe` registers on the client's own session, and each notification
+  comes back through the response handler, by its token, while that client's
+  requests go on. Each must decode as a pack.
+- Block-wise is libcoap's own (`COAP_BLOCK_USE_LIBCOAP`), in 512-byte blocks
+  from the start, as for the server.
+- Over TCP and TLS, `/observe`'s latency jumps to about 40 ms at p90, against
+  under 1 ms for the plain mix. That's the delayed ACK meeting Nagle's
+  algorithm, since notifications and responses share one connection.
+  libcoap 4.3.5b doesn't set `TCP_NODELAY`.

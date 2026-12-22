@@ -26,6 +26,10 @@ struct client {
     size_t obs_token_len;
     reply_t *notes;
     size_t notes_count, notes_max;
+    /* Or, for client_observe_start, a callback per notification. */
+    void (*on_note)(void *, const reply_t *);
+    void *note_arg;
+    bool non;
 };
 
 static uint64_t now_ms(void) {
@@ -59,7 +63,13 @@ static coap_response_t on_response(coap_session_t *session, const coap_pdu_t *se
     if (!c) return COAP_RESPONSE_OK;
     coap_bin_const_t tok = coap_pdu_get_token(received);
     if (same(tok, c->obs_token, c->obs_token_len)) {
-        if (c->notes && c->notes_count < c->notes_max) reply_of(received, &c->notes[c->notes_count++]);
+        if (c->on_note) {
+            reply_t r;
+            reply_of(received, &r);
+            c->on_note(c->note_arg, &r);
+        } else if (c->notes && c->notes_count < c->notes_max) {
+            reply_of(received, &c->notes[c->notes_count++]);
+        }
     } else if (same(tok, c->token, c->token_len) && c->reply) {
         reply_of(received, c->reply);
         c->answered = true;
@@ -174,7 +184,7 @@ static bool answered(client_t *c) {
 
 static bool request(client_t *c, coap_pdu_code_t code, const char *path, const bytes_t *body,
                     int format, int accept, bool observe, reply_t *r) {
-    coap_pdu_t *pdu = coap_new_pdu(COAP_MESSAGE_CON, code, c->session);
+    coap_pdu_t *pdu = coap_new_pdu(c->non && !observe ? COAP_MESSAGE_NON : COAP_MESSAGE_CON, code, c->session);
     if (!pdu) return false;
     uint8_t tok[8];
     size_t tok_len;
@@ -280,4 +290,37 @@ size_t client_observe(client_t *c, const char *path, reply_t *out, size_t count,
     c->obs_token_len = 0;
     c->notes = NULL;
     return c->notes_count;
+}
+
+void client_set_non(client_t *c, bool non) {
+    c->non = non;
+}
+
+static bool never(client_t *c) {
+    (void)c;
+    return false;
+}
+
+void client_poll(client_t *c, unsigned ms) {
+    bool failed = c->failed;
+    c->failed = false;
+    run_until(c, ms, never);
+    c->failed = failed;
+}
+
+bool client_observe_start(client_t *c, const char *path, void (*on)(void *, const reply_t *), void *arg) {
+    c->on_note = on;
+    c->note_arg = arg;
+    if (request(c, COAP_REQUEST_CODE_GET, path, NULL, -1, -1, true, NULL)) return true;
+    c->on_note = NULL;
+    return false;
+}
+
+void client_observe_stop(client_t *c) {
+    /* Deregister (RFC 7641 §3.6), then let it go out. */
+    coap_binary_t tok = {c->obs_token_len, c->obs_token};
+    coap_cancel_observe(c->session, &tok, COAP_MESSAGE_CON);
+    client_poll(c, 100);
+    c->obs_token_len = 0;
+    c->on_note = NULL;
 }

@@ -99,10 +99,40 @@ bool client_put(client_t *c, const char *path, const bytes_t *body, int format, 
 bool client_post(client_t *c, const char *path, const bytes_t *body, int format, reply_t *r);
 /* The links in /.well-known/core, separated by spaces. */
 bool client_discover(client_t *c, char *links, size_t size);
+/* Requests go non-confirmable (the load test's non phase). */
+void client_set_non(client_t *c, bool non);
+/* Runs the session's I/O for ms (notifications come in meanwhile). */
+void client_poll(client_t *c, unsigned ms);
+/* Observes path until client_observe_stop: on gets the registration's
+ * response and each notification, from within the client's calls. */
+bool client_observe_start(client_t *c, const char *path, void (*on)(void *, const reply_t *), void *arg);
+void client_observe_stop(client_t *c);
 /* The first count notifications of path's observation, then cancels it.
  * After each notification but the last, between(arg) runs, when not NULL. */
 size_t client_observe(client_t *c, const char *path, reply_t *out, size_t count,
                       unsigned wait_ms, void (*between)(void *), void *arg);
+
+/* A libcoap context set up as every command uses it (main.c). */
+coap_context_t *new_context(void);
+
+/* ── Load test ────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    const char *uri;
+    const pki_t *pki;
+    unsigned timeout_ms;
+    int clients;
+    double seconds, rate;
+    double max_errors; /* the highest error rate a phase passes with, a fraction */
+    unsigned features; /* bit load_feature(name) for each feature asked for */
+} load_args_t;
+
+/* The index of a load-test feature (con, non, observe, dedup, block,
+ * multicast, oscore), or -1. */
+int load_feature(const char *name);
+/* Every phase asked for against a->uri over t, a line each; true when every
+ * phase passes. */
+bool load_run(const load_args_t *a, const transport_t *t);
 
 /* ── Scenario ─────────────────────────────────────────────────────────────── */
 
