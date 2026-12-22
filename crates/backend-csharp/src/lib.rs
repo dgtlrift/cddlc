@@ -340,7 +340,7 @@ fn emit_type(
     opts: &CodegenOptions,
 ) {
     match def {
-        TypeDef::Struct(s) => emit_struct(w, s, opts),
+        TypeDef::Struct(s) => emit_struct(w, module, s, opts),
         TypeDef::Enum(e) => emit_enum(w, e, ns, opts),
         TypeDef::Array(a) => match flat_record(a, module) {
             Some(rec) => emit_flat_array(w, a, rec, opts),
@@ -353,7 +353,7 @@ fn emit_type(
 
 // ── Class (struct) ────────────────────────────────────────────────────────────
 
-fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &CodegenOptions) {
     emit_doc_comment(w, s.doc.as_deref());
     if s.deprecated {
         w.line("[Obsolete]");
@@ -498,6 +498,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
         }
     }
     w.blank();
+    if !s.more_rests.is_empty() && !opts.is_json() {
+        emit_wire_order(w, s, &wire_order_names(module, s));
+    }
     w.line(&format!("public static {type_name} Default => new();"));
     w.blank();
 
@@ -513,7 +516,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     w.blank();
 
     // Decode static method
-    emit_struct_decode(w, s, opts);
+    emit_struct_decode(w, module, s, opts);
 
     w.dedent();
     w.line("}");
@@ -1645,7 +1648,12 @@ fn emit_struct_encode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     w.line("}");
 }
 
-fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+fn emit_struct_decode(
+    w: &mut IndentWriter,
+    module: &IrModule,
+    s: &StructDef,
+    opts: &CodegenOptions,
+) {
     let type_name = to_pascal_case(&s.name);
 
     if opts.is_json() {
@@ -1770,6 +1778,12 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         w.line(&format!("bool have{i} = false;"));
     }
     let several = !s.more_rests.is_empty();
+    if several {
+        w.line(&format!(
+            "var order = new List<({} Member, object Key)>();",
+            wire_order_names(module, s).member
+        ));
+    }
     for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
         let key = rest_key_cs(r, opts);
         let name = if several {
@@ -1849,7 +1863,7 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     w.line("default:");
     w.indent();
     match &s.rest {
-        Some(_) if several => emit_routed_rests(w, s, opts),
+        Some(_) if several => emit_routed_rests(w, module, s, opts),
         Some(r) if typed_rest.is_some() => {
             w.line(&format!(
                 "static {} DecodeKey(CborReader reader) => {};",
@@ -1937,6 +1951,7 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
             w.line(&format!("{} = rest{i},", to_pascal_case(&r.name)));
         }
+        w.line(&format!("{} = order,", wire_order_names(module, s).order));
     } else if let Some(r) = &s.rest {
         w.line(&format!("{} = rest,", to_pascal_case(&r.name)));
     }
@@ -1947,12 +1962,128 @@ fn emit_struct_decode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
     w.line("}");
 }
 
+/// The names a map with several computed members gets for its other entries'
+/// wire order (dgtlrift/cddlc#136): its nested member enum and entry record,
+/// its order property and walk method; with a `Cddlc` prefix if the class or
+/// the schema takes them (a nested type would hide a schema type of its name).
+struct WireOrderNames {
+    member: String,
+    entry: String,
+    order: String,
+    others: String,
+}
+
+fn wire_order_names(module: &IrModule, s: &StructDef) -> WireOrderNames {
+    let mut taken: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| to_pascal_case(&f.name))
+        .chain(
+            s.rest
+                .iter()
+                .chain(&s.more_rests)
+                .map(|r| to_pascal_case(&r.name)),
+        )
+        .collect();
+    taken.push(to_pascal_case(&s.name));
+    taken.extend(["Default", "Encode", "Decode"].map(String::from));
+    let types: Vec<String> = module.types.keys().map(|t| to_pascal_case(t)).collect();
+    let name = |n: &str| {
+        if taken.iter().chain(&types).any(|t| t == n) {
+            format!("Cddlc{n}")
+        } else {
+            n.to_string()
+        }
+    };
+    WireOrderNames {
+        member: name("OtherMember"),
+        entry: name("Other"),
+        order: name("OtherOrder"),
+        others: name("Others"),
+    }
+}
+
+/// A map with several computed members' types for its other entries' wire
+/// order, its order property, and its walk over them, with the member each
+/// went to (dgtlrift/cddlc#136).
+fn emit_wire_order(w: &mut IndentWriter, s: &StructDef, n: &WireOrderNames) {
+    let members: Vec<String> = s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .map(|r| to_pascal_case(&r.name))
+        .collect();
+    w.line("/// <summary>A computed member, in the wire order.</summary>");
+    w.line(&format!(
+        "public enum {} {{ {} }}",
+        n.member,
+        members.join(", ")
+    ));
+    w.blank();
+    w.line("/// <summary>An other entry: the computed member it went to, its key and its value.</summary>");
+    w.line(&format!(
+        "public sealed record {}({} Member, object Key, object? Value);",
+        n.entry, n.member
+    ));
+    w.blank();
+    w.line("/// <summary>The order the other entries were decoded in: the member each went to");
+    w.line(&format!(
+        "/// and its key; see <see cref=\"{}\"/>. Leave it empty when building a value.</summary>",
+        n.others
+    ));
+    w.line(&format!(
+        "public List<({} Member, object Key)> {} {{ get; set; }} = new();",
+        n.member, n.order
+    ));
+    w.blank();
+    w.line("/// <summary>The other entries in the order they were decoded, with the computed");
+    w.line("/// member each went to; then any others, each member's in turn.</summary>");
+    w.line(&format!("public List<{}> {}()", n.entry, n.others));
+    w.line("{");
+    w.indent();
+    w.line(&format!(
+        "System.Collections.IDictionary[] lists = {{ {} }};",
+        members.join(", ")
+    ));
+    w.line(&format!("var output = new List<{}>();", n.entry));
+    w.line(&format!(
+        "var seen = new HashSet<({}, object)>();",
+        n.member
+    ));
+    w.line(&format!("foreach (var (m, k) in {})", n.order));
+    w.line("{");
+    w.line("    var d = lists[(int)m];");
+    w.line(&format!(
+        "    if (d.Contains(k) && seen.Add((m, k))) output.Add(new {}(m, k, d[k]));",
+        n.entry
+    ));
+    w.line("}");
+    w.line("for (var i = 0; i < lists.Length; i++)");
+    w.line("{");
+    w.line("    foreach (System.Collections.DictionaryEntry e in lists[i])");
+    w.line(&format!(
+        "        if (!seen.Contains((({})i, e.Key))) output.Add(new {}(({})i, e.Key, e.Value));",
+        n.member, n.entry, n.member
+    ));
+    w.line("}");
+    w.line("return output;");
+    w.dedent();
+    w.line("}");
+    w.blank();
+}
+
 /// The `default:` case for several members with computed keys: an entry no
 /// named member takes goes to the first of them, in schema order, whose key
 /// type it matches and that has room for it (dgtlrift/cddlc#136); one no member
 /// takes is an error.
-fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+fn emit_routed_rests(
+    w: &mut IndentWriter,
+    module: &IrModule,
+    s: &StructDef,
+    opts: &CodegenOptions,
+) {
     let type_name = to_pascal_case(&s.name);
+    let n = wire_order_names(module, s);
     for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
         w.line(&format!(
             "static {} DecodeKey{i}(CborReader reader) => {};",
@@ -1972,6 +2103,11 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions)
         w.line(&format!(
             "rest{i}[k{i}] = {};",
             cs_decode_expr(&r.val_ty, opts)
+        ));
+        w.line(&format!(
+            "order.Add(({}.{}, k{i}));",
+            n.member,
+            to_pascal_case(&r.name)
         ));
         cs_leave(w);
         w.line("break;");
@@ -4391,7 +4527,7 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
 
 fn emit_type_tests(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: &CodegenOptions) {
     match def {
-        TypeDef::Struct(s) => emit_struct_tests(w, s, opts),
+        TypeDef::Struct(s) => emit_struct_tests(w, module, s, opts),
         TypeDef::Enum(e) => emit_enum_tests(w, e, module, opts),
         TypeDef::Alias(a) => emit_alias_tests(w, a, opts),
         TypeDef::Array(a) => emit_array_tests(w, a, opts),
@@ -4399,7 +4535,12 @@ fn emit_type_tests(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts:
     }
 }
 
-fn emit_struct_tests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
+fn emit_struct_tests(
+    w: &mut IndentWriter,
+    module: &IrModule,
+    s: &StructDef,
+    opts: &CodegenOptions,
+) {
     let type_name = to_pascal_case(&s.name);
     let test_pfx = to_pascal_case(&s.name);
 
@@ -4461,6 +4602,18 @@ fn emit_struct_tests(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions)
         emit_roundtrip_assert_json(w, &type_name);
     } else {
         emit_roundtrip_assert(w, &type_name);
+    }
+    // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() && !opts.is_json() {
+        let n = wire_order_names(module, s);
+        w.line(&format!(
+            "Assert.Equal(original.{o}().Select(o => $\"{{o.Member}} {{o.Key}}\"), decoded.{o}().Select(o => $\"{{o.Member}} {{o.Key}}\"));",
+            o = n.others
+        ));
+        w.line(&format!(
+            "Assert.Equal(decoded.{}().Count, decoded.{}.Count);",
+            n.others, n.order
+        ));
     }
     w.dedent();
     w.line("}");

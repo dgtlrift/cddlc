@@ -873,6 +873,8 @@ and the test fails when one starts working, so the list stays current.
   In PHP, `$v->others()` returns them as `['member' => ..., 'key' => ..., 'value' => ...]`;
   the order (`$v->otherOrder()`) is kept beside the value in a `WeakMap`, not in it, so
   `==` and `assertEquals` leave it out (and a clone doesn't carry it).
+  C# is like Java: `Others()` returns nested `Other(Member, Key, Value)` records, and the
+  order is kept in `OtherOrder`, `(Member, Key)` pairs, empty for a value built in code.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
