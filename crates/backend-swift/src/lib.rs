@@ -1312,6 +1312,121 @@ fn rest_key_type(cx: &Cx, r: &cddlc_ir::MapRest) -> String {
     }
 }
 
+/// The names a map with several computed members gets for its other entries'
+/// wire order (dgtlrift/cddlc#136): its nested member enum, place struct and
+/// entry enum, and its order and walk properties; with a `Cddlc` / `cddlc`
+/// prefix if the schema takes them.
+struct WireOrderNames {
+    member: String,
+    place: String,
+    entry: String,
+    order: String,
+    others: String,
+}
+
+fn wire_order_names(cx: &Cx, s: &StructDef) -> WireOrderNames {
+    let (props, rest_props) = prop_names(s);
+    let type_taken = |n: &str| cx.module.types.keys().any(|t| cx.type_name(t) == n);
+    let ty = |n: &str| {
+        if type_taken(n) {
+            format!("Cddlc{n}")
+        } else {
+            n.to_string()
+        }
+    };
+    let prop = |n: &str| {
+        if props.iter().chain(&rest_props).any(|p| p == n) {
+            format!("cddlc{}{}", n[..1].to_uppercase(), &n[1..])
+        } else {
+            n.to_string()
+        }
+    };
+    WireOrderNames {
+        member: ty("OtherMember"),
+        place: ty("OtherPlace"),
+        entry: ty("Other"),
+        order: prop("otherOrder"),
+        others: prop("others"),
+    }
+}
+
+/// A map with several computed members' types for its other entries' wire
+/// order and its walk over them, with the member each went to (dgtlrift/cddlc#136).
+fn emit_wire_order(w: &mut IndentWriter, cx: &Cx, s: &StructDef, n: &WireOrderNames) {
+    let (_, rest_props) = prop_names(s);
+    let rests: Vec<&cddlc_ir::MapRest> = s.rest.iter().chain(&s.more_rests).collect();
+    w.blank();
+    w.line("/// A computed member, in the wire order.");
+    w.line(&format!("public enum {}: Hashable, Sendable {{", n.member));
+    w.indent();
+    for p in &rest_props {
+        w.line(&format!("case {p}"));
+    }
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line("/// An other entry's member and its index there.");
+    w.line(&format!("public struct {}: Hashable, Sendable {{", n.place));
+    w.indent();
+    w.line(&format!("public var member: {}", n.member));
+    w.line("public var index: Int");
+    w.line(&format!(
+        "public init(_ member: {}, _ index: Int) {{",
+        n.member
+    ));
+    w.line("    self.member = member");
+    w.line("    self.index = index");
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line("/// An other entry: the computed member it went to, its key and its value.");
+    w.line(&format!("public enum {}: Hashable, Sendable {{", n.entry));
+    w.indent();
+    for (r, p) in rests.iter().zip(&rest_props) {
+        w.line(&format!(
+            "case {p}({}, {})",
+            rest_key_type(cx, r),
+            cx.swift_type(&r.val_ty)
+        ));
+    }
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line("/// The other entries in the order they were decoded, with the computed");
+    w.line("/// member each went to; then those added since, each member's in turn.");
+    w.line(&format!("public var {}: [{}] {{", n.others, n.entry));
+    w.indent();
+    w.line(&format!("var out: [{}] = []", n.entry));
+    w.line(&format!("var seen = Set<{}>()", n.place));
+    w.line(&format!(
+        "for o in {}.places where !seen.contains(o) {{",
+        n.order
+    ));
+    w.indent();
+    w.line("switch o.member {");
+    for p in &rest_props {
+        w.line(&format!("case .{p}:"));
+        w.line(&format!(
+            "    if o.index >= 0, o.index < {p}.count {{ seen.insert(o); out.append(.{p}({p}[o.index].key, {p}[o.index].value)) }}"
+        ));
+    }
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    for p in &rest_props {
+        w.line(&format!(
+            "for (i, e) in {p}.enumerated() where !seen.contains({}(.{p}, i)) {{",
+            n.place
+        ));
+        w.line(&format!("    out.append(.{p}(e.key, e.value))"));
+        w.line("}");
+    }
+    w.line("return out");
+    w.dedent();
+    w.line("}");
+}
+
 fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     let t = cx.type_name(&s.name);
     let (props, rest_props) = prop_names(s);
@@ -1354,6 +1469,15 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         }
         w.line(&format!("public var {p}: {}", rest_type(cx, r)));
     }
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(cx, s));
+    if let Some(n) = &wire {
+        w.line("/// The order the other entries were decoded in: the member each went to and");
+        w.line("/// its index there; see `others`. It takes no part in comparisons.");
+        w.line(&format!(
+            "public var {}: CddlWireOrder<{}>",
+            n.order, n.place
+        ));
+    }
     w.blank();
 
     // The initializer, members in order; optional ones default to nil.
@@ -1368,6 +1492,9 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     for (r, p) in rests.iter().zip(&rest_props) {
         params.push(format!("{p}: {} = []", rest_type(cx, r)));
     }
+    if let Some(n) = &wire {
+        params.push(format!("{}: [{}] = []", n.order, n.place));
+    }
     w.line(&format!("public init({}) {{", params.join(", ")));
     w.indent();
     for (f, p) in s.fields.iter().zip(&props) {
@@ -1380,8 +1507,14 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     for p in &rest_props {
         w.line(&format!("self.{p} = {p}"));
     }
+    if let Some(n) = &wire {
+        w.line(&format!("self.{o} = CddlWireOrder({o})", o = n.order));
+    }
     w.dedent();
     w.line("}");
+    if let Some(n) = &wire {
+        emit_wire_order(w, cx, s, n);
+    }
     w.blank();
 
     // validate
@@ -1704,10 +1837,12 @@ fn emit_map_items(
         args.push(format!("{}: f{i}", props[i]));
     }
     if several {
-        emit_routed_rests(w, cx, s, t, &rests);
+        let n = wire_order_names(cx, s);
+        emit_routed_rests(w, cx, s, t, &rests, &n);
         for (i, p) in rest_props.iter().enumerate() {
             args.push(format!("{p}: rest{}", rest_suffix(i)));
         }
+        args.push(format!("{}: order", n.order));
     } else if let (Some(r), Some(p)) = (s.rest.as_ref().filter(|_| typed), rest_props.first()) {
         let (texts, ints) = typed_named_keys(s);
         let kt = cx.swift_type(&r.key_ty);
@@ -1772,8 +1907,10 @@ fn emit_routed_rests(
     s: &StructDef,
     t: &str,
     rests: &[&cddlc_ir::MapRest],
+    n: &WireOrderNames,
 ) {
     let (texts, ints) = typed_named_keys(s);
+    let (_, rest_props) = prop_names(s);
     for (i, r) in rests.iter().enumerate() {
         w.line(&format!(
             "var rest{}: {} = []",
@@ -1781,6 +1918,7 @@ fn emit_routed_rests(
             rest_type(cx, r)
         ));
     }
+    w.line(&format!("var order: [{t}.{}] = []", n.place));
     w.line(&format!(
         "for p in try Cddl.asPairs(map, {}) where !Cddl.isNamedKey(p.key, [{texts}], [{ints}]) {{",
         swift_str(t)
@@ -1808,6 +1946,10 @@ fn emit_routed_rests(
             "let x: {} = {}",
             cx.swift_type(&r.val_ty),
             step("Cddl.keyStep(p.key)", &x).tr()
+        ));
+        w.line(&format!(
+            "order.append({t}.{}(.{}, {local}.count))",
+            n.place, rest_props[i]
         ));
         w.line(&format!("{local}.append(CddlPair(k, x))"));
         w.line("continue");
@@ -2974,6 +3116,23 @@ fn struct_tests(cx: &Cx, s: &StructDef) -> Vec<(String, Vec<String>)> {
             roundtrip(cx, &s.name, &swift_struct_value(cx, s, true, 0)),
         ),
     ];
+    // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        let n = wire_order_names(cx, s);
+        let t = cx.qtype(&s.name);
+        out.push((
+            "keeps its other entries' wire order".into(),
+            vec![
+                format!("let original: {t} = {}", swift_struct_value(cx, s, true, 0)),
+                format!("let decoded = try {c}.decode({c}.encode(original))"),
+                format!("XCTAssertEqual(decoded.{o}, original.{o})", o = n.others),
+                format!(
+                    "XCTAssertEqual(decoded.{}.places.count, decoded.{}.count)",
+                    n.order, n.others
+                ),
+            ],
+        ));
+    }
     if s.tagged.is_some() && !cx.json() {
         out.push((
             "encodes its CBOR tag".into(),

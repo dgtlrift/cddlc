@@ -23,6 +23,21 @@ public struct CddlPair<K: Hashable & Sendable, V: Hashable & Sendable>: Hashable
 /// A map item's entry.
 public typealias CddlEntry = CddlPair<CddlItem, CddlItem>
 
+/// The order a map's other entries were decoded in (dgtlrift/cddlc#136). It
+/// takes no part in comparisons or hashing, so a value built in code equals
+/// the same value decoded.
+public struct CddlWireOrder<T: Sendable>: Hashable, Sendable {
+    public var places: [T]
+
+    public init(_ places: [T] = []) {
+        self.places = places
+    }
+
+    public static func == (_: CddlWireOrder, _: CddlWireOrder) -> Bool { true }
+
+    public func hash(into _: inout Hasher) {}
+}
+
 /// A value held on the heap: a member whose type holds the struct again,
 /// which a struct can't hold in place.
 public final class CddlBox<T: Hashable & Sendable>: Hashable, Sendable {

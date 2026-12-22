@@ -862,6 +862,8 @@ and the test fails when one starts working, so the list stays current.
   sets it, and code that changes the entries keeps it in step or clears it.
   C++ is the same, with a nested `Other` enum class and an `other_order` that `==` leaves
   out.
+  In Swift, `others` returns them as a nested `Other` enum (`.extra3(key, value)`); the
+  order is kept in `otherOrder`, a `CddlWireOrder` that takes no part in `==` or hashing.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
