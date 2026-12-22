@@ -2159,7 +2159,124 @@ fn struct_fields<'a>(s: &'a StructDef, opts: &CodegenOptions) -> Vec<&'a cddlc_i
     fs
 }
 
-fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &CodegenOptions) {
+/// The names a map with several computed members gets for walking its other
+/// entries in wire order (dgtlrift/cddlc#136): the entry type, the
+/// member-and-key type, the order field and the method; each with a `Cddlc`
+/// prefix if the schema takes it.
+struct WireOrderNames {
+    entry: String,
+    key: String,
+    field: String,
+    method: String,
+}
+
+fn wire_order_names(s: &StructDef, module: &IrModule) -> WireOrderNames {
+    let base = go_type_name(&s.name);
+    let type_taken = |n: &str| module.types.keys().any(|t| go_type_name(t) == n);
+    let field_taken = |n: &str| {
+        s.fields
+            .iter()
+            .map(|f| go_field_name(&f.name))
+            .chain(
+                s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .map(|r| go_field_name(&r.name)),
+            )
+            .any(|f| f == n)
+    };
+    let free = |n: String, taken: bool| if taken { format!("Cddlc{n}") } else { n };
+    let entry = format!("{base}Other");
+    let key = format!("{base}OtherKey");
+    WireOrderNames {
+        entry: free(entry.clone(), type_taken(&entry)),
+        key: free(key.clone(), type_taken(&key)),
+        field: free("OtherOrder".into(), field_taken("OtherOrder")),
+        method: free("Others".into(), field_taken("Others")),
+    }
+}
+
+/// A map with several computed members' types and method for walking its
+/// other entries in wire order, with the member each went to (dgtlrift/cddlc#136).
+fn emit_wire_order(w: &mut IndentWriter, s: &StructDef, n: &WireOrderNames) {
+    let name = go_type_name(&s.name);
+    let (entry, key, field, method) = (&n.entry, &n.key, &n.field, &n.method);
+    w.blank();
+    w.line(&format!(
+        "// {entry} is an other entry of {name}: the computed member it went to (its"
+    ));
+    w.line("// field's name), its key and its value.");
+    w.line(&format!("type {entry} struct {{"));
+    w.line("    Member string");
+    w.line("    Key    any");
+    w.line("    Value  any");
+    w.line("}");
+    w.blank();
+    w.line(&format!(
+        "// {key} is a computed member of {name} (its field's name) and the key of an"
+    ));
+    w.line("// entry it took.");
+    w.line(&format!("type {key} struct {{"));
+    w.line("    Member string");
+    w.line("    Key    any");
+    w.line("}");
+    w.blank();
+    w.line(&format!(
+        "// {method} returns the other entries in the order they were decoded, with the"
+    ));
+    w.line("// computed member each went to; then those added since, each member's in turn,");
+    w.line("// in the order they are written.");
+    w.line(&format!("func (v {name}) {method}() []{entry} {{"));
+    w.indent();
+    w.line(&format!("var out []{entry}"));
+    w.line(&format!("seen := map[{key}]bool{{}}"));
+    w.line(&format!("for _, o := range v.{field} {{"));
+    w.indent();
+    w.line("if seen[o] {");
+    w.line("    continue");
+    w.line("}");
+    w.line("switch o.Member {");
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let f = go_field_name(&r.name);
+        w.line(&format!("case {}:", go_str(&f)));
+        w.indent();
+        w.line(&format!("if k, ok := o.Key.({}); ok {{", rest_key_go(r)));
+        w.indent();
+        w.line(&format!("if x, ok := v.{f}[k]; ok {{"));
+        w.line("    seen[o] = true");
+        w.line(&format!("    out = append(out, {entry}{{o.Member, k, x}})"));
+        w.line("}");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+    }
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let f = go_field_name(&r.name);
+        let order = if text_rest(r) {
+            "sortedKeys"
+        } else {
+            "encodedKeyOrder"
+        };
+        w.line(&format!("for _, k := range {order}(v.{f}) {{"));
+        w.indent();
+        w.line(&format!("if !seen[{key}{{{}, k}}] {{", go_str(&f)));
+        w.line(&format!(
+            "    out = append(out, {entry}{{{}, k, v.{f}[k]}})",
+            go_str(&f)
+        ));
+        w.line("}");
+        w.dedent();
+        w.line("}");
+    }
+    w.line("return out");
+    w.dedent();
+    w.line("}");
+}
+
+fn emit_struct(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts: &CodegenOptions) {
     let name = go_type_name(&s.name);
     cddlc_codegen::emit_doc_lines(w, s.doc.as_deref(), cddlc_codegen::DocStyle::Line("//"));
     if s.deprecated {
@@ -2189,6 +2306,18 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             Some("The map's other entries."),
             go_field_name(&r.name),
             format!("map[{}]{}", rest_key_go(r), go_type(&r.val_ty)),
+        ));
+    }
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(s, module));
+    if let Some(n) = &wire {
+        fields.push((
+            Some(
+                "The order the other entries were decoded in; see the method below.\n\
+                 reflect.DeepEqual sees it: clear it to compare a decoded value with\n\
+                 one built in code.",
+            ),
+            n.field.clone(),
+            format!("[]{}", n.key),
         ));
     }
     emit_fields(w, &fields);
@@ -2414,8 +2543,8 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
             }
         }
     }
-    if !s.more_rests.is_empty() {
-        emit_routed_rests(w, s, &name, opts);
+    if let Some(n) = &wire {
+        emit_routed_rests(w, s, &name, n, opts);
     } else if let Some(r) = &s.rest {
         let field = format!("out.{}", go_field_name(&r.name));
         let named: Vec<String> = s.fields.iter().map(|f| go_key(&f.key, opts)).collect();
@@ -2476,13 +2605,22 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, _module: &IrModule, opts: &C
     w.line("}");
     w.blank();
     emit_encode_decode(w, &name, opts);
+    if let Some(n) = &wire {
+        emit_wire_order(w, s, n);
+    }
 }
 
 /// Reads the other entries of a map with several members with computed keys
 /// (dgtlrift/cddlc#136). In wire order, an entry no named member takes goes to
 /// the first of them, in schema order, whose key type it matches and that has
 /// room for it; then each must have its fewest entries.
-fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, name: &str, opts: &CodegenOptions) {
+fn emit_routed_rests(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    name: &str,
+    wire: &WireOrderNames,
+    opts: &CodegenOptions,
+) {
     let named: Vec<String> = s.fields.iter().map(|f| go_key(&f.key, opts)).collect();
     w.line("keys, err := mapKeyOrder(r)");
     w.line("if err != nil {");
@@ -2529,6 +2667,13 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, name: &str, opts: &Cod
         ));
         w.line("}");
         w.line(&format!("{field}[kx] = x"));
+        w.line(&format!(
+            "out.{} = append(out.{}, {}{{{}, kx}})",
+            wire.field,
+            wire.field,
+            wire.key,
+            go_str(&go_field_name(&r.name))
+        ));
         w.line("continue");
         w.dedent();
         w.line("}");
@@ -3903,14 +4048,63 @@ func roundtripBytes[T encodable](t *testing.T, orig T, decode func([]byte) (T, e
 
 func ptr[T any](v T) *T { return &v }"#;
 
+const CLEAR_ORDER_HELPER: &str = r#"// clearOtherOrder clears the wire order decoding records in a map with several
+// computed members, in v and everything it holds, so a decoded value compares
+// equal to one built in code (dgtlrift/cddlc#136).
+func clearOtherOrder(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if !v.IsNil() {
+			clearOtherOrder(v.Elem())
+		}
+	case reflect.Interface:
+		if !v.IsNil() && v.CanSet() {
+			x := reflect.New(v.Elem().Type()).Elem()
+			x.Set(v.Elem())
+			clearOtherOrder(x)
+			v.Set(x)
+		}
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Field(i)
+			if !f.CanSet() {
+				continue
+			}
+			if f.Kind() == reflect.Slice && strings.HasSuffix(f.Type().Elem().Name(), "OtherKey") {
+				f.Set(reflect.Zero(f.Type()))
+				continue
+			}
+			clearOtherOrder(f)
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			clearOtherOrder(v.Index(i))
+		}
+	case reflect.Map:
+		for _, k := range v.MapKeys() {
+			x := reflect.New(v.Type().Elem()).Elem()
+			x.Set(v.MapIndex(k))
+			clearOtherOrder(x)
+			v.SetMapIndex(k, x)
+		}
+	}
+}"#;
+
 fn emit_tests(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
     let mut w = IndentWriter::new(4);
     header(&mut w, opts);
     w.blank();
     w.line(&format!("package {pkg}"));
     w.blank();
+    let several = module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if !s.more_rests.is_empty()));
     w.line("import (");
     w.line("\t\"reflect\"");
+    if several {
+        w.line("\t\"strings\"");
+    }
     w.line("\t\"testing\"");
     w.line(")");
     w.blank();
@@ -3927,7 +4121,22 @@ fn emit_tests(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
         w.line(&format!("func nullItem() RawItem {{ return {null} }}"));
         w.blank();
     }
-    for line in TEST_HELPERS.lines() {
+    let several = module
+        .types
+        .values()
+        .any(|d| matches!(d, TypeDef::Struct(s) if !s.more_rests.is_empty()));
+    // A decoded map with several computed members records its other entries'
+    // wire order, which a value built in code doesn't (dgtlrift/cddlc#136).
+    let helpers = if several {
+        TEST_HELPERS.replace(
+            "\tif !reflect.DeepEqual(got, orig) {",
+            "\tclearOtherOrder(reflect.ValueOf(&got).Elem())\n\tif !reflect.DeepEqual(got, orig) {",
+        ) + "\n\n"
+            + CLEAR_ORDER_HELPER
+    } else {
+        TEST_HELPERS.to_string()
+    };
+    for line in helpers.lines() {
         if line.is_empty() {
             w.blank()
         } else {
@@ -3975,6 +4184,18 @@ fn emit_struct_tests(
             &format!("Test{name}Roundtrip{suffix}"),
             &[format!("roundtrip(t, {value}, Decode{name})")],
         );
+    }
+    // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        let n = wire_order_names(s, module);
+        let value = go_struct_value(s, module, true, 0);
+        test_fn(w, &format!("Test{name}OthersInWireOrder"), &[
+            format!("orig := {value}"),
+            "data, err := orig.Encode()\nif err != nil {\n    t.Fatal(err)\n}".into(),
+            format!("got, err := Decode{name}(data)\nif err != nil {{\n    t.Fatal(err)\n}}"),
+            format!("if !reflect.DeepEqual(got.{m}(), orig.{m}()) {{\n    t.Fatalf(\"others:\\n got  %#v\\n want %#v\", got.{m}(), orig.{m}())\n}}", m = n.method),
+            format!("if len(got.{}) != len(got.{}()) {{\n    t.Fatalf(\"order has %d entries, others %d\", len(got.{}), len(got.{}()))\n}}", n.field, n.method, n.field, n.method),
+        ]);
     }
     if s.tagged.is_some() && !opts.is_json() {
         let value = go_struct_value(s, module, false, 0);
