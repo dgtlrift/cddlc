@@ -135,12 +135,26 @@ The server takes every phase of the contract's load test (`capabilities`):
   keys only.
 - `/dedup`, `/multicast` and `/oscore` aren't in it yet; `capabilities` says
   so, and run.sh shows them as SKIP.
-- Over UDP, uploads start at 512-byte blocks, not aiocoap's 1024
+- Over UDP and DTLS, uploads start at 512-byte blocks, not aiocoap's 1024
   (`request.remote.maximum_block_size_exp = 5`). Californium and libcoap ask
   for 512 in their 2.31 Continue, and libcoap 4.3.5b, after that
   renegotiation, answers the last block with an empty ACK and never sends the
   response. libcoap also leaves the Block1 option off its final response;
   aiocoap warns about that once per upload, and `load` drops that one warning.
+- Over TCP and TLS, uploads use 512-byte blocks too, and not BERT (RFC 8323
+  §6), which aiocoap starts with (SZX 7).
+  - A server without BERT, such as go-coap, asks for 1024 in its 2.31.
+    aiocoap then sends block 2, not block 1, and the server rightly answers
+    4.08
+    ([chrysn/aiocoap#438](https://github.com/chrysn/aiocoap/issues/438)).
+  - libcoap asks for 512 over TCP as well, and, as over UDP, never answers
+    the last block after that renegotiation.
+
+  A TCP remote's `maximum_block_size_exp` is read-only, so the client sets
+  the size with a Block1 of block 0 and SZX 5 on the request. That's
+  aiocoap's older, deprecated hint, and the client silences its warning.
+- Before `/block`, one POST stores the large pack. If it fails, the phase is
+  a FAIL that says so, rather than GETs failing on the old pack.
 - `observation.cancel()` doesn't deregister with the server; the server learns
   the client has gone when a notification goes unanswered. A server has to
   cope with that (the Go server's notifications did not, until it kept one per

@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import re
+import warnings
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
 
 import aiocoap
 from aiocoap import NON, Code, Message
+from aiocoap.optiontypes import BlockOption
 
 from .transports import Pki, by_scheme, use_client_certificate
+
+BlockwiseTuple = BlockOption.BlockwiseTuple
+
+# The Block1 hint over TCP (below) is deprecated in favour of the remote's
+# maximum_block_size_exp, which a TCP remote doesn't let us set.
+warnings.filterwarnings(
+    "ignore", message="Setting a block1 option in a managed", category=DeprecationWarning
+)
 
 
 @dataclass
@@ -71,6 +81,16 @@ class DeviceClient:
             # empty ACK and never sends the response. Starting at the size they
             # want leaves nothing to renegotiate.
             req.remote.maximum_block_size_exp = 5
+        elif len(payload) > 512:
+            # Over TCP too, 512-byte blocks, and not BERT (RFC 8323 §6), which
+            # aiocoap starts with. A server without BERT, such as go-coap's,
+            # asks for 1024 in its first 2.31, and aiocoap then sends block 2,
+            # not block 1, so the server answers 4.08 (chrysn/aiocoap#438).
+            # libcoap asks for 512 over TCP as well, and never answers the
+            # last block after that renegotiation, as over UDP. A TCP remote's
+            # maximum_block_size_exp is read-only; a Block1 of block 0 is
+            # aiocoap's other way to set the size.
+            req.opt.block1 = BlockwiseTuple(0, False, 5)
         if fmt is not None:
             req.opt.content_format = fmt
         if accept is not None:
