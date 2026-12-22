@@ -150,7 +150,27 @@ The coap-lite server does what a library would, and takes every phase
 `coap-device load --uri URI` is the contract's load test, in
 [`src/load.rs`](src/load.rs). It runs the mix (confirmable), `/non`,
 `/observe` and `/block`, with the same output and checks as the other apps'
-load tests. `dedup`, `multicast` and `oscore` aren't in it yet.
+load tests. `/dedup`, `/multicast` and `/oscore` are in
+[`src/load_phases.rs`](src/load_phases.rs), over UDP:
+
+- `/dedup` and `/multicast` build their datagrams with coap-lite and send
+  them from a plain socket, since coap-rs's client gives every message a new
+  Message ID and sends one copy. `/multicast` sends with
+  `set_multicast_if_v4`, using `--mcast-if`'s IPv4 address from
+  `getifaddrs`, and TTL 1.
+- `/oscore` is the client half of [`src/oscore.rs`](src/oscore.rs), next to
+  the server's, on the same key derivation, nonce and AAD.
+  - `ClientOscore::protect` seals the inner code, class E options and
+    payload under an outer POST with the OSCORE option.
+  - `unprotect` opens the response with the request's nonce, or with the
+    server's Sender ID and the response's Partial IV when it has one
+    (RFC 8613 §8.4).
+  - Sequence numbers start from the clock, as the other apps' do.
+  - The wrong-key client has a Sender ID of its own.
+- Every request has a token of its own: a random prefix per client, then a
+  count. coap-rs leaves the token empty unless observing. Californium finds
+  a response's OSCORE context by token, so two clients' empty tokens got
+  each other's responses, which didn't decrypt.
 
 - Each client is a tokio task with its own coap-rs client, so its own socket
   and DTLS session. They all start when every one has done an untimed GET.

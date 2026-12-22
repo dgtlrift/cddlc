@@ -8,10 +8,11 @@
 //!   POSTs making the notifications;
 //! - block: a ~4 KB pack up (Block1) and down (Block2).
 //!
+//! - dedup, multicast, oscore: in load_phases.rs.
+//!
 //! A phase runs when its feature is asked for (--features): run.sh asks for
-//! those both this client and the server under test have. dedup, multicast and
-//! oscore aren't here yet (capabilities says so). coap-rs has UDP and DTLS
-//! only, so TCP and TLS are a SKIP.
+//! those both this client and the server under test have. coap-rs has UDP and
+//! DTLS only, so TCP and TLS are a SKIP.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,7 +37,7 @@ pub const FEATURES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(crate) enum Op {
     GetConfig,
     PutConfig,
     PostReadings,
@@ -45,7 +46,7 @@ enum Op {
     GetLarge,
 }
 
-const MIX: &[Op] = &[
+pub(crate) const MIX: &[Op] = &[
     Op::GetConfig,
     Op::PutConfig,
     Op::PostReadings,
@@ -83,22 +84,27 @@ pub struct Load {
     /// The highest error rate a phase passes with, a fraction.
     pub max_errors: f64,
     pub features: Vec<String>,
+    /// multicast: GROUP:PORT and the interface (--mcast, --mcast-if).
+    pub mcast: Option<String>,
+    pub mcast_if: Option<String>,
+    /// oscore: DIR/oscore.conf.
+    pub osc: Option<crate::oscore::Conf>,
 }
 
 /// The fixtures the phases send, and what GET_LARGE expects back.
-struct Bodies {
-    config: Vec<u8>,
-    readings: Vec<u8>,
-    large: Vec<u8>,
+pub(crate) struct Bodies {
+    pub(crate) config: Vec<u8>,
+    pub(crate) readings: Vec<u8>,
+    pub(crate) large: Vec<u8>,
 }
 
 /// A phase's LOAD or SKIP line, and whether it passes.
-struct Outcome {
-    line: String,
-    pass: bool,
+pub(crate) struct Outcome {
+    pub(crate) line: String,
+    pub(crate) pass: bool,
 }
 
-fn skip(label: &str, why: &str) -> Outcome {
+pub(crate) fn skip(label: &str, why: &str) -> Outcome {
     Outcome {
         line: format!("SKIP {label}: {why}"),
         pass: true,
@@ -140,30 +146,65 @@ impl Load {
             }
             let o = me
                 .clone()
-                .mix(&label, ops, non, observe, bodies.clone())
+                .mix(&label, ops, non, observe, false, bodies.clone())
                 .await;
             ok &= o.pass;
             print_outcome(&o);
         }
-        for f in ["dedup", "multicast", "oscore"] {
-            if me.has(f) {
-                let o = skip(
-                    &format!("{}/{f}", t.id),
-                    &format!("the Rust load test doesn't do {f} yet"),
-                );
-                print_outcome(&o);
-            }
+        let udp = t.id == "udp";
+        if me.has("dedup") {
+            let o = if udp {
+                me.dedup(&format!("{}/dedup", t.id), &bodies).await
+            } else {
+                skip(
+                    &format!("{}/dedup", t.id),
+                    "the load test sends duplicates over UDP only",
+                )
+            };
+            ok &= o.pass;
+            print_outcome(&o);
+        }
+        if me.has("multicast") {
+            let label = format!("{}/multicast", t.id);
+            let o = match &me.mcast {
+                _ if !udp => skip(&label, "multicast is UDP only"),
+                None => skip(
+                    &label,
+                    "no multicast group (--mcast GROUP:PORT --mcast-if IFACE)",
+                ),
+                Some(group) => me.multicast(&label, group).await,
+            };
+            ok &= o.pass;
+            print_outcome(&o);
+        }
+        if me.has("oscore") {
+            let label = format!("{}/oscore", t.id);
+            let o = match &me.osc {
+                _ if !udp => skip(&label, "the load test uses OSCORE over UDP only"),
+                None => skip(
+                    &label,
+                    "no oscore.conf in --pki DIR (pki/make-pki.sh DIR oscore)",
+                ),
+                Some(c) if me.clients > usize::from(c.clients) => skip(
+                    &label,
+                    &format!("more clients than oscore.conf's {}", c.clients),
+                ),
+                Some(_) => me.clone().oscore_phase(&label, bodies.clone()).await,
+            };
+            ok &= o.pass;
+            print_outcome(&o);
         }
         ok
     }
 
     /// The clients, each sending `ops` in turn: closed loop, or at --rate.
-    async fn mix(
+    pub(crate) async fn mix(
         self: Arc<Self>,
         label: &str,
         ops: &'static [Op],
         non: bool,
         observe: bool,
+        oscore: bool,
         bodies: Arc<Bodies>,
     ) -> Outcome {
         let n = self.clients.max(1);
@@ -187,6 +228,9 @@ impl Load {
                 };
                 let client = match open(&me).await {
                     Ok(mut c) => {
+                        if let (true, Some(conf)) = (oscore, &me.osc) {
+                            c.set_oscore(conf.client(i as u8 + 1, false));
+                        }
                         // Connect (and handshake) before the clock starts: a
                         // GET, untimed, and confirmable whatever the phase, so
                         // a lost datagram is sent again.
@@ -364,7 +408,7 @@ impl Load {
 /// handshaking at once on a loaded machine (CI), webrtc-dtls now and then
 /// gives up on one ("Received no response on DTLS handshake"), and a real
 /// client would try again.
-async fn open(l: &Load) -> Result<Client, String> {
+pub(crate) async fn open(l: &Load) -> Result<Client, String> {
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -378,7 +422,7 @@ async fn open(l: &Load) -> Result<Client, String> {
     Err(last)
 }
 
-fn print_outcome(o: &Outcome) {
+pub(crate) fn print_outcome(o: &Outcome) {
     use std::io::Write;
     if o.line.starts_with("LOAD ") {
         let result = if o.pass { "PASS" } else { "FAIL" };

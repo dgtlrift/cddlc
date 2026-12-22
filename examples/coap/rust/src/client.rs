@@ -1,5 +1,6 @@
 //! The contract's client requests against one server URI, on coap-rs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use coap_lite::{CoapOption, CoapRequest, MessageClass, Packet, RequestType};
 use tokio::net::lookup_host;
 use tokio::sync::Notify;
 
+use crate::oscore::ClientOscore;
 use crate::server::{option_uint, uint};
 use crate::transports::{self, Kind, Pki};
 
@@ -62,6 +64,11 @@ pub struct Client {
     domain: String,
     /// Requests go non-confirmable (the load test's non phase).
     pub non: bool,
+    /// Every request OSCORE-protected (the load test's oscore phase, UDP).
+    oscore: Option<Mutex<ClientOscore>>,
+    /// Tokens: a random base, and a count of requests.
+    token_base: u64,
+    tokens: AtomicU64,
 }
 
 /// Stops an observation that `observe_start` began.
@@ -110,7 +117,22 @@ impl Client {
             inner,
             domain: authority.to_string(),
             non: false,
+            oscore: None,
+            token_base: {
+                use std::hash::{BuildHasher, Hasher};
+                // RandomState is seeded randomly per instance.
+                std::collections::hash_map::RandomState::new()
+                    .build_hasher()
+                    .finish()
+            },
+            tokens: AtomicU64::new(0),
         })
+    }
+
+    /// Protects every request with `osc` from now on, and opens each
+    /// response with it (RFC 8613).
+    pub fn set_oscore(&mut self, osc: ClientOscore) {
+        self.oscore = Some(Mutex::new(osc));
     }
 
     fn request(
@@ -120,8 +142,15 @@ impl Client {
         opts: Vec<(CoapOption, Vec<u8>)>,
         body: Option<Vec<u8>>,
     ) -> CoapRequest<std::net::SocketAddr> {
+        // A token of its own per request (RFC 7252 §5.3.1): coap-rs leaves it
+        // empty unless observing, and a server that finds a response's
+        // OSCORE context by token (Californium) mixed up two clients' empty
+        // ones. A random prefix per client, then a count.
+        let n = self.tokens.fetch_add(1, Ordering::Relaxed);
+        let token = (self.token_base ^ n).to_be_bytes().to_vec();
         RequestBuilder::new(path, method)
             .domain(self.domain.clone())
+            .token(Some(token))
             .confirmable(!self.non)
             .options(opts)
             .data(body)
@@ -130,13 +159,25 @@ impl Client {
 
     /// One exchange (coap-rs follows Block2), as a packet, or the Reply that
     /// says why not.
-    async fn exchange(&self, req: CoapRequest<std::net::SocketAddr>) -> Result<Packet, Reply> {
+    async fn exchange(&self, mut req: CoapRequest<std::net::SocketAddr>) -> Result<Packet, Reply> {
+        let ex = self.oscore.as_ref().map(|o| {
+            let (protected, ex) = o.lock().unwrap().protect(&req.message);
+            req.message = protected;
+            ex
+        });
         let r = match &self.inner {
             Inner::Udp(c) => c.send(req).await,
             Inner::Dtls(c) => c.send(req).await,
         };
         match r {
-            Ok(resp) => Ok(resp.message),
+            Ok(resp) => match (&self.oscore, ex) {
+                (Some(o), Some(ex)) => o
+                    .lock()
+                    .unwrap()
+                    .unprotect(&resp.message, &ex)
+                    .map_err(Reply::failed),
+                _ => Ok(resp.message),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(Reply {
                 code: "timeout".into(),
                 format: None,

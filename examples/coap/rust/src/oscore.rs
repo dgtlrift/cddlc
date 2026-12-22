@@ -19,7 +19,7 @@ use ccm::aead::generic_array::GenericArray;
 use ccm::aead::{Aead, KeyInit, Payload};
 use ccm::consts::{U13, U8};
 use ccm::Ccm;
-use coap_lite::{CoapOption, MessageClass, Packet, ResponseType};
+use coap_lite::{CoapOption, MessageClass, Packet, RequestType, ResponseType};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
@@ -163,48 +163,18 @@ fn aad(kid: &[u8], piv: &[u8]) -> Vec<u8> {
 impl Oscore {
     /// None without `dir/oscore.conf`.
     pub fn load(dir: Option<&str>) -> Result<Option<Oscore>, String> {
-        let Some(dir) = dir else { return Ok(None) };
-        let path = Path::new(dir).join("oscore.conf");
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some(conf) = Conf::read(dir)? else {
             return Ok(None);
         };
-        let kv: HashMap<&str, &str> = text
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .filter_map(|l| l.split_once('='))
-            .map(|(k, v)| (k.trim(), v.trim()))
-            .collect();
-        let hex = |s: &str| -> Result<Vec<u8>, String> {
-            (0..s.len() / 2)
-                .map(|i| {
-                    u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-                        .map_err(|e| format!("{}: {e}", path.display()))
-                })
-                .collect()
-        };
-        let secret = hex(kv.get("master_secret").copied().unwrap_or(""))?;
-        let salt = hex(kv.get("master_salt").copied().unwrap_or(""))?;
-        let base = u8::from_str_radix(kv.get("server_id_base").copied().unwrap_or("80"), 16)
-            .map_err(|e| e.to_string())?;
-        let clients: u8 = kv
-            .get("clients")
-            .copied()
-            .unwrap_or("64")
-            .parse()
-            .map_err(|_| "clients")?;
-        let common: [u8; 13] = derive(&secret, &salt, &[], "IV", 13).try_into().unwrap();
+        let common = conf.common_iv();
         let mut contexts = HashMap::new();
-        for i in 1..=clients {
-            let (sender, recipient) = (vec![base.wrapping_add(i)], vec![i]);
+        for i in 1..=conf.clients {
+            let (sender, recipient) = (vec![conf.base.wrapping_add(i)], vec![i]);
             contexts.insert(
                 recipient.clone(),
                 Context {
-                    sender_key: derive(&secret, &salt, &sender, "Key", 16)
-                        .try_into()
-                        .unwrap(),
-                    recipient_key: derive(&secret, &salt, &recipient, "Key", 16)
-                        .try_into()
-                        .unwrap(),
+                    sender_key: conf.key(&sender),
+                    recipient_key: conf.key(&recipient),
                     recipient_id: recipient,
                     common_iv: common,
                     replay: Replay::default(),
@@ -306,5 +276,237 @@ impl Oscore {
         out.add_option(CoapOption::Oscore, vec![]);
         out.payload = sealed;
         out
+    }
+}
+
+/// `DIR/oscore.conf`.
+#[derive(Clone)]
+pub struct Conf {
+    secret: Vec<u8>,
+    salt: Vec<u8>,
+    /// server_id_base: the server's Sender ID toward client i is base + i.
+    base: u8,
+    pub clients: u8,
+}
+
+impl Conf {
+    /// None without `dir/oscore.conf`.
+    pub fn read(dir: Option<&str>) -> Result<Option<Conf>, String> {
+        let Some(dir) = dir else { return Ok(None) };
+        let path = Path::new(dir).join("oscore.conf");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(None);
+        };
+        let kv: HashMap<&str, &str> = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim(), v.trim()))
+            .collect();
+        let hex = |s: &str| -> Result<Vec<u8>, String> {
+            (0..s.len() / 2)
+                .map(|i| {
+                    u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
+                        .map_err(|e| format!("{}: {e}", path.display()))
+                })
+                .collect()
+        };
+        Ok(Some(Conf {
+            secret: hex(kv.get("master_secret").copied().unwrap_or(""))?,
+            salt: hex(kv.get("master_salt").copied().unwrap_or(""))?,
+            base: u8::from_str_radix(kv.get("server_id_base").copied().unwrap_or("80"), 16)
+                .map_err(|e| e.to_string())?,
+            clients: kv
+                .get("clients")
+                .copied()
+                .unwrap_or("64")
+                .parse()
+                .map_err(|_| "clients")?,
+        }))
+    }
+
+    fn key(&self, id: &[u8]) -> [u8; 16] {
+        derive(&self.secret, &self.salt, id, "Key", 16)
+            .try_into()
+            .unwrap()
+    }
+
+    fn common_iv(&self) -> [u8; 13] {
+        derive(&self.secret, &self.salt, &[], "IV", 13)
+            .try_into()
+            .unwrap()
+    }
+
+    /// Client `i`'s side (1 to `clients`): Sender ID `i`, and the server's
+    /// Sender ID toward it as its Recipient ID. `wrong_key` flips a bit of
+    /// the master secret, so the server can't decrypt.
+    pub fn client(&self, i: u8, wrong_key: bool) -> ClientOscore {
+        let mut conf = self.clone();
+        if wrong_key {
+            if let Some(b) = conf.secret.first_mut() {
+                *b ^= 1;
+            }
+        }
+        let server = [conf.base.wrapping_add(i)];
+        ClientOscore {
+            sender_id: vec![i],
+            recipient_id: server.to_vec(),
+            sender_key: conf.key(&[i]),
+            recipient_key: conf.key(&server),
+            common_iv: conf.common_iv(),
+            seq: clock_sequence(),
+        }
+    }
+}
+
+/// Where a client's sequence numbers start. A server remembers the sequence
+/// numbers it has seen from a Sender ID, so a later load test (another run,
+/// or another app's) mustn't start over at 0: it starts from the clock,
+/// 10,000 numbers a second, above what an earlier one could have used. It
+/// wraps every ~2.3 days. The Java, Go and Python apps do the same.
+fn clock_sequence() -> u64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs % 200_000 * 10_000
+}
+
+/// A client's security context: it protects each request with the next
+/// sequence number, and opens the response with that request's nonce.
+pub struct ClientOscore {
+    sender_id: Vec<u8>,
+    /// The server's Sender ID toward this client.
+    recipient_id: Vec<u8>,
+    sender_key: [u8; 16],
+    recipient_key: [u8; 16],
+    common_iv: [u8; 13],
+    seq: u64,
+}
+
+/// What a protected request's response is opened with.
+pub struct ClientExchange {
+    piv: Vec<u8>,
+    nonce: [u8; 13],
+}
+
+/// The options that stay outside (RFC 8613 §4.1: class U, and OSCORE).
+fn outer(o: CoapOption) -> bool {
+    matches!(
+        o,
+        CoapOption::UriHost
+            | CoapOption::UriPort
+            | CoapOption::ProxyUri
+            | CoapOption::ProxyScheme
+            | CoapOption::Oscore
+    )
+}
+
+/// A message's options and payload as they go on the wire, after its
+/// header and token: the plaintext after the code (RFC 8613 §5.3).
+fn options_and_payload(p: &Packet) -> Vec<u8> {
+    let bytes = p.to_bytes().expect("a message that encodes");
+    bytes[4 + p.get_token().len()..].to_vec()
+}
+
+/// The message inside a plaintext (code, options, payload), with `outer`'s
+/// header and token, read with coap-lite.
+fn inner_of(outer: &Packet, plain: &[u8]) -> Result<Packet, String> {
+    let (&code, rest) = plain.split_first().ok_or("an empty plaintext")?;
+    let token = outer.get_token();
+    let ty = outer.header.get_type() as u8;
+    let mut raw = vec![0x40 | (ty << 4) | token.len() as u8, code];
+    raw.extend_from_slice(&outer.header.message_id.to_be_bytes());
+    raw.extend_from_slice(token);
+    raw.extend_from_slice(rest);
+    let mut inner = Packet::from_bytes(&raw).map_err(|e| format!("the plaintext: {e:?}"))?;
+    inner.header.set_type(outer.header.get_type());
+    Ok(inner)
+}
+
+impl ClientOscore {
+    /// The protected request (RFC 8613 §8.1): the inner code, class E
+    /// options and payload, sealed with the next sequence number, under an
+    /// outer POST with the OSCORE option.
+    pub fn protect(&mut self, req: &Packet) -> (Packet, ClientExchange) {
+        let seq = self.seq;
+        self.seq += 1;
+        let piv: Vec<u8> = {
+            let b = seq.to_be_bytes();
+            let skip = b.iter().take_while(|x| **x == 0).count().min(7);
+            b[skip..].to_vec()
+        };
+        let mut inner = Packet::new();
+        inner.header.code = req.header.code;
+        for (num, values) in req.options() {
+            let o = CoapOption::from(*num);
+            if !outer(o) {
+                for v in values {
+                    inner.add_option(o, v.clone());
+                }
+            }
+        }
+        inner.payload = req.payload.clone();
+        let mut plain = vec![u8::from(req.header.code)];
+        plain.extend_from_slice(&options_and_payload(&inner));
+        let nonce = nonce(&self.common_iv, &self.sender_id, &piv);
+        let sealed = AesCcm::new(GenericArray::from_slice(&self.sender_key))
+            .encrypt(
+                GenericArray::from_slice(&nonce),
+                Payload {
+                    msg: &plain,
+                    aad: &aad(&self.sender_id, &piv),
+                },
+            )
+            .expect("AES-CCM encrypts");
+        // The OSCORE option: flags (n, k), Partial IV, kid.
+        let mut value = vec![0x08 | piv.len() as u8];
+        value.extend_from_slice(&piv);
+        value.extend_from_slice(&self.sender_id);
+        let mut out = Packet::new();
+        out.header = req.header.clone();
+        out.header.code = MessageClass::Request(RequestType::Post);
+        out.set_token(req.get_token().to_vec());
+        for (num, values) in req.options() {
+            let o = CoapOption::from(*num);
+            if outer(o) && o != CoapOption::Oscore {
+                for v in values {
+                    out.add_option(o, v.clone());
+                }
+            }
+        }
+        out.add_option(CoapOption::Oscore, value);
+        out.payload = sealed;
+        (out, ClientExchange { piv, nonce })
+    }
+
+    /// The response inside a protected one (RFC 8613 §8.4). Its nonce is
+    /// the request's, unless the response carries a Partial IV of its own
+    /// (Californium's do): then it's the server's Sender ID and that Partial
+    /// IV (§5.2). The AAD is the request's either way. A response without
+    /// the OSCORE option is the server's own refusal (4.01, 4.00), which
+    /// comes as it is.
+    pub fn unprotect(&self, resp: &Packet, ex: &ClientExchange) -> Result<Packet, String> {
+        let Some(value) = resp
+            .get_option(CoapOption::Oscore)
+            .and_then(|v| v.front().cloned())
+        else {
+            return Ok(resp.clone());
+        };
+        let n = value.first().map(|f| (f & 0x07) as usize).unwrap_or(0);
+        let nonce = match value.get(1..1 + n) {
+            Some(piv) if n > 0 => nonce(&self.common_iv, &self.recipient_id, piv),
+            _ => ex.nonce,
+        };
+        let plain = AesCcm::new(GenericArray::from_slice(&self.recipient_key))
+            .decrypt(
+                GenericArray::from_slice(&nonce),
+                Payload {
+                    msg: &resp.payload,
+                    aad: &aad(&self.sender_id, &ex.piv),
+                },
+            )
+            .map_err(|_| "the response didn't decrypt".to_string())?;
+        inner_of(resp, &plain)
     }
 }
