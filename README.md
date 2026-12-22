@@ -848,6 +848,9 @@ and the test fails when one starts working, so the list stays current.
   were decoded, each with the member it went to: in Rust as
   `EtimeFrameworkOther::Extra3(&5, &v)`, in Python as `(member, key, value)`. The order is
   kept in `other_order`, which takes no part in comparisons.
+  In Go, `Others()` returns them as `{Member, Key, Value}`, kept in `OtherOrder`; since
+  `reflect.DeepEqual` sees every field, clear `OtherOrder` to compare a decoded value with
+  one built in code.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
