@@ -187,10 +187,11 @@ impl Load {
                 };
                 let client = match open(&me).await {
                     Ok(mut c) => {
-                        c.non = non;
                         // Connect (and handshake) before the clock starts: a
-                        // GET, untimed.
+                        // GET, untimed, and confirmable whatever the phase, so
+                        // a lost datagram is sent again.
                         let r = c.get("/config", Some(CBOR)).await;
+                        c.non = non;
                         if r.code == "2.05" {
                             Some(c)
                         } else {

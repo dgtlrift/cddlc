@@ -194,8 +194,14 @@ func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), 
 				return
 			}
 			defer func() { c.Close() }()
-			// Connect (and handshake) before the clock starts: a GET, untimed.
-			if _, err := c.Get("/config", int(cbor)); err != nil {
+			// Connect (and handshake) before the clock starts: a GET, untimed,
+			// and confirmable whatever the phase, so a lost datagram is sent
+			// again.
+			non := c.non
+			c.non = false
+			_, err = c.Get("/config", int(cbor))
+			c.non = non
+			if err != nil {
 				fail(err)
 				return
 			}

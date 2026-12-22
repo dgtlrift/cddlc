@@ -173,10 +173,12 @@ static void *worker(void *arg) {
     client_t *c = ctx ? client_open(ctx, a->uri, a->pki, a->timeout_ms, w->setup_error, sizeof w->setup_error) : NULL;
     if (!ctx) snprintf(w->setup_error, sizeof w->setup_error, "can't make a libcoap context");
     if (c) {
-        client_set_non(c, w->non);
-        /* Connect (and handshake) before the clock starts: a GET, untimed. */
+        /* Connect (and handshake) before the clock starts: a GET, untimed, and
+         * confirmable whatever the phase, so a lost datagram is sent again. */
         reply_t r;
-        if (!client_get(c, "/config", CBOR, &r) || strcmp(r.code, "2.05") != 0) {
+        bool got = client_get(c, "/config", CBOR, &r);
+        client_set_non(c, w->non);
+        if (!got || strcmp(r.code, "2.05") != 0) {
             snprintf(w->setup_error, sizeof w->setup_error, "setup GET /config: %s", r.code);
         } else if (w->observe && !client_observe_start(c, "/3303/0", on_note, &w->tally)) {
             snprintf(w->setup_error, sizeof w->setup_error, "can't observe /3303/0");
