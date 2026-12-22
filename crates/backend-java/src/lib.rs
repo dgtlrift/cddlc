@@ -1380,6 +1380,10 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             java_member_name(&r.name)
         ));
     }
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(cx, s));
+    if let Some(n) = &wire {
+        components.push(format!("List<{}> {}", n.key, n.field));
+    }
     if components.is_empty() {
         w.line(&format!("public record {class}() {{"));
     } else {
@@ -1472,6 +1476,9 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
     w.line("}");
     w.blank();
 
+    if wire.is_some() {
+        emit_wire_order_constructor(w, cx, s, &class);
+    }
     if s.encoding == cddlc_ir::StructEncoding::Array {
         emit_record_raw(w, s, &class);
     } else {
@@ -1490,10 +1497,172 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
                 .map(|r| java_member_name(&r.name)),
         )
         .collect();
-    if s.fields.iter().any(|f| is_bytes(&f.ty)) {
+    // The wire order takes no part in equality (dgtlrift/cddlc#136).
+    if s.fields.iter().any(|f| is_bytes(&f.ty)) || wire.is_some() {
         emit_content_equality(w, &class, &byte_members);
     }
+    if let Some(n) = &wire {
+        emit_wire_order(w, cx, s, n);
+    }
     emit_jsonb_codec(w, cx, &class);
+    w.dedent();
+    w.line("}");
+}
+
+/// The names a map with several computed members gets for walking its other
+/// entries in wire order (dgtlrift/cddlc#136): its nested entry and
+/// member-and-key records, the order component and the method; each with a
+/// `cddlc` prefix if the schema takes it.
+struct WireOrderNames {
+    entry: String,
+    key: String,
+    field: String,
+    method: String,
+}
+
+fn wire_order_names(cx: &Cx, s: &StructDef) -> WireOrderNames {
+    let type_taken = |n: &str| cx.module.types.keys().any(|t| java_type_name(t) == n);
+    let member_taken = |n: &str| {
+        s.fields
+            .iter()
+            .map(|f| java_member_name(&f.name))
+            .chain(
+                s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .map(|r| java_member_name(&r.name)),
+            )
+            .any(|m| m == n)
+    };
+    let ty = |n: &str| {
+        if type_taken(n) {
+            format!("Cddlc{n}")
+        } else {
+            n.to_string()
+        }
+    };
+    let member = |n: &str| {
+        if member_taken(n) {
+            format!("cddlc{}", to_pascal_case(n))
+        } else {
+            n.to_string()
+        }
+    };
+    WireOrderNames {
+        entry: ty("Other"),
+        key: ty("OtherKey"),
+        field: member("otherOrder"),
+        method: member("others"),
+    }
+}
+
+/// A constructor without the wire order, which a value built in code
+/// doesn't have (dgtlrift/cddlc#136).
+fn emit_wire_order_constructor(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
+    let mut params: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| format!("{} {}", member_type(f), java_member_name(&f.name)))
+        .collect();
+    let mut args: Vec<String> = s.fields.iter().map(|f| java_member_name(&f.name)).collect();
+    for r in s.rest.iter().chain(&s.more_rests) {
+        params.push(format!(
+            "Map<{}, {}> {}",
+            rest_key_type(cx, r),
+            java_type(&r.val_ty, true, None),
+            java_member_name(&r.name)
+        ));
+        args.push(java_member_name(&r.name));
+    }
+    args.push("List.of()".into());
+    w.line(&format!(
+        "/** A {class} with no recorded wire order, as one built in code. */"
+    ));
+    w.line(&format!("public {class}({}) {{", params.join(", ")));
+    w.line(&format!("    this({});", args.join(", ")));
+    w.line("}");
+    w.blank();
+}
+
+/// A map with several computed members' records and method for walking its
+/// other entries in wire order, with the member each went to (dgtlrift/cddlc#136).
+fn emit_wire_order(w: &mut IndentWriter, cx: &Cx, s: &StructDef, n: &WireOrderNames) {
+    let (entry, key, field, method) = (&n.entry, &n.key, &n.field, &n.method);
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    w.blank();
+    w.line("/** An other entry: the computed member it went to (its component's name), its key and its value. */");
+    w.line(&format!(
+        "public record {entry}(String member, Object key, Object value) {{"
+    ));
+    w.indent();
+    w.line("@Override");
+    w.line("public boolean equals(Object o) {");
+    w.line(&format!(
+        "    return o instanceof {entry} that && member.equals(that.member) && Cddl.eq(key, that.key) && Cddl.eq(value, that.value);"
+    ));
+    w.line("}");
+    w.blank();
+    w.line("@Override");
+    w.line("public int hashCode() {");
+    w.line("    return java.util.Objects.hash(member, Cddl.hash(key), Cddl.hash(value));");
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line("/** A computed member (its component's name) and the key of an entry it took. */");
+    w.line(&format!(
+        "public record {key}(String member, Object key) {{}}"
+    ));
+    w.blank();
+    w.line("/**");
+    w.line(" * The other entries in the order they were decoded, with the computed member");
+    w.line(" * each went to; then those added since, each member's in turn.");
+    w.line(" */");
+    w.line(&format!("public List<{entry}> {method}() {{"));
+    w.indent();
+    w.line(&format!("List<{entry}> out = new ArrayList<>();"));
+    w.line(&format!(
+        "java.util.Set<{key}> seen = new java.util.HashSet<>();"
+    ));
+    w.line(&format!("if (this.{field} != null) {{"));
+    w.indent();
+    w.line(&format!("for ({key} o : this.{field}) {{"));
+    w.indent();
+    w.line("if (o == null || seen.contains(o)) continue;");
+    w.line("Map<?, ?> m = switch (o.member()) {");
+    w.indent();
+    for r in &rests {
+        let m = java_member_name(&r.name);
+        w.line(&format!("case {} -> this.{m};", java_str(&m)));
+    }
+    w.line("default -> null;");
+    w.dedent();
+    w.line("};");
+    w.line("if (m != null && m.containsKey(o.key())) {");
+    w.line("    seen.add(o);");
+    w.line(&format!(
+        "    out.add(new {entry}(o.member(), o.key(), m.get(o.key())));"
+    ));
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    for r in &rests {
+        let m = java_member_name(&r.name);
+        w.line(&format!(
+            "for (Map.Entry<{}, {}> e : this.{m}.entrySet()) {{",
+            rest_key_type(cx, r),
+            java_type(&r.val_ty, true, None)
+        ));
+        w.line(&format!(
+            "    if (!seen.contains(new {key}({}, e.getKey()))) out.add(new {entry}({}, e.getKey(), e.getValue()));",
+            java_str(&m),
+            java_str(&m)
+        ));
+        w.line("}");
+    }
+    w.line("return out;");
     w.dedent();
     w.line("}");
 }
@@ -1751,6 +1920,8 @@ fn emit_routed_rests(
             local(i)
         ));
     }
+    let wire = wire_order_names(cx, s);
+    w.line(&format!("List<{}> order = new ArrayList<>();", wire.key));
     let (texts, ints) = named_keys(&s.fields);
     // The decoded map keeps the entries in wire order.
     w.line(&format!(
@@ -1780,6 +1951,11 @@ fn emit_routed_rests(
             "    {l}.put(k, Cddl.step(Cddl.seg(e.getKey()), () -> {}));",
             from_raw(&r.val_ty, "e.getValue()", &format!("{class} value"), None)
         ));
+        w.line(&format!(
+            "    order.add(new {}({}, k));",
+            wire.key,
+            java_str(&java_member_name(&r.name))
+        ));
         w.line("    continue;");
         w.line("}");
         w.dedent();
@@ -1805,6 +1981,7 @@ fn emit_routed_rests(
         }
         args.push(local(i));
     }
+    args.push("order".into());
 }
 
 /// A record's `toRaw` / `fromRaw` (RFC 8610 §3.4): a list of the members'
@@ -2919,10 +3096,28 @@ fn emit_tests(cx: &Cx) -> String {
                 let class = java_type_name(&s.name);
                 for (suffix, explicit) in [("Default", false), ("Explicit", true)] {
                     let value = java_struct_value(cx, s, explicit, 0);
-                    test(&mut w, format!("{}Roundtrip{suffix}", camel(&s.name)), vec![
+                    let mut body = vec![
                         format!("{class} original = {value};"),
                         format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);"),
-                    ]);
+                    ];
+                    // Decoding keeps the order the other entries came in
+                    // (dgtlrift/cddlc#136).
+                    if !s.more_rests.is_empty() {
+                        let n = wire_order_names(cx, s);
+                        body.push(format!(
+                            "{class} decoded = {class}.decode(original.encode());"
+                        ));
+                        body.push(format!(
+                            "assertEquals(original.{m}(), decoded.{m}());",
+                            m = n.method
+                        ));
+                        body.push(format!(
+                            "assertEquals(decoded.{m}().size(), decoded.{f}().size());",
+                            m = n.method,
+                            f = n.field
+                        ));
+                    }
+                    test(&mut w, format!("{}Roundtrip{suffix}", camel(&s.name)), body);
                 }
                 if s.tagged.is_some() && !cx.json() {
                     let value = java_struct_value(cx, s, false, 0);
