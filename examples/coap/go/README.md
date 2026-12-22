@@ -134,9 +134,25 @@ The server takes every phase of the contract's load test (`capabilities`):
 `coap-device load --uri URI` is the contract's load test, in [`load.go`](load.go):
 the mix (confirmable), `/non`, `/observe` and `/block`, with the same output
 and checks as the Java app's. Each client is a goroutine with its own
-connection, so its own DTLS or TLS session. `/dedup`, `/multicast` and
-`/oscore` aren't in it yet; `capabilities` says so, and run.sh shows them as
-SKIP.
+connection, so its own DTLS or TLS session.
+
+The UDP-only phases are in [`load_phases.go`](load_phases.go):
+
+- **`/dedup`** builds each confirmable POST with go-coap's UDP coder and
+  sends the datagram twice from a plain socket. `/stats`, before and after,
+  must count each POST once, and each must be answered.
+- **`/multicast`** sends non-confirmable GET `/config` to the group, 50 a
+  second, from a socket whose multicast interface is `--mcast-if`
+  (`golang.org/x/net/ipv4`), with TTL 1. It then waits 5.5 s, the servers'
+  leisure (RFC 7252 §8.2), for the answers.
+  - go-coap's decoder fills a preallocated options slice, so a message to
+    decode into needs one ("too small options buffer" otherwise).
+- **`/oscore`** gives client `i` an `oscore.Processor` with one context:
+  Sender ID `i`, and the server's `server_id_base + i` as its Recipient ID.
+  It's attached with `options.WithOSCORE`, so every request is protected and
+  only protected responses are taken. A client whose master secret has one
+  bit flipped must be refused first: a 4.xx, no answer, or an error from
+  go-coap, which takes only protected responses, all count.
 
 Two go-coap v3.9.2 bugs show up under this load; both are fixed in v3.10.0,
 but v3.10.0 fails block transfers in new ways here (the Java client's large

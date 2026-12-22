@@ -16,6 +16,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/mux"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/tcp"
 	"github.com/plgd-dev/go-coap/v3/udp"
@@ -74,6 +75,16 @@ type Client struct {
 }
 
 func Dial(raw string, pki *Pki, timeout time.Duration) (*Client, error) {
+	return dial(raw, pki, timeout, nil)
+}
+
+// DialOscore is Dial over UDP with every request OSCORE-protected by osc
+// (RFC 8613), and only protected responses taken.
+func DialOscore(raw string, pki *Pki, timeout time.Duration, osc *oscore.Processor) (*Client, error) {
+	return dial(raw, pki, timeout, osc)
+}
+
+func dial(raw string, pki *Pki, timeout time.Duration, osc *oscore.Processor) (*Client, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, err
@@ -90,10 +101,17 @@ func Dial(raw string, pki *Pki, timeout time.Duration) (*Client, error) {
 	}
 	// The connection lives as long as the context it's given
 	// (options.WithContext), so it gets none: each request has its own timeout.
+	if osc != nil && t.ID != "udp" {
+		return nil, fmt.Errorf("OSCORE over %s: the load test uses it over UDP only", t.ID)
+	}
 	var cc conn
 	switch t.ID {
 	case "udp":
-		cc, err = udp.Dial(u.Host, blocks512)
+		if osc != nil {
+			cc, err = udp.Dial(u.Host, blocks512, options.WithOSCORE(osc))
+		} else {
+			cc, err = udp.Dial(u.Host, blocks512)
+		}
 	case "dtls":
 		cc, err = dtls.Dial(u.Host, pki.DTLSClient(u.Hostname()), blocks512)
 	case "tcp":
@@ -108,6 +126,16 @@ func Dial(raw string, pki *Pki, timeout time.Duration) (*Client, error) {
 }
 
 func (c *Client) Close() { _ = c.cc.Close() }
+
+// closed is true once the connection has ended (the peer closed it).
+func (c *Client) closed() bool {
+	select {
+	case <-c.cc.Done():
+		return true
+	default:
+		return false
+	}
+}
 
 func (c *Client) do(req *pool.Message, err error) (Reply, error) {
 	if err != nil {

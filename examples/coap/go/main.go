@@ -49,10 +49,10 @@ server oscore yes
 client con yes
 client non yes
 client observe yes
-client dedup no the Go load test doesn't send duplicates yet
+client dedup yes
 client block yes
-client multicast no the Go load test doesn't do multicast yet
-client oscore no the Go load test doesn't do OSCORE yet
+client multicast yes
+client oscore yes
 `
 
 // args are the options every command takes, before or after the command.
