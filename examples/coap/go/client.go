@@ -127,6 +127,16 @@ func dial(raw string, pki *Pki, timeout time.Duration, osc *oscore.Processor) (*
 
 func (c *Client) Close() { _ = c.cc.Close() }
 
+// closed is true once the connection has ended (the peer closed it).
+func (c *Client) closed() bool {
+	select {
+	case <-c.cc.Done():
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) do(req *pool.Message, err error) (Reply, error) {
 	if err != nil {
 		return Reply{}, err

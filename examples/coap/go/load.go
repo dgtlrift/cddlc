@@ -60,6 +60,7 @@ var (
 type tally struct {
 	mu                                       sync.Mutex
 	requests, ok, errors, timeouts, notified int64
+	reconnects                               int64
 	latencies                                []time.Duration
 	firstError                               string
 }
@@ -192,7 +193,7 @@ func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), 
 				fail(err)
 				return
 			}
-			defer c.Close()
+			defer func() { c.Close() }()
 			// Connect (and handshake) before the clock starts: a GET, untimed.
 			if _, err := c.Get("/config", int(cbor)); err != nil {
 				fail(err)
@@ -215,7 +216,14 @@ func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), 
 			}
 			ready.Done()
 			<-start
-			l.loop(c, t, i, from, until, ops)
+			// A connection the server closes is dialled again, and counted:
+			// one dropped session shouldn't fail every request after it. Not
+			// while observing, since the observation lives on the connection.
+			var redial func() (*Client, error)
+			if !observe {
+				redial = func() (*Client, error) { return dial(i) }
+			}
+			c = l.loop(c, redial, t, i, from, until, ops)
 			if cancel != nil {
 				// The last POSTs' notifications, then deregister.
 				time.Sleep(300 * time.Millisecond)
@@ -231,7 +239,7 @@ func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), 
 	done.Wait()
 	elapsed := math.Max(1e-9, until.Sub(from).Seconds())
 
-	var requests, ok, errors, timeouts, notes int64
+	var requests, ok, errors, timeouts, notes, reconnects int64
 	everyObserverNotified := true
 	var all []time.Duration
 	firstError := setupError
@@ -242,6 +250,7 @@ func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), 
 		errors += t.errors
 		timeouts += t.timeouts
 		notes += t.notified
+		reconnects += t.reconnects
 		// The registration's response, and at least one change.
 		everyObserverNotified = everyObserverNotified && (!observe || t.notified >= 2)
 		all = append(all, t.latencies...)
@@ -269,6 +278,9 @@ func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), 
 		pct(all, 0.50), pct(all, 0.90), pct(all, 0.99), ms(max))
 	if observe {
 		line += fmt.Sprintf(" notifications=%d nps=%.1f", notes, float64(notes)/elapsed)
+	}
+	if reconnects > 0 {
+		line += fmt.Sprintf(" reconnects=%d", reconnects)
 	}
 	if firstError != "" {
 		line += ` first_error="` + strings.ReplaceAll(firstError, `"`, "'") + `"`
@@ -298,7 +310,8 @@ func pct(sorted []time.Duration, p float64) float64 {
 	return ms(sorted[max(0, min(len(sorted)-1, i))])
 }
 
-func (l *loadTest) loop(c *Client, t *tally, index int, from, until time.Time, ops []op) {
+// loop sends ops until the phase ends, and returns the client it ended with.
+func (l *loadTest) loop(c *Client, redial func() (*Client, error), t *tally, index int, from, until time.Time, ops []op) *Client {
 	// With a rate, client i sends at start + (i + k * clients) * interval.
 	var interval time.Duration
 	if l.rate > 0 {
@@ -306,10 +319,11 @@ func (l *loadTest) loop(c *Client, t *tally, index int, from, until time.Time, o
 	}
 	next := from.Add(interval * time.Duration(index) / time.Duration(l.clients))
 	o := index % len(ops)
+	var lastRedial time.Time
 	for {
 		now := time.Now()
 		if !now.Before(until) {
-			return
+			return c
 		}
 		if interval > 0 && now.Before(next) {
 			time.Sleep(next.Sub(now))
@@ -326,6 +340,19 @@ func (l *loadTest) loop(c *Client, t *tally, index int, from, until time.Time, o
 		t.mu.Unlock()
 		if err != nil {
 			t.error(which.String() + ": " + err.Error())
+			if redial != nil && c.closed() {
+				// At most one redial a quarter-second: a server that's gone
+				// shouldn't be hammered with handshakes.
+				time.Sleep(time.Until(lastRedial.Add(250 * time.Millisecond)))
+				lastRedial = time.Now()
+				if fresh, err := redial(); err == nil {
+					c.Close()
+					c = fresh
+					t.mu.Lock()
+					t.reconnects++
+					t.mu.Unlock()
+				}
+			}
 			continue
 		}
 		if r.Code == "timeout" {
