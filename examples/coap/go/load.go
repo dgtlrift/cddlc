@@ -27,9 +27,10 @@ import (
 //     POSTs making the notifications;
 //   - block: a ~4 KB pack up (Block1) and down (Block2).
 //
+//   - dedup, multicast, oscore: in load_phases.go.
+//
 // A phase runs when its feature is asked for (--features): run.sh asks for
-// those both this client and the server under test have. dedup, multicast and
-// oscore aren't here yet (capabilities says so).
+// those both this client and the server under test have.
 
 // loadFeatures are the features a phase can be asked for, in order.
 var loadFeatures = []string{"con", "non", "observe", "dedup", "block", "multicast", "oscore"}
@@ -89,6 +90,10 @@ type loadTest struct {
 	config   []byte
 	readings []byte
 	large    []byte
+	// multicast: GROUP:PORT and the interface (--mcast, --mcast-if), or "".
+	mcast, mcastIf string
+	// oscore: DIR/oscore.conf, or nil.
+	osc *oscoreConf
 }
 
 func skipPhase(label, why string) loadResult {
@@ -98,8 +103,8 @@ func skipPhase(label, why string) loadResult {
 // run runs every phase asked for against the server at the URI, over t.
 func (l *loadTest) run(t Transport, maxErrorRate float64) []loadResult {
 	datagram := t.ID == "udp" || t.ID == "dtls"
-	dial := func(non bool) func() (*Client, error) {
-		return func() (*Client, error) {
+	dial := func(non bool) func(int) (*Client, error) {
+		return func(int) (*Client, error) {
 			c, err := Dial(l.uri, l.pki, l.timeout)
 			if err == nil {
 				c.non = non
@@ -127,16 +132,40 @@ func (l *loadTest) run(t Transport, maxErrorRate float64) []loadResult {
 		}
 		out = append(out, l.mix(t.ID+"/block", blockOps, dial(false), false, maxErrorRate))
 	}
-	for _, f := range []string{"dedup", "multicast", "oscore"} {
-		if l.features[f] {
-			out = append(out, skipPhase(t.ID+"/"+f, "the Go load test doesn't do "+f+" yet"))
+	if l.features["dedup"] {
+		if t.ID == "udp" {
+			out = append(out, l.dedup(t.ID+"/dedup"))
+		} else {
+			out = append(out, skipPhase(t.ID+"/dedup", "the load test sends duplicates over UDP only"))
+		}
+	}
+	if l.features["multicast"] {
+		switch {
+		case t.ID != "udp":
+			out = append(out, skipPhase(t.ID+"/multicast", "multicast is UDP only"))
+		case l.mcast == "":
+			out = append(out, skipPhase(t.ID+"/multicast", "no multicast group (--mcast GROUP:PORT --mcast-if IFACE)"))
+		default:
+			out = append(out, l.multicast(t.ID+"/multicast", maxErrorRate))
+		}
+	}
+	if l.features["oscore"] {
+		switch {
+		case t.ID != "udp":
+			out = append(out, skipPhase(t.ID+"/oscore", "the load test uses OSCORE over UDP only"))
+		case l.osc == nil:
+			out = append(out, skipPhase(t.ID+"/oscore", "no oscore.conf in --pki DIR (pki/make-pki.sh DIR oscore)"))
+		case l.clients > l.osc.clients:
+			out = append(out, skipPhase(t.ID+"/oscore", fmt.Sprintf("more clients than oscore.conf's %d", l.osc.clients)))
+		default:
+			out = append(out, l.oscorePhase(t.ID+"/oscore", maxErrorRate))
 		}
 	}
 	return out
 }
 
 // mix runs the clients, each sending ops in turn: closed loop, or at --rate.
-func (l *loadTest) mix(label string, ops []op, dial func() (*Client, error), observe bool, maxErrorRate float64) loadResult {
+func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), observe bool, maxErrorRate float64) loadResult {
 	tallies := make([]*tally, l.clients)
 	var ready, done sync.WaitGroup
 	start := make(chan struct{})
@@ -158,7 +187,7 @@ func (l *loadTest) mix(label string, ops []op, dial func() (*Client, error), obs
 				setupMu.Unlock()
 				ready.Done()
 			}
-			c, err := dial()
+			c, err := dial(i)
 			if err != nil {
 				fail(err)
 				return
@@ -388,7 +417,11 @@ func load(a *args) int {
 	}
 	l := &loadTest{uri: a.uri, pki: a.pki, clients: a.clients, seconds: a.seconds, rate: a.rate,
 		timeout: a.timeout, features: features,
-		config: fixture("config-update"), readings: fixture("readings"), large: fixture("readings-large")}
+		config: fixture("config-update"), readings: fixture("readings"), large: fixture("readings-large"),
+		mcast: a.mcast, mcastIf: a.mcastIf}
+	if l.osc, err = readOscoreConf(a.pkiDir); err != nil {
+		return fail("oscore.conf: " + err.Error())
+	}
 	ok := true
 	for _, r := range l.run(t, a.maxErrors/100) {
 		line := r.line
