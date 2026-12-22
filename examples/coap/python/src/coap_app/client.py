@@ -41,7 +41,9 @@ class Reply:
 
 
 class DeviceClient:
-    def __init__(self, base: str, pki: Optional[Pki], timeout: float, non: bool = False) -> None:
+    def __init__(
+        self, base: str, pki: Optional[Pki], timeout: float, non: bool = False, oscore=None
+    ) -> None:
         self.base = base.rstrip("/")
         self.transport = by_scheme(base)
         if self.transport.unsupported:
@@ -53,10 +55,20 @@ class DeviceClient:
         self.timeout = timeout
         # Non-confirmable requests (UDP and DTLS; the load test's /non phase).
         self.non = non
+        # An OSCORE context (oscore_ctx.Conf.client) protects every request,
+        # over UDP (the load test's /oscore phase).
+        self.oscore = oscore
+        if oscore is not None and self.transport.id != "udp":
+            raise ValueError(f"OSCORE over {self.transport.id}: the load test uses it over UDP only")
         self.ctx: Optional[aiocoap.Context] = None
 
     async def __aenter__(self) -> "DeviceClient":
-        self.ctx = await aiocoap.Context.create_client_context(transports=[self.transport.client])
+        transports = [self.transport.client]
+        if self.oscore is not None:
+            transports.insert(0, "oscore")
+        self.ctx = await aiocoap.Context.create_client_context(transports=transports)
+        if self.oscore is not None:
+            self.ctx.client_credentials[self.base + "/*"] = self.oscore
         return self
 
     async def __aexit__(self, *exc) -> None:
