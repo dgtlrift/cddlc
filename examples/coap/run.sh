@@ -14,7 +14,7 @@
 #   s3        not by default: the CoAP → S3 pipeline (s3/README.md) on this machine,
 #             with versitygw as the store (VERSITYGW, or versitygw on PATH):
 #             the Java gateway and consumer, then the load test's /s3 phases
-#             (--load-clients and --load-seconds apply)
+#             (--load-clients, --load-seconds and --max-errors apply)
 #
 # Transports (-t, comma-separated; default all):
 #   clear text:  udp (coap://), tcp (coap+tcp://), sctp (coap+sctp://)
@@ -87,7 +87,7 @@ while [[ $# -gt 0 ]]; do
         --load-clients) load_args+=(--clients "$2"); s3_args+=(--clients "$2"); shift 2 ;;
         --load-seconds) load_args+=(--seconds "$2"); s3_args+=(--seconds "$2"); shift 2 ;;
         --load-rate) load_args+=(--rate "$2"); shift 2 ;;
-        --max-errors) load_args+=(--max-errors "$2"); shift 2 ;;
+        --max-errors) load_args+=(--max-errors "$2"); s3_args+=(--max-errors "$2"); shift 2 ;;
         --mcast-if) mcast_if="$2"; shift 2 ;;
         -h|--help) sed -n '2,/^set -uo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "run.sh: unknown option $1" >&2; exit 2 ;;

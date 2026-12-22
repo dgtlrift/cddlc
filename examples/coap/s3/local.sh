@@ -3,7 +3,7 @@
 # store, the relay in place of Ceph's per-bucket notifications, a consumer and
 # a gateway from the Java app, then the load test's /s3 phases.
 #
-#   s3/local.sh [--seconds S] [--clients N] [-o DIR]
+#   s3/local.sh [--seconds S] [--clients N] [--max-errors PCT] [-o DIR]
 #
 # One consumer: versitygw has a single webhook. Scaling consumers is for k3s,
 # where a Service spreads the notifications over them.
@@ -17,12 +17,14 @@ jar=$here/../java/target/coap-device.jar
 vgw=${VERSITYGW:-versitygw}
 seconds=5
 clients=8
+max_errors=()
 out=
 
 while [ $# -gt 0 ]; do
   case $1 in
     --seconds) seconds=$2; shift 2 ;;
     --clients) clients=$2; shift 2 ;;
+    --max-errors) max_errors=(--max-errors "$2"); shift 2 ;;
     -o) out=$2; shift 2 ;;
     *) echo "s3/local.sh: unknown option $1" >&2; exit 2 ;;
   esac
@@ -103,4 +105,4 @@ start gateway s3-gateway --s3 "http://127.0.0.1:$s3_port" --name "$gateway" --po
 uri=$(head -1 "$work/gateway.uri")
 
 # 5. The load test.
-java -jar "$jar" s3-load --uri "$uri" --clients "$clients" --seconds "$seconds" | tee "$out/load.out"
+java -jar "$jar" s3-load --uri "$uri" --clients "$clients" --seconds "$seconds" "${max_errors[@]}" | tee "$out/load.out"
