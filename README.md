@@ -867,6 +867,9 @@ and the test fails when one starts working, so the list stays current.
   In Lua, `M.<Type>.others(v)` returns them as `{ member, key, value }`; the order
   (`M.<Type>.other_order(v)`) is kept beside the value in a weak table, not in it, so
   comparisons leave it out (and a copy doesn't carry it).
+  In Dart, the `others` getter returns them as `<Type>Other(member, key, value)`, with a
+  `<Type>OtherMember` enum; the order is kept in `otherOrder`, `(member, key)` records,
+  empty for a value built in code.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
