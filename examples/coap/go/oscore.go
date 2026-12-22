@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 )
@@ -100,6 +101,7 @@ func (c *oscoreConf) clientProcessor(i int, wrongKey bool) (*oscore.Processor, e
 		MasterSalt:                   c.salt,
 		SenderID:                     []byte{byte(i)},
 		RecipientID:                  []byte{byte(c.base + i)},
+		SenderSequenceNumber:         clockSequence(),
 		ReplayWindowSize:             32,
 		UnsafeVolatileSenderSequence: true,
 		AcceptReplayStateLoss:        true,
@@ -108,4 +110,13 @@ func (c *oscoreConf) clientProcessor(i int, wrongKey bool) (*oscore.Processor, e
 		return nil, err
 	}
 	return oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{ctx}})
+}
+
+// clockSequence is where a load client's sequence numbers start. A server
+// remembers the sequence numbers it has seen from a Sender ID, so a later
+// load test (another run, or another app's) mustn't start over at 0: it
+// starts from the clock, 10,000 numbers a second, above what an earlier one
+// could have used. It wraps every ~2.3 days. The Java app does the same.
+func clockSequence() uint64 {
+	return uint64(time.Now().Unix()%200_000) * 10_000
 }
