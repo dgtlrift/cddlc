@@ -2,6 +2,7 @@
 //! ../README.md.
 
 mod client;
+mod load;
 mod model;
 mod oscore;
 mod scenario;
@@ -25,6 +26,8 @@ const USAGE: &str = "usage:
       get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover
   coap-device scenario   --uri URI [--pki DIR] [--node NAME]
   coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]
+  coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R]
+                         [--max-errors PCT] [--features LIST]
   coap-device transports
   coap-device capabilities
 
@@ -43,13 +46,13 @@ server dedup yes
 server block yes
 server multicast yes
 server oscore yes
-client con no no load test yet
-client non no no load test yet
-client observe no no load test yet
-client dedup no no load test yet
-client block no no load test yet
-client multicast no no load test yet
-client oscore no no load test yet
+client con yes
+client non yes
+client observe yes
+client dedup no not in the Rust load test yet
+client block yes
+client multicast no not in the Rust load test yet
+client oscore no not in the Rust load test yet
 ";
 
 /// The options every command takes, before or after the command.
@@ -68,6 +71,11 @@ struct Args {
     mcast_if: Option<String>,
     pki_dir: Option<String>,
     rest: Vec<String>,
+    clients: usize,
+    seconds: f64,
+    rate: f64,
+    max_errors: f64,
+    features: String,
 }
 
 fn parse(argv: Vec<String>) -> Result<Args, String> {
@@ -90,12 +98,21 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
         mcast_if: None,
         pki_dir: None,
         rest: vec![],
+        clients: 8,
+        seconds: 10.0,
+        rate: 0.0,
+        max_errors: 1.0,
+        features: "con".into(),
     };
     let (mut pki_dir, mut node) = (None, "localhost".to_string());
     let mut it = argv.into_iter();
     while let Some(s) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{s} needs a value"));
         let num = |v: String| v.parse::<u64>().map_err(|e| format!("{v}: {e}"));
+        let fnum = |v: String| match v.parse::<f64>() {
+            Ok(f) if f.is_finite() && f >= 0.0 => Ok(f),
+            _ => Err(format!("{s}: '{v}' isn't a number")),
+        };
         match s.as_str() {
             "--host" => a.host = val()?,
             "--port" => a.port = num(val()?)? as u16,
@@ -109,6 +126,11 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--detach" => a.detach = true,
             "--mcast" => a.mcast = Some(val()?),
             "--mcast-if" => a.mcast_if = Some(val()?),
+            "--clients" => a.clients = num(val()?)?.max(1) as usize,
+            "--seconds" => a.seconds = fnum(val()?)?,
+            "--rate" => a.rate = fnum(val()?)?,
+            "--max-errors" => a.max_errors = fnum(val()?)?,
+            "--features" => a.features = val()?,
             _ if a.command.is_none() => a.command = Some(s),
             _ => a.rest.push(s),
         }
@@ -307,6 +329,49 @@ async fn loopback(a: &Args) -> Result<ExitCode, String> {
     })
 }
 
+/// The load test against one server URI: a LOAD or SKIP line per phase; exit
+/// 0 when every phase passes.
+async fn load(a: Args) -> Result<ExitCode, String> {
+    let Some(uri) = a.uri.clone() else {
+        return Ok(usage("load needs --uri"));
+    };
+    let t = transports::by_scheme(&uri)?;
+    if let Some(why) = skip_reason(&t, a.pki.as_ref()) {
+        println!("SKIP {}: {why}", t.id);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut features = vec![];
+    for f in a
+        .features
+        .split(',')
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+    {
+        if !load::FEATURES.contains(&f) {
+            return Ok(usage(&format!(
+                "unknown feature '{f}' {:?}",
+                load::FEATURES
+            )));
+        }
+        features.push(f.to_string());
+    }
+    let l = load::Load {
+        uri,
+        pki: a.pki,
+        timeout: a.timeout,
+        clients: a.clients,
+        seconds: a.seconds,
+        rate: a.rate,
+        max_errors: a.max_errors / 100.0,
+        features,
+    };
+    Ok(if l.run(&t).await {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -338,6 +403,7 @@ async fn main() -> ExitCode {
         Some("client") => client(&a).await,
         Some("scenario") => scenario(&a).await,
         Some("loopback") => loopback(&a).await,
+        Some("load") => load(a).await,
         Some(other) => return usage(&format!("unknown command '{other}'")),
         None => return usage("no command"),
     };

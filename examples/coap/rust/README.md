@@ -141,6 +141,30 @@ The coap-lite server does what a library would, and takes every phase
   A request it can't decrypt gets 4.00. Observe notifications aren't
   protected, since the load test doesn't observe over OSCORE.
 
+## The client's side: `load`
+
+`coap-device load --uri URI` is the contract's load test, in
+[`src/load.rs`](src/load.rs). It runs the mix (confirmable), `/non`,
+`/observe` and `/block`, with the same output and checks as the other apps'
+load tests. `dedup`, `multicast` and `oscore` aren't in it yet.
+
+- Each client is a tokio task with its own coap-rs client, so its own socket
+  and DTLS session. They all start when every one has done an untimed GET.
+- coap-rs has UDP and DTLS only, so TCP and TLS are SKIP.
+- `/non` builds its requests with `confirmable(false)`.
+- `/observe` registers with coap-rs's `observe_with` and counts each
+  notification; each must decode as a pack. Every observer must see at least
+  two notifications: the registration's response and one change.
+- **Block1 is the client's own, not coap-rs's**, in 512-byte blocks
+  ([`src/client.rs`](src/client.rs)):
+  - coap-rs fails a transfer whose server asks for smaller blocks
+    ("negotiating block size is currently unsupported"), and Californium and
+    libcoap both ask for 512.
+  - coap-rs wants Block1 in the final response, and libcoap 4.3.5b leaves it
+    out (as [`../python/README.md`](../python/README.md) notes too).
+
+  Block2 downloads are still coap-rs's.
+
 ## On another machine
 
 `../run.sh` copies the binary built here to a remote host of the same OS and
