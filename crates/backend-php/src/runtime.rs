@@ -320,6 +320,38 @@ final class R
         return self::$offsets !== null && isset(self::$offsets[$item]) ? self::$offsets[$item] : null;
     }
 
+    /**
+     * The order a map's other entries were decoded in, when it has several
+     * members with computed keys (dgtlrift/cddlc#136): [member, index] for
+     * each. Beside the value, not in it, so comparing values leaves it out.
+     */
+    private static ?\WeakMap $wireOrder = null;
+
+    /**
+     * Records the order a value's other entries were decoded in.
+     *
+     * @template T of object
+     * @param T $v
+     * @param list<array{0: string, 1: int}> $order
+     * @return T
+     */
+    public static function withWireOrder(object $v, array $order): object
+    {
+        self::$wireOrder ??= new \WeakMap();
+        self::$wireOrder[$v] = $order;
+        return $v;
+    }
+
+    /**
+     * The order a value's other entries were decoded in; none if it wasn't decoded.
+     *
+     * @return list<array{0: string, 1: int}>
+     */
+    public static function wireOrder(object $v): array
+    {
+        return self::$wireOrder !== null && isset(self::$wireOrder[$v]) ? self::$wireOrder[$v] : [];
+    }
+
     /** The tag each decoded tag's content came out of. */
     private static ?\WeakMap $tagOf = null;
 
