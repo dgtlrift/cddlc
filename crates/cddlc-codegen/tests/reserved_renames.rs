@@ -40,3 +40,14 @@ fn a_taken_new_name_gets_a_suffix() {
         Some("fs-result-type")
     );
 }
+
+#[test]
+fn c_renames_sig() {
+    // RFC 9165-9682's `sig` would be `sig_t`, which `<signal.h>` has on BSD,
+    // macOS and glibc.
+    let m = module("file = { s: sig }\nsig = bstr");
+    assert_eq!(
+        c_reserved_renames(&m).get("sig").map(|s| s.as_str()),
+        Some("fs-sig")
+    );
+}
