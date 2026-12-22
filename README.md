@@ -864,6 +864,9 @@ and the test fails when one starts working, so the list stays current.
   out.
   In Swift, `others` returns them as a nested `Other` enum (`.extra3(key, value)`); the
   order is kept in `otherOrder`, a `CddlWireOrder` that takes no part in `==` or hashing.
+  In Lua, `M.<Type>.others(v)` returns them as `{ member, key, value }`; the order
+  (`M.<Type>.other_order(v)`) is kept beside the value in a weak table, not in it, so
+  comparisons leave it out (and a copy doesn't carry it).
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
