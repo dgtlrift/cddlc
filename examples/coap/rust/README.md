@@ -130,6 +130,10 @@ The coap-lite server does what a library would, and takes every phase
   - A response larger than a block, or one to a request with Block2, goes out
     a block at a time: 1024 bytes unless the client asks for a size, and
     smaller blocks part-way through (late negotiation) are fine.
+  - A GET's later blocks come from the response its first block was cut
+    from, kept by peer and path until the last block goes. The load test
+    found that a POST part-way through a transfer otherwise gave a client
+    pieces of two packs, which don't decode.
 - **Multicast.** `--mcast GROUP:PORT --mcast-if IFACE` opens a socket2 socket
   on `0.0.0.0:PORT` that joins the group on the interface.
 - **OSCORE (RFC 8613).** coap-rs has none, so [`src/oscore.rs`](src/oscore.rs)
