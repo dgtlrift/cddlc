@@ -17,7 +17,7 @@ static const char USAGE[] =
     "  coap-device scenario   --uri URI [--pki DIR] [--node NAME]\n"
     "  coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]\n"
     "  coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R]\n"
-    "                         [--max-errors PCT] [--features LIST]\n"
+    "                         [--max-errors PCT] [--features LIST] [--mcast GROUP:PORT --mcast-if IFACE]\n"
     "  coap-device transports\n"
     "  coap-device capabilities\n"
     "\n"
@@ -39,10 +39,10 @@ static const char CAPABILITIES[] =
     "client con yes\n"
     "client non yes\n"
     "client observe yes\n"
-    "client dedup no not in the C load test yet\n"
+    "client dedup yes\n"
     "client block yes\n"
-    "client multicast no not in the C load test yet\n"
-    "client oscore no not in the C load test yet\n";
+    "client multicast yes\n"
+    "client oscore yes\n";
 
 typedef struct {
     const char *command;
@@ -330,7 +330,8 @@ static int cmd_load(args_t *a) {
         return 0;
     }
     load_args_t l = {.uri = a->uri, .pki = &a->pki, .timeout_ms = a->timeout_ms, .clients = a->clients,
-                     .seconds = a->seconds, .rate = a->rate, .max_errors = a->max_errors / 100};
+                     .seconds = a->seconds, .rate = a->rate, .max_errors = a->max_errors / 100,
+                     .mcast = a->mcast, .mcast_if = a->mcast_if, .pki_dir = a->pki_dir};
     char buf[256];
     snprintf(buf, sizeof buf, "%s", a->features);
     for (char *save = NULL, *f = strtok_r(buf, ", ", &save); f; f = strtok_r(NULL, ", ", &save)) {

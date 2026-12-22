@@ -82,6 +82,14 @@ bool decode_config(const bytes_t *in, device_config_t *out, char *why, size_t si
     return decoded(coap_device_device_config_decode(&dec, out, &CALLBACKS, NULL), &dec, in, why, size);
 }
 
+bool decode_stats(const bytes_t *in, device_stats_t *out, char *why, size_t size) {
+    nanocbor_value_t dec;
+    memset(out, 0, sizeof *out);
+    nanocbor_decoder_init(&dec, in->data, in->len);
+    coap_device_decode_error_reset();
+    return decoded(coap_device_device_stats_decode(&dec, out, &CALLBACKS, NULL), &dec, in, why, size);
+}
+
 bool encode_pack(const senml_pack_t *in, bytes_t *out) {
     nanocbor_encoder_t enc;
     nanocbor_encoder_init(&enc, out->data, sizeof out->data);
