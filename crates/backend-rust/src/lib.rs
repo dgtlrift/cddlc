@@ -645,6 +645,9 @@ fn emit_header(w: &mut IndentWriter, module: &IrModule, opts: &CodegenOptions) {
     w.line("ValidationFailed,");
     w.dedent();
     w.line("}");
+    if module_has_several_rests(module) {
+        emit_wire_order_type(w);
+    }
     if !opts.is_json() {
         w.blank();
         for l in DECODE_ERRORS.lines() {
@@ -667,6 +670,32 @@ fn emit_header(w: &mut IndentWriter, module: &IrModule, opts: &CodegenOptions) {
     }
 }
 
+/// Whether a map in the module has several members with computed keys.
+fn module_has_several_rests(module: &IrModule) -> bool {
+    module
+        .types
+        .values()
+        .any(|t| matches!(t, TypeDef::Struct(s) if !s.more_rests.is_empty()))
+}
+
+/// The order a map's other entries were decoded in (dgtlrift/cddlc#136). It
+/// takes no part in comparisons, so a value built in code equals the same
+/// value decoded.
+fn emit_wire_order_type(w: &mut IndentWriter) {
+    w.blank();
+    w.line("/// The order a map's other entries were decoded in: which computed");
+    w.line("/// member each went to, and its key. It takes no part in comparisons,");
+    w.line("/// so a value built in code equals the same value decoded.");
+    w.line("#[derive(Debug, Clone, Default)]");
+    w.line("pub struct WireOrder<L>(pub L);");
+    w.blank();
+    w.line("impl<L> PartialEq for WireOrder<L> {");
+    w.line("    fn eq(&self, _: &Self) -> bool {");
+    w.line("        true");
+    w.line("    }");
+    w.line("}");
+}
+
 /// The module holding cddlc's runtime types (snake_case, so no rule's
 /// PascalCase type can take its name), and the types in it.
 const RUNTIME_MOD: &str = "cddlc_runtime";
@@ -683,29 +712,94 @@ const RUNTIME_TYPES: &[&str] = &["ErrorCode", "FieldError"];
 /// The Rust type of a map's other entries (`* tstr => V`, dgtlrift/cddlc#82):
 /// a `BTreeMap` from text, or with `--no-std` a `heapless::LinearMap`.
 fn rest_type(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> String {
-    let cap = capacity_value(
+    let (key, val) = rest_key_value(r, opts);
+    if opts.no_std {
+        format!(
+            "heapless::LinearMap<{key}, {val}, {}>",
+            rest_capacity(r, opts)
+        )
+    } else {
+        format!("std::collections::BTreeMap<{key}, {val}>")
+    }
+}
+
+/// How many entries a computed member holds with `--no-std`.
+fn rest_capacity(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> usize {
+    capacity_value(
         r.occurrence
             .capacity()
             .unwrap_or(&Capacity::Bounded(opts.max_array)),
         opts.max_array,
-    );
+    )
+}
+
+/// The Rust types of a computed member's keys and values.
+fn rest_key_value(r: &cddlc_ir::MapRest, opts: &CodegenOptions) -> (String, String) {
     if opts.no_std {
         let val = match &r.val_ty {
             TypeRef::Tagged(_, inner) => typeref_to_rust(inner, opts),
             other => typeref_to_rust(other, opts),
         };
-        let key = match &r.key_ty {
-            TypeRef::Primitive(Primitive::Tstr) => format!("heapless::String<{}>", opts.max_str),
-            other => typeref_to_rust(other, opts),
-        };
-        format!("heapless::LinearMap<{key}, {val}, {cap}>")
+        (rest_key_held(r, opts), val)
     } else {
-        format!(
-            "std::collections::BTreeMap<{}, {}>",
-            rest_key_rust(r, opts),
-            rest_value_heap(&r.val_ty, opts)
-        )
+        (rest_key_rust(r, opts), rest_value_heap(&r.val_ty, opts))
     }
+}
+
+/// The names a map with several computed members gets for walking its other
+/// entries in wire order (dgtlrift/cddlc#136): the enum of a member and its
+/// key, the enum of a member, its key and its value, and the field holding
+/// the order.
+struct WireOrderNames {
+    key: String,
+    entry: String,
+    field: String,
+}
+
+fn wire_order_names(s: &StructDef, module: &IrModule) -> WireOrderNames {
+    let base = to_pascal_case(&s.name);
+    let taken = |n: &str| module.types.keys().any(|t| to_pascal_case(t) == n);
+    let free = |n: String| {
+        if taken(&n) {
+            format!("Cddlc{n}")
+        } else {
+            n
+        }
+    };
+    let field = if s
+        .fields
+        .iter()
+        .any(|f| field_ident(&f.name) == "other_order")
+        || s.rest
+            .iter()
+            .chain(&s.more_rests)
+            .any(|r| field_ident(&r.name) == "other_order")
+    {
+        "cddlc_other_order".to_string()
+    } else {
+        "other_order".to_string()
+    };
+    WireOrderNames {
+        key: free(format!("{base}OtherKey")),
+        entry: free(format!("{base}Other")),
+        field,
+    }
+}
+
+/// The type of the field holding a map's other entries' wire order.
+fn wire_order_type(s: &StructDef, names: &WireOrderNames, opts: &CodegenOptions) -> String {
+    let list = if opts.no_std {
+        let cap = s
+            .rest
+            .iter()
+            .chain(&s.more_rests)
+            .map(|r| rest_capacity(r, opts))
+            .sum::<usize>();
+        format!("heapless::Vec<{}, {cap}>", names.key)
+    } else {
+        format!("Vec<{}>", names.key)
+    };
+    format!("{RUNTIME_MOD}::WireOrder<{list}>")
 }
 
 /// The Rust type of a map's other entries' keys: `String`, or an integer or
@@ -739,6 +833,7 @@ fn emit_routed_entry(
     module: &IrModule,
     opts: &CodegenOptions,
 ) {
+    let names = wire_order_names(s, module);
     w.line("_ => {");
     w.indent();
     w.line("let mut routed = false;");
@@ -772,14 +867,21 @@ fn emit_routed_entry(
         ));
         w.line("if let Ok(k) = k {");
         w.indent();
+        // A key seen before replaces the entry, keeping its place.
+        let var = format!("{}::{}", names.key, to_pascal_case(&r.name));
+        w.line("let held = k.clone();");
         if opts.no_std {
             w.line(&format!(
                 "let _cddlc_pv = d.position(); let val = {};",
                 decode_expr_for_in_module(&r.val_ty, opts, Some(module))
             ));
-            w.line(&format!("{local}.insert(k, val).map_err(|_| DecodeError::message(\"map larger than its capacity\"))?;"));
+            w.line(&format!("if {local}.insert(k, val).map_err(|_| DecodeError::message(\"map larger than its capacity\"))?.is_none() {{"));
+            w.line(&format!("    cddlc_order.push({var}(held)).map_err(|_| DecodeError::message(\"map larger than its capacity\"))?;"));
+            w.line("}");
         } else {
-            w.line(&format!("{local}.insert(k, d.decode()?);"));
+            w.line(&format!(
+                "if {local}.insert(k, d.decode()?).is_none() {{ cddlc_order.push({var}(held)); }}"
+            ));
         }
         w.line("routed = true;");
         w.dedent();
@@ -978,6 +1080,15 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
             rest_type(r, opts)
         ));
     }
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(s, module));
+    if let Some(names) = &wire {
+        w.line("/// The order the other entries were decoded in; see `others`.");
+        w.line(&format!(
+            "pub {}: {},",
+            names.field,
+            wire_order_type(s, names, opts)
+        ));
+    }
     w.dedent();
     w.line("}");
 
@@ -1000,6 +1111,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
         for r in s.rest.iter().chain(&s.more_rests) {
             w.line(&format!("{}: Default::default(),", field_ident(&r.name)));
         }
+        if let Some(names) = &wire {
+            w.line(&format!("{}: Default::default(),", names.field));
+        }
         w.dedent();
         w.line("}");
         w.dedent();
@@ -1012,6 +1126,87 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
     emit_struct_encode(w, s, opts, module);
     w.blank();
     emit_struct_decode(w, s, opts, module);
+    if let Some(names) = &wire {
+        w.blank();
+        emit_wire_order(w, s, names, opts);
+    }
+}
+
+/// A map with several computed members' walk over its other entries in wire
+/// order, with the member each went to (dgtlrift/cddlc#136).
+fn emit_wire_order(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    names: &WireOrderNames,
+    opts: &CodegenOptions,
+) {
+    let type_name = to_pascal_case(&s.name);
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    let (key, entry) = (&names.key, &names.entry);
+    w.line(&format!(
+        "/// A computed member of `{type_name}` and the key of an entry it took."
+    ));
+    w.line("#[derive(Debug, Clone, PartialEq)]");
+    w.line(&format!("pub enum {key} {{"));
+    w.indent();
+    for r in &rests {
+        w.line(&format!(
+            "{}({}),",
+            to_pascal_case(&r.name),
+            rest_key_value(r, opts).0
+        ));
+    }
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line(&format!(
+        "/// An other entry of `{type_name}`: the computed member it went to, its key and its value."
+    ));
+    w.line("#[derive(Debug, Clone, Copy)]");
+    w.line(&format!("pub enum {entry}<'a> {{"));
+    w.indent();
+    for r in &rests {
+        let (k, v) = rest_key_value(r, opts);
+        w.line(&format!("{}(&'a {k}, &'a {v}),", to_pascal_case(&r.name)));
+    }
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line(&format!("impl {type_name} {{"));
+    w.indent();
+    w.line("/// The other entries in the order they were decoded, with the computed");
+    w.line("/// member each went to; then those added since, each member's in turn.");
+    w.line(&format!(
+        "pub fn others(&self) -> impl Iterator<Item = {entry}<'_>> + '_ {{"
+    ));
+    w.indent();
+    w.line(&format!("let order = &self.{}.0;", names.field));
+    w.line("let listed = order.iter().filter_map(move |o| match o {");
+    w.indent();
+    for r in &rests {
+        let (var, field) = (to_pascal_case(&r.name), field_ident(&r.name));
+        let find = if opts.no_std {
+            format!("self.{field}.iter().find(|(x, _)| *x == k)")
+        } else {
+            format!("self.{field}.get_key_value(k)")
+        };
+        w.line(&format!(
+            "{key}::{var}(k) => {find}.map(|(k, v)| {entry}::{var}(k, v)),"
+        ));
+    }
+    w.dedent();
+    w.line("});");
+    w.line("listed");
+    w.indent();
+    for r in &rests {
+        let (var, field) = (to_pascal_case(&r.name), field_ident(&r.name));
+        w.line(&format!(".chain(self.{field}.iter().filter(move |(k, _)| !order.iter().any(|o| matches!(o, {key}::{var}(x) if x == *k))).map(|(k, v)| {entry}::{var}(k, v)))"));
+    }
+    w.dedent();
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
 }
 
 fn emit_struct_encode(
@@ -1747,6 +1942,13 @@ fn emit_struct_decode(
             rest_type(r, opts).split('<').next().unwrap_or_default()
         ));
     }
+    if !s.more_rests.is_empty() {
+        w.line(if opts.no_std {
+            "let mut cddlc_order = heapless::Vec::new();"
+        } else {
+            "let mut cddlc_order = Vec::new();"
+        });
+    }
     w.blank();
 
     // Decode map entries
@@ -1934,6 +2136,12 @@ fn emit_struct_decode(
     }
     for (j, r) in s.more_rests.iter().enumerate() {
         w.line(&format!("{}: rest_{},", field_ident(&r.name), j + 2));
+    }
+    if !s.more_rests.is_empty() {
+        w.line(&format!(
+            "{}: {RUNTIME_MOD}::WireOrder(cddlc_order),",
+            wire_order_names(s, module).field
+        ));
     }
     w.dedent();
     w.line("})");
@@ -3643,6 +3851,12 @@ fn emit_struct_roundtrip(
         };
         w.line(&format!("{}: {val},", field_ident(&r.name)));
     }
+    if !s.more_rests.is_empty() {
+        w.line(&format!(
+            "{}: Default::default(),",
+            wire_order_names(s, module).field
+        ));
+    }
     w.dedent();
     w.line("};");
     w.line("let mut buf = Vec::new();");
@@ -3652,6 +3866,17 @@ fn emit_struct_roundtrip(
         type_name
     ));
     w.line("assert_eq!(original, decoded);");
+    // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
+    if !s.more_rests.is_empty() {
+        w.line(&format!(
+            "let walk = |m: &{type_name}| m.others().map(|o| format!(\"{{o:?}}\")).collect::<Vec<_>>();"
+        ));
+        w.line("assert_eq!(walk(&original), walk(&decoded));");
+        w.line(&format!(
+            "assert_eq!(decoded.{}.0.len(), walk(&decoded).len());",
+            wire_order_names(s, module).field
+        ));
+    }
     w.dedent();
     w.line("}");
 }
