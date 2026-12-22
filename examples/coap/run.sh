@@ -124,6 +124,7 @@ can_load_java() { :; }
 can_load_go() { :; }
 can_load_python() { :; }
 can_load_rust() { :; }
+can_load_c() { :; }
 stage_java() { cp "$here/java/target/coap-device.jar" "$1/"; }
 remote_needs_java() { echo "command -v java >/dev/null || echo 'java (17 or later)'"; }
 remote_java() { echo "java -jar coap-device.jar"; }
