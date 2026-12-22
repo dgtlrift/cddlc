@@ -252,6 +252,10 @@ stop_server() { # id
     if [[ -n "$pid" ]]; then
         for ((i = 0; i < 100; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
         kill "$pid" 2>/dev/null
+        # A server can ignore SIGTERM (a JVM out of heap won't finish its
+        # shutdown), so don't wait on it forever.
+        for ((i = 0; i < 50; i++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -9 "$pid" 2>/dev/null
         wait "$pid" 2>/dev/null
     fi
     rm -f "$out/$id.stdin"
