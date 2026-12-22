@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/signal"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	model "coap-device-cbor"
@@ -95,6 +98,8 @@ type loadTest struct {
 	mcast, mcastIf string
 	// oscore: DIR/oscore.conf, or nil.
 	osc *oscoreConf
+	// emit prints a phase's line when it's done.
+	emit func(loadResult)
 }
 
 func skipPhase(label, why string) loadResult {
@@ -114,16 +119,24 @@ func (l *loadTest) run(t Transport, maxErrorRate float64) []loadResult {
 		}
 	}
 	// The mix, confirmable: the baseline every server gets.
-	out := []loadResult{l.mix(t.ID, mixOps, dial(false), false, maxErrorRate)}
+	// Each phase's line goes out as soon as it's done (emit), so a phase
+	// that hangs shows which one it was.
+	add := func(out []loadResult, r loadResult) []loadResult {
+		if l.emit != nil {
+			l.emit(r)
+		}
+		return append(out, r)
+	}
+	out := add(nil, l.mix(t.ID, mixOps, dial(false), false, maxErrorRate))
 	if l.features["non"] {
 		if datagram {
-			out = append(out, l.mix(t.ID+"/non", mixOps, dial(true), false, maxErrorRate))
+			out = add(out, l.mix(t.ID+"/non", mixOps, dial(true), false, maxErrorRate))
 		} else {
-			out = append(out, skipPhase(t.ID+"/non", "TCP has no message types (RFC 8323)"))
+			out = add(out, skipPhase(t.ID+"/non", "TCP has no message types (RFC 8323)"))
 		}
 	}
 	if l.features["observe"] {
-		out = append(out, l.mix(t.ID+"/observe", mixOps, dial(false), true, maxErrorRate))
+		out = add(out, l.mix(t.ID+"/observe", mixOps, dial(false), true, maxErrorRate))
 	}
 	if l.features["block"] {
 		// The large pack first, so a GET before any client's POST gets it.
@@ -131,35 +144,35 @@ func (l *loadTest) run(t Transport, maxErrorRate float64) []loadResult {
 			_, _ = c.Post("/3303/0", l.large, senmlCBOR)
 			c.Close()
 		}
-		out = append(out, l.mix(t.ID+"/block", blockOps, dial(false), false, maxErrorRate))
+		out = add(out, l.mix(t.ID+"/block", blockOps, dial(false), false, maxErrorRate))
 	}
 	if l.features["dedup"] {
 		if t.ID == "udp" {
-			out = append(out, l.dedup(t.ID+"/dedup"))
+			out = add(out, l.dedup(t.ID+"/dedup"))
 		} else {
-			out = append(out, skipPhase(t.ID+"/dedup", "the load test sends duplicates over UDP only"))
+			out = add(out, skipPhase(t.ID+"/dedup", "the load test sends duplicates over UDP only"))
 		}
 	}
 	if l.features["multicast"] {
 		switch {
 		case t.ID != "udp":
-			out = append(out, skipPhase(t.ID+"/multicast", "multicast is UDP only"))
+			out = add(out, skipPhase(t.ID+"/multicast", "multicast is UDP only"))
 		case l.mcast == "":
-			out = append(out, skipPhase(t.ID+"/multicast", "no multicast group (--mcast GROUP:PORT --mcast-if IFACE)"))
+			out = add(out, skipPhase(t.ID+"/multicast", "no multicast group (--mcast GROUP:PORT --mcast-if IFACE)"))
 		default:
-			out = append(out, l.multicast(t.ID+"/multicast", maxErrorRate))
+			out = add(out, l.multicast(t.ID+"/multicast", maxErrorRate))
 		}
 	}
 	if l.features["oscore"] {
 		switch {
 		case t.ID != "udp":
-			out = append(out, skipPhase(t.ID+"/oscore", "the load test uses OSCORE over UDP only"))
+			out = add(out, skipPhase(t.ID+"/oscore", "the load test uses OSCORE over UDP only"))
 		case l.osc == nil:
-			out = append(out, skipPhase(t.ID+"/oscore", "no oscore.conf in --pki DIR (pki/make-pki.sh DIR oscore)"))
+			out = add(out, skipPhase(t.ID+"/oscore", "no oscore.conf in --pki DIR (pki/make-pki.sh DIR oscore)"))
 		case l.clients > l.osc.clients:
-			out = append(out, skipPhase(t.ID+"/oscore", fmt.Sprintf("more clients than oscore.conf's %d", l.osc.clients)))
+			out = add(out, skipPhase(t.ID+"/oscore", fmt.Sprintf("more clients than oscore.conf's %d", l.osc.clients)))
 		default:
-			out = append(out, l.oscorePhase(t.ID+"/oscore", maxErrorRate))
+			out = add(out, l.oscorePhase(t.ID+"/oscore", maxErrorRate))
 		}
 	}
 	return out
@@ -456,7 +469,7 @@ func load(a *args) int {
 		return fail("oscore.conf: " + err.Error())
 	}
 	ok := true
-	for _, r := range l.run(t, a.maxErrors/100) {
+	l.emit = func(r loadResult) {
 		line := r.line
 		if strings.HasPrefix(line, "LOAD ") {
 			line += map[bool]string{true: " result=PASS", false: " result=FAIL"}[r.pass]
@@ -465,6 +478,18 @@ func load(a *args) int {
 		_ = os.Stdout.Sync()
 		ok = ok && r.pass
 	}
+	// A run that hangs is stopped (run.sh's timeout sends SIGTERM): say where
+	// every goroutine was, so the log shows what it was waiting on.
+	stacks := make(chan os.Signal, 1)
+	signal.Notify(stacks, syscall.SIGTERM)
+	go func() {
+		<-stacks
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		fmt.Fprintf(os.Stderr, "load: stopped (SIGTERM); goroutines:\n%s\n", buf[:n])
+		os.Exit(1)
+	}()
+	l.run(t, a.maxErrors/100)
 	if ok {
 		return 0
 	}

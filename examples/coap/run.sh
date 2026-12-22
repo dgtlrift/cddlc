@@ -76,6 +76,7 @@ out=""
 build=1
 langs=()
 load_args=()
+load_seconds=10   # each load test's default, per phase
 s3_args=()
 mcast_if="${CDDLC_COAP_MCAST_IF:-}"
 while [[ $# -gt 0 ]]; do
@@ -85,7 +86,7 @@ while [[ $# -gt 0 ]]; do
         -o) out="$2"; shift 2 ;;
         --no-build) build=0; shift ;;
         --load-clients) load_args+=(--clients "$2"); s3_args+=(--clients "$2"); shift 2 ;;
-        --load-seconds) load_args+=(--seconds "$2"); s3_args+=(--seconds "$2"); shift 2 ;;
+        --load-seconds) load_args+=(--seconds "$2"); s3_args+=(--seconds "$2"); load_seconds="$2"; shift 2 ;;
         --load-rate) load_args+=(--rate "$2"); shift 2 ;;
         --max-errors) load_args+=(--max-errors "$2"); s3_args+=(--max-errors "$2"); shift 2 ;;
         --mcast-if) mcast_if="$2"; shift 2 ;;
@@ -351,7 +352,9 @@ load_against() { # scenario server-label server-log server-lang client-label cli
     while read -r _ uri; do
         t="$(transport_of "$uri")"
         log="$out/logs/load-$sv-$cl-$t.log"
-        timeout 1800 "$@" load --uri "$uri" --features "$(IFS=,; echo "${features[*]}")" "${mc[@]}" "${load_args[@]}" >"$log" 2>&1
+        # Long enough for every phase and its setup; a hung load test is
+        # stopped (SIGTERM) rather than holding the run up.
+        timeout "$(awk -v s="$load_seconds" 'BEGIN { print int(300 + 20 * s) }')" "$@" load --uri "$uri" --features "$(IFS=,; echo "${features[*]}")" "${mc[@]}" "${load_args[@]}" >"$log" 2>&1
         if ! grep -qE '^(LOAD|SKIP) ' "$log"; then
             row "$scenario" "$sv" "$cl" "$t" FAIL "no result (see $log)"
             continue
