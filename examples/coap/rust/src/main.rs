@@ -3,6 +3,7 @@
 
 mod client;
 mod load;
+mod load_phases;
 mod model;
 mod oscore;
 mod scenario;
@@ -49,10 +50,10 @@ server oscore yes
 client con yes
 client non yes
 client observe yes
-client dedup no not in the Rust load test yet
+client dedup yes
 client block yes
-client multicast no not in the Rust load test yet
-client oscore no not in the Rust load test yet
+client multicast yes
+client oscore yes
 ";
 
 /// The options every command takes, before or after the command.
@@ -364,6 +365,9 @@ async fn load(a: Args) -> Result<ExitCode, String> {
         rate: a.rate,
         max_errors: a.max_errors / 100.0,
         features,
+        mcast: a.mcast.clone(),
+        mcast_if: a.mcast_if.clone(),
+        osc: oscore::Conf::read(a.pki_dir.as_deref())?,
     };
     Ok(if l.run(&t).await {
         ExitCode::SUCCESS
