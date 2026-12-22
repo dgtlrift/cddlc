@@ -138,10 +138,10 @@ server oscore yes
 client con yes
 client non yes
 client observe yes
-client dedup no the Python load test doesn't send duplicates yet
+client dedup yes
 client block yes
-client multicast no the Python load test doesn't do multicast yet
-client oscore no the Python load test doesn't do OSCORE yet
+client multicast yes
+client oscore yes
 """
 
 
@@ -282,7 +282,18 @@ async def load_test(a: Args) -> int:
     if unknown:
         return usage(f"unknown feature '{sorted(unknown)[0]}' {load.FEATURES}")
     ok = True
-    test = load.LoadTest(a.uri, a.pki, a.clients, a.seconds, a.rate, a.timeout, features)
+    test = load.LoadTest(
+        a.uri,
+        a.pki,
+        a.clients,
+        a.seconds,
+        a.rate,
+        a.timeout,
+        features,
+        mcast=a.mcast,
+        mcast_if=a.mcast_if,
+        osc=oscore_ctx.read_conf(a.pki_dir),
+    )
     for r in await test.run(t, a.max_errors / 100):
         line = r.line
         if line.startswith("LOAD "):

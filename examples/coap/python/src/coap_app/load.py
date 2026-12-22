@@ -12,7 +12,7 @@ when it doesn't apply:
 
 A phase runs when its feature is asked for (``--features``): run.sh asks for
 those both this client and the server under test have. ``dedup``,
-``multicast`` and ``oscore`` aren't here yet (``capabilities`` says so).
+``multicast`` and ``oscore`` are in ``load_phases.py``.
 
 Each client is an asyncio task with its own aiocoap context, so its own DTLS
 or TLS session; they share one event loop, as an aiocoap application would.
@@ -29,7 +29,7 @@ from typing import Awaitable, Callable, Optional
 import coap_device as model
 from aiocoap import Code, Message
 
-from . import senml
+from . import load_phases, oscore_ctx, senml
 from .client import DeviceClient, Reply
 from .server import CBOR, SENML_CBOR
 from .transports import Pki, Transport
@@ -95,6 +95,9 @@ class LoadTest:
         rate: float,
         timeout: float,
         features: set[str],
+        mcast: Optional[str] = None,
+        mcast_if: Optional[str] = None,
+        osc: Optional[oscore_ctx.Conf] = None,
     ) -> None:
         self.uri = uri
         self.pki = pki
@@ -103,6 +106,11 @@ class LoadTest:
         self.rate = rate
         self.timeout = timeout
         self.features = features
+        # multicast: GROUP:PORT and the interface (--mcast, --mcast-if).
+        self.mcast = mcast
+        self.mcast_if = mcast_if
+        # oscore: DIR/oscore.conf.
+        self.osc = osc
         self.config = senml.fixture("config-update")
         self.readings = senml.fixture("readings")
         self.large = senml.fixture("readings-large")
@@ -132,14 +140,45 @@ class LoadTest:
             else:
                 why = f"the large pack's first POST: expected 2.04, got {r.code}"
                 out.append(Result(f'LOAD {t.id}/block first_error="{why}"', False))
-        for f in ("dedup", "multicast", "oscore"):
-            if f in self.features:
-                out.append(skip(f"{t.id}/{f}", f"the Python load test doesn't do {f} yet"))
+        if "dedup" in self.features:
+            out.append(
+                await load_phases.dedup(self, t.id + "/dedup")
+                if t.id == "udp"
+                else skip(t.id + "/dedup", "the load test sends duplicates over UDP only")
+            )
+        if "multicast" in self.features:
+            if t.id != "udp":
+                out.append(skip(t.id + "/multicast", "multicast is UDP only"))
+            elif not self.mcast:
+                out.append(
+                    skip(t.id + "/multicast", "no multicast group (--mcast GROUP:PORT --mcast-if IFACE)")
+                )
+            else:
+                out.append(await load_phases.multicast(self, t.id + "/multicast", max_error_rate))
+        if "oscore" in self.features:
+            if t.id != "udp":
+                out.append(skip(t.id + "/oscore", "the load test uses OSCORE over UDP only"))
+            elif self.osc is None:
+                out.append(
+                    skip(t.id + "/oscore", "no oscore.conf in --pki DIR (pki/make-pki.sh DIR oscore)")
+                )
+            elif self.clients > self.osc.clients:
+                out.append(skip(t.id + "/oscore", f"more clients than oscore.conf's {self.osc.clients}"))
+            else:
+                out.append(await load_phases.oscore(self, t.id + "/oscore", max_error_rate))
         return out
 
     async def mix(
-        self, label: str, ops: list[str], non: bool, observe: bool, max_error_rate: float
+        self,
+        label: str,
+        ops: list[str],
+        non: bool,
+        observe: bool,
+        max_error_rate: float,
+        make: Optional[Callable[[int], DeviceClient]] = None,
     ) -> Result:
+        """The clients, each sending ops in turn; ``make(i)`` builds client
+        ``i`` (``self.client(non)`` without it)."""
         tallies = [Tally() for _ in range(self.clients)]
         setup_errors: list[str] = []
         ready = asyncio.Barrier(self.clients + 1)
@@ -150,9 +189,13 @@ class LoadTest:
             t = tallies[i]
             arrived = False
             try:
-                async with self.client(non) as c:
-                    # Connect (and handshake) before the clock starts: a GET, untimed.
+                async with (make(i) if make else self.client(non)) as c:
+                    # Connect (and handshake) before the clock starts: a GET,
+                    # untimed, and confirmable whatever the phase, so a lost
+                    # datagram is sent again.
+                    c.non = False
                     await c.get("/config", CBOR)
+                    c.non = non
                     observation = None
                     if observe:
                         observation = self.observe(c, t)

@@ -133,8 +133,20 @@ The server takes every phase of the contract's load test (`capabilities`):
   `pr.observation.register_callback`; each must decode as a pack.
 - DTLS is SKIP, as for the server: aiocoap's DTLS (tinydtls) has pre-shared
   keys only.
-- `/dedup`, `/multicast` and `/oscore` aren't in it yet; `capabilities` says
-  so, and run.sh shows them as SKIP.
+- `/dedup`, `/multicast` and `/oscore` are in
+  [`src/coap_app/load_phases.py`](src/coap_app/load_phases.py), over UDP:
+  - `/dedup` and `/multicast` build their datagrams with aiocoap's
+    `Message.encode()` and send them from a plain socket, in a thread.
+    aiocoap's own client gives every message a fresh Message ID and sends one
+    copy, so it can't send a duplicate. `/multicast` sets `IP_MULTICAST_IF`
+    to `--mcast-if`'s address, with TTL 1.
+  - `/oscore` gives client `i` an in-memory context (`oscore_ctx.Conf.client`):
+    Sender ID `i`, and the server's `server_id_base + i` as its Recipient ID.
+    It goes in the context's `client_credentials` for the URI, with the
+    `oscore` transport ahead of UDP. Sequence numbers start from the clock,
+    as the Java and Go apps' do, so a later app's load test isn't taken for a
+    replay. The wrong-key client gets a Sender ID no mix client uses: a
+    context made in the same second would start at the same number.
 - Over UDP and DTLS, uploads start at 512-byte blocks, not aiocoap's 1024
   (`request.remote.maximum_block_size_exp = 5`). Californium and libcoap ask
   for 512 in their 2.31 Continue, and libcoap 4.3.5b, after that
