@@ -183,6 +183,34 @@ static void set_timeout(int fd, double s) {
 
 /* ── dedup ────────────────────────────────────────────────────────────────── */
 
+/* The dedup phase's socket, on a random port from 20000 to 32767: outside the
+ * ephemeral ports (Linux 32768 to 60999, macOS from 49152), so no earlier
+ * client of this run can have just used it. A server keeps each exchange by
+ * address and Message ID for EXCHANGE_LIFETIME (247 s); a reused port whose
+ * Message IDs it has seen gets the old answers, and the POSTs aren't
+ * processed. */
+static int dedup_socket(int family) {
+    for (int i = 0; i < 50; i++) {
+        int fd = socket(family, SOCK_DGRAM, 0);
+        if (fd < 0) return -1;
+        uint16_t r;
+        random_bytes((uint8_t *)&r, sizeof r);
+        uint16_t port = (uint16_t)(20000 + r % 12768);
+        struct sockaddr_storage local = {0};
+        socklen_t len;
+        if (family == AF_INET6) {
+            struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&local;
+            a6->sin6_family = AF_INET6, a6->sin6_port = htons(port), len = sizeof *a6;
+        } else {
+            struct sockaddr_in *a4 = (struct sockaddr_in *)&local;
+            a4->sin_family = AF_INET, a4->sin_port = htons(port), len = sizeof *a4;
+        }
+        if (bind(fd, (struct sockaddr *)&local, len) == 0) return fd;
+        close(fd);
+    }
+    return -1;
+}
+
 /* Confirmable POSTs, each datagram sent twice, as a network that duplicates
  * would. The server must process each once (RFC 7252 §4.5) and answer both
  * copies (or the first, if the copy came while it was busy). */
@@ -194,7 +222,7 @@ bool dedup_phase(const load_args_t *a, const char *label, const bytes_t *reading
     socklen_t to_len;
     int fd = -1;
     if (!posts(a, &before, why, sizeof why) || !address(a->uri, &to, &to_len) ||
-        (fd = socket(to.ss_family, SOCK_DGRAM, 0)) < 0 || connect(fd, (struct sockaddr *)&to, to_len) != 0) {
+        (fd = dedup_socket(to.ss_family)) < 0 || connect(fd, (struct sockaddr *)&to, to_len) != 0) {
         if (!why[0]) snprintf(why, sizeof why, "can't reach %s: %s", a->uri, strerror(errno));
         quote(why);
         printf("LOAD %s first_error=\"%s\" result=FAIL\n", label, why);

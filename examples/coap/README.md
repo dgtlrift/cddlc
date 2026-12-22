@@ -228,6 +228,22 @@ Running different stacks against each other shows where they differ:
   part in the `oscore` phase.
 - **A request that doesn't decrypt.** Californium and aiocoap answer 4.00 or
   4.01; go-coap doesn't answer at all. Both are allowed (RFC 8613 §8.2).
+- **Load clients reuse what servers remember.** Once every app had a load
+  client, they ran one after another against the same server, and a server
+  remembers more than one client's run:
+  - **OSCORE sequence numbers.** Each client starts from the clock (see
+    `oscore` below). Two clients that started at 0 got "4.01 Replay
+    detected".
+  - **Tokens.** Californium finds a response's OSCORE context by token.
+    coap-rs sent no token, and libcoap 4.3.5b counts from 1 in every
+    session, so concurrent clients' tokens matched, and their responses
+    went to each other. The Rust and C clients now make their own.
+  - **Ports and Message IDs.** A server keeps each exchange by address and
+    Message ID for EXCHANGE_LIFETIME (247 s). A `dedup` socket that the OS
+    gave a port an earlier client had just used got that client's cached
+    answers, 2.05s for its POSTs, and none were processed. The `dedup`
+    socket now binds a random port from 20000 to 32767, outside the
+    ephemeral ports.
 - **libcoap 4.3.5b processes duplicates.** A CON request sent twice runs the
   handler twice in 4.3.5b (`2.01`, then `2.04`, for one PUT), against RFC 7252
   §4.5's "process ... only once". It's fixed on develop (obgm/libcoap#1993,

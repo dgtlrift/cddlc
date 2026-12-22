@@ -86,7 +86,7 @@ func (l *loadTest) dedup(label string) loadResult {
 	if err != nil {
 		return loadResult{line: fmt.Sprintf(`LOAD %s first_error="%s"`, label, quote(err.Error()))}
 	}
-	conn, err := net.Dial("udp", u.Host)
+	conn, err := dedupConn(u.Host)
 	if err != nil {
 		return loadResult{line: fmt.Sprintf(`LOAD %s first_error="%s"`, label, quote(err.Error()))}
 	}
@@ -162,6 +162,32 @@ func (l *loadTest) dedup(label string) loadResult {
 		line += ` first_error="` + quote(firstError) + `"`
 	}
 	return loadResult{line: line, pass: errors == 0 && err == nil}
+}
+
+// dedupConn is the dedup phase's socket, on a random port from 20000 to
+// 32767: outside the ephemeral ports (Linux 32768 to 60999, macOS from
+// 49152), so no earlier client of this run can have just used it. A server
+// keeps each exchange by address and Message ID for EXCHANGE_LIFETIME
+// (247 s); a reused port whose Message IDs it has seen gets the old answers,
+// and the POSTs aren't processed.
+func dedupConn(host string) (net.Conn, error) {
+	to, err := net.ResolveUDPAddr("udp", host)
+	if err != nil {
+		return nil, err
+	}
+	for range 50 {
+		var b [2]byte
+		_, _ = rand.Read(b[:])
+		local := &net.UDPAddr{Port: 20000 + (int(b[0])<<8|int(b[1]))%12768}
+		conn, err := net.DialUDP("udp", local, to)
+		if err == nil {
+			return conn, nil
+		}
+		if !strings.Contains(err.Error(), "address already in use") {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("no free port from 20000 to 32767")
 }
 
 func abs(n int) int {

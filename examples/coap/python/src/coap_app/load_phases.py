@@ -39,6 +39,23 @@ async def posts(test: "LoadTest") -> int:
     return model.DeviceStats.decode(r.payload).posts
 
 
+def dedup_socket() -> socket.socket:
+    """The dedup phase's socket, on a random port from 20000 to 32767: outside
+    the ephemeral ports (Linux 32768 to 60999, macOS from 49152), so no earlier
+    client of this run can have just used it. A server keeps each exchange by
+    address and Message ID for EXCHANGE_LIFETIME (247 s); a reused port whose
+    Message IDs it has seen gets the old answers, and the POSTs aren't
+    processed."""
+    for _ in range(50):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind(("0.0.0.0", 20000 + int.from_bytes(os.urandom(2), "big") % 12768))
+            return sock
+        except OSError:
+            sock.close()
+    raise OSError("no free port from 20000 to 32767")
+
+
 def _dedup_pairs(test: "LoadTest", pairs: int) -> tuple[int, int, int, Optional[str]]:
     """Each confirmable POST's datagram twice; (answered, both, identical, why)."""
     u = urlsplit(test.uri)
@@ -47,7 +64,7 @@ def _dedup_pairs(test: "LoadTest", pairs: int) -> tuple[int, int, int, Optional[
     first_error: Optional[str] = None
     wait = min(test.timeout, 2.0)
     mid = int.from_bytes(os.urandom(2), "big")
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    with dedup_socket() as sock:
         for _ in range(pairs):
             mid = (mid + 1) & 0xFFFF
             m = Message(mtype=CON, mid=mid, token=os.urandom(4), code=POST, payload=test.readings)

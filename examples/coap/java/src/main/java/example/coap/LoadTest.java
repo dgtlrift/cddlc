@@ -372,7 +372,7 @@ public final class LoadTest {
         String firstError = null;
         UdpDataParser parser = new UdpDataParser();
         long t0 = System.nanoTime();
-        try (DatagramSocket sock = new DatagramSocket()) {
+        try (DatagramSocket sock = dedupSocket()) {
             sock.setSoTimeout((int) Math.min(timeoutMillis, 2000));
             int mid = ThreadLocalRandom.current().nextInt(0x10000);
             for (int i = 0; i < pairs; i++) {
@@ -423,6 +423,26 @@ public final class LoadTest {
                 label, pairs, processed, answered, both, identical, errors, elapsed);
         if (firstError != null) line += " first_error=\"" + firstError.replace('"', '\'') + "\"";
         return new Result(line, errors == 0);
+    }
+
+    /**
+     * The dedup phase's socket, on a random port from 20000 to 32767: outside
+     * the ephemeral ports (Linux 32768 to 60999, macOS from 49152), so no
+     * earlier client of this run can have just used it. A server keeps each
+     * exchange by address and Message ID for EXCHANGE_LIFETIME (247 s); a
+     * reused port whose Message IDs it has seen gets the old answers, and the
+     * POSTs aren't processed.
+     */
+    static DatagramSocket dedupSocket() throws java.net.SocketException {
+        java.net.SocketException last = null;
+        for (int i = 0; i < 50; i++) {
+            try {
+                return new DatagramSocket(20000 + ThreadLocalRandom.current().nextInt(12768));
+            } catch (java.net.BindException e) {
+                last = e;
+            }
+        }
+        throw last;
     }
 
     // ── Multicast: GETs to a group, at a fixed rate ──────────────────────────
