@@ -85,6 +85,10 @@ pub struct Device {
     recent_order: VecDeque<(Instant, (SocketAddr, u16))>,
     /// Block1 uploads in progress, by peer and path (RFC 7959 §2.5).
     uploads: HashMap<(SocketAddr, String), Vec<u8>>,
+    /// Block2 downloads of a GET in progress, by peer and path: the whole
+    /// response, so every block comes from the same representation even
+    /// when a POST changes the resource part-way through (RFC 7959 §2.4).
+    downloads: HashMap<(SocketAddr, String), (Instant, Packet)>,
     /// OSCORE contexts, when the server has oscore.conf.
     oscore: Option<Oscore>,
 }
@@ -164,6 +168,7 @@ impl Device {
             recent: HashMap::new(),
             recent_order: VecDeque::new(),
             uploads: HashMap::new(),
+            downloads: HashMap::new(),
             oscore: None,
         }
     }
@@ -269,14 +274,32 @@ impl Device {
             whole.clear_option(CoapOption::Block1);
             full = Some(whole);
         }
-        let (resp, notes) = self.handle(full.as_ref().unwrap_or(req), peer);
+        let block2 = option_uint(req, CoapOption::Block2);
+        let get = req.header.code == MessageClass::Request(RequestType::Get) && block1.is_none();
+        let download = (peer.addr(), path(req));
+        // A later block of a GET's transfer comes from the response its first
+        // block was cut from.
+        let stored = match block2 {
+            Some(b) if get && b >> 4 > 0 => self.downloads.get(&download).map(|(_, p)| p.clone()),
+            _ => None,
+        };
+        let (resp, notes) = match stored {
+            Some(mut whole) => {
+                let r = self.reply_to(req);
+                let code = whole.header.code;
+                whole.header = r.header;
+                whole.header.code = code;
+                whole.set_token(req.get_token().to_vec());
+                (Some(whole), vec![])
+            }
+            None => self.handle(full.as_ref().unwrap_or(req), peer),
+        };
         let Some(mut resp) = resp else {
             return (None, notes);
         };
         if let Some(b1) = block1 {
             resp.add_option(CoapOption::Block1, uint(b1));
         }
-        let block2 = option_uint(req, CoapOption::Block2);
         let szx = block2.map(|b| b & 0x7).unwrap_or(DEFAULT_SZX).min(6);
         let size = 16usize << szx;
         if block2.is_some() || resp.payload.len() > size {
@@ -285,6 +308,16 @@ impl Device {
             let start = (num * size).min(total);
             let end = (start + size).min(total);
             let more = end < total;
+            if get && num == 0 && more {
+                // Keep it for the later blocks, and forget transfers a client
+                // gave up on.
+                let now = Instant::now();
+                self.downloads
+                    .retain(|_, (t, _)| now.duration_since(*t) < EXCHANGE_LIFETIME);
+                self.downloads.insert(download.clone(), (now, resp.clone()));
+            } else if get && !more {
+                self.downloads.remove(&download);
+            }
             resp.payload = resp.payload[start..end].to_vec();
             resp.add_option(
                 CoapOption::Block2,
