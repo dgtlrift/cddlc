@@ -300,7 +300,14 @@ func (l *loadTest) multicast(label string, maxErrorRate float64) loadResult {
 // request and response protected, client i with Sender ID i+1.
 func (l *loadTest) oscorePhase(label string, maxErrorRate float64) loadResult {
 	refused := ""
-	if proc, err := l.osc.clientProcessor(l.clients, true); err != nil {
+	// A Sender ID of its own: a mix client's context, made in the same
+	// second, would start at the same sequence number (clockSequence), and
+	// the server could take it for a replay.
+	badID := l.clients
+	if l.clients < l.osc.clients {
+		badID = l.clients + 1
+	}
+	if proc, err := l.osc.clientProcessor(badID, true); err != nil {
 		refused = err.Error()
 	} else if c, err := DialOscore(l.uri, l.pki, 3*time.Second, proc); err == nil {
 		r, err := c.Get("/config", int(cbor))
