@@ -851,6 +851,9 @@ and the test fails when one starts working, so the list stays current.
   In Go, `Others()` returns them as `{Member, Key, Value}`, kept in `OtherOrder`; since
   `reflect.DeepEqual` sees every field, clear `OtherOrder` to compare a decoded value with
   one built in code.
+  In Java, `others()` returns them as `Other(member, key, value)` records, kept in the
+  `otherOrder` component, which `equals` and `hashCode` leave out; a constructor without
+  it builds a value with no recorded order.
 ### Validator gaps (`cddlc validate`)
 
 - **Tagged prelude types** (`tdate`, `time`, `uri`, `b64url`, `biguint`, `bigint`,
