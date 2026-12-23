@@ -4932,6 +4932,14 @@ fn cs_valid_constrained_value(
         (Primitive::Bstr, Some(n)) => return format!("new byte[{n}]"),
         _ => {}
     }
+    // A float inside its bounds (dgtlrift/cddlc#360).
+    if let Some(v) = cddlc_ir::float_range_sample(constraints, 0.0) {
+        match p {
+            Primitive::Float32 | Primitive::Float16 => return format!("{v:?}f"),
+            Primitive::Float64 | Primitive::Float => return format!("{v:?}"),
+            _ => {}
+        }
+    }
     // Ranges: the lower bound, or 0 when it's allowed, or the upper bound.
     for c in constraints {
         let (min, max, inclusive): (Option<i128>, Option<i128>, bool) = match c {

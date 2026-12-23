@@ -54,7 +54,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "dart json",
             "php cbor",
             "php json",
-            "swift cbor",
             "swift json",
         ],
     ),
