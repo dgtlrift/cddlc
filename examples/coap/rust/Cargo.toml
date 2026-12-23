@@ -10,13 +10,6 @@ publish = false
 # Its own workspace: an example, not a member of cddlc's.
 [workspace]
 
-[features]
-# The generated module puts its decode errors, and Vec-based types, behind an
-# `alloc` feature (it also builds for no_std); the crate that includes it
-# declares one.
-default = ["alloc"]
-alloc = []
-
 [build-dependencies]
 # Outside this repository: cddlc = "1"
 cddlc = { path = "../../../crates/cddlc" }

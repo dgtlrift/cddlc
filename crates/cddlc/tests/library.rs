@@ -123,6 +123,10 @@ fn build_writes_a_rust_module() {
         !rs.contains("feature = \"no-std\""),
         "the crate's own feature is settled"
     );
+    // The decode errors are there without an `alloc` feature in the crate
+    // that includes the module (dgtlrift/cddlc#375).
+    assert!(!rs.contains("feature = \"alloc\""), "{rs}");
+    assert!(rs.contains("pub mod errors"), "{rs}");
     assert!(
         rs.contains("Sensor readings."),
         "the boilerplate is in the header"
@@ -204,14 +208,14 @@ fn build_needs_somewhere_to_write() {
 
 #[test]
 fn rust_module_drops_inner_attributes() {
-    let lib = "#![cfg_attr(feature = \"no-std\", no_std)]\n#[cfg(feature = \"no-std\")]\nuse a;\n#[cfg(not(feature = \"no-std\"))]\nuse b;\n";
+    let lib = "#![cfg_attr(feature = \"no-std\", no_std)]\n#[cfg(feature = \"no-std\")]\nuse a;\n#[cfg(not(feature = \"no-std\"))]\nuse b;\n#[cfg(feature = \"alloc\")]\nmod errors;\n";
     assert_eq!(
         cddlc::rust_module(lib, false),
-        "#[cfg(any())]\nuse a;\n#[cfg(not(any()))]\nuse b;\n"
+        "#[cfg(any())]\nuse a;\n#[cfg(not(any()))]\nuse b;\n#[cfg(all())]\nmod errors;\n"
     );
     assert_eq!(
         cddlc::rust_module(lib, true),
-        "#[cfg(all())]\nuse a;\n#[cfg(not(all()))]\nuse b;\n"
+        "#[cfg(all())]\nuse a;\n#[cfg(not(all()))]\nuse b;\n#[cfg(any())]\nmod errors;\n"
     );
 }
 

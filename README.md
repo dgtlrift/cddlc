@@ -107,6 +107,10 @@ mod sensor {
 }
 ```
 
+The module needs no features in the crate that includes it: its `std` or `no_std` (`.no_std(true)`)
+form, and its decode errors (which need a heap, so only with std), are settled when it's
+generated.
+
 `cddlc::load` and `cddlc::generate` do the same in memory, for any language; see
 [`crates/cddlc`](crates/cddlc/README.md). [docs/build-rs.md](docs/build-rs.md) is a guide for
 integrators: what regenerates when, generating code for other languages from the same schema,
