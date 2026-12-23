@@ -1160,6 +1160,15 @@ fn c_bytes_eq(val_expr: &str, b: &[u8]) -> String {
 }
 
 /// Whether an enum variant is a text literal (`"on"`), not any text (`tstr`).
+/// An integer alternative's literal (`&( a: 0, b: 2 )`, `1 / 2 / 3`).
+fn int_literal(v: &cddlc_ir::EnumVariant) -> Option<i128> {
+    v.constraints.iter().find_map(|c| match c {
+        cddlc_ir::Constraint::Eq(cddlc_ir::LiteralValue::Uint(n)) => Some(*n as i128),
+        cddlc_ir::Constraint::Eq(cddlc_ir::LiteralValue::Int(n)) => Some(*n as i128),
+        _ => None,
+    })
+}
+
 fn is_text_literal(v: &cddlc_ir::EnumVariant) -> bool {
     v.constraints
         .iter()
@@ -1902,6 +1911,18 @@ fn emit_encode_fn(
                     TypeRef::Primitive(Primitive::Tstr) => w.line(&format!(
                         "nanocbor_put_tstrn(enc, val->value.{vname}.ptr, val->value.{vname}.len);"
                     )),
+                    // An integer literal is written as itself, as a text one
+                    // is: its decoder takes only it (dgtlrift/cddlc#362).
+                    TypeRef::Primitive(Primitive::Uint | Primitive::Int)
+                        if int_literal(v).is_some() =>
+                    {
+                        let n = int_literal(v).expect("checked");
+                        if n < 0 {
+                            w.line(&format!("nanocbor_fmt_int(enc, {n}LL);"));
+                        } else {
+                            w.line(&format!("nanocbor_fmt_uint(enc, {n}ULL);"));
+                        }
+                    }
                     TypeRef::Primitive(Primitive::Uint) =>
                         w.line(&format!("nanocbor_fmt_uint(enc, val->value.{vname});")),
                     TypeRef::Primitive(Primitive::Int) =>
@@ -2631,11 +2652,39 @@ fn emit_decode_fn(
                     }
                     _ => continue,
                 };
+                // An integer alternative's literal (`&( a: 0, b: 2 )`) or
+                // range: a value that isn't it is another alternative's, or
+                // none (dgtlrift/cddlc#362).
+                let checks: Vec<String> =
+                    if matches!(&v.ty, TypeRef::Primitive(Primitive::Uint | Primitive::Int)) {
+                        v.constraints
+                            .iter()
+                            .filter(|c| {
+                                matches!(
+                                    c,
+                                    cddlc_ir::Constraint::Eq(_)
+                                        | cddlc_ir::Constraint::Ne(_)
+                                        | cddlc_ir::Constraint::ValueRangeInt { .. }
+                                        | cddlc_ir::Constraint::ValueRangeUint { .. }
+                                )
+                            })
+                            .filter_map(|c| {
+                                cddlc_codegen::constraint_to_c_check(
+                                    c,
+                                    &format!("out->value.{vname}"),
+                                )
+                            })
+                            .map(|c| format!(" && ({c})"))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let checks = checks.concat();
                 w.line("{");
                 w.indent();
                 w.line("nanocbor_value_t probe = *dec;");
                 w.line(&format!(
-                    "if ({get} >= 0) {{ *dec = probe; out->tag = {vconst}; return NANOCBOR_OK; }}"
+                    "if ({get} >= 0{checks}) {{ *dec = probe; out->tag = {vconst}; return NANOCBOR_OK; }}"
                 ));
                 w.dedent();
                 w.line("}");
