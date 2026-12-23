@@ -750,6 +750,14 @@ WebDriver BiDi. `cargo test -p cddlc --test corpus` generates each one in every 
 and format. A schema cddlc can't take yet is listed with its error and the issue tracking it,
 and the test fails when one starts working, so the list stays current.
 
+`crates/backend-buildtest/tests/corpus_build.rs` then builds what generates, with each
+language's toolchain, and runs its generated tests, as the build tests do for the reference
+schemas (one ignored test per language, `corpus_rust` to `corpus_swift` and `corpus_zod`;
+CI runs each in its language's build-tests job). Its cases come from the same list
+(`crates/cddlc/tests/corpus/cases.rs`). A schema whose generated code doesn't build or pass
+its tests yet is listed with the issue tracking it (#437–#456), and a listed one that
+starts passing fails the test.
+
 ---
 
 ## Known Gaps and Future Enhancements
