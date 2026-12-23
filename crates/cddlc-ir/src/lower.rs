@@ -956,15 +956,15 @@ impl<'m> LowerCtx<'m> {
                     continue;
                 }
             };
-            let optional = match e.node.occurrence.as_ref().map(|o| &o.node) {
-                None => false,
-                Some(AstOcc::Optional) => true,
+            let (optional, repeated) = match e.node.occurrence.as_ref().map(|o| &o.node) {
+                None => (false, None),
+                Some(AstOcc::Optional) => (true, None),
                 // A repeated group: an array's is a later fix (dgtlrift/cddlc#90).
                 Some(_) if in_array => {
                     plain(&mut alts);
                     continue;
                 }
-                Some(_) => return Err(unsupported("a repeated group in a map")),
+                Some(o) => (false, Some(occ_bounds(Some(o)))),
             };
             // The group's own alternatives, each expanded.
             let mut inner: Vec<Vec<Spanned<cddlc_parser::MemberEntry>>> = Vec::new();
@@ -973,6 +973,35 @@ impl<'m> LowerCtx<'m> {
             }
             if inner.is_empty() {
                 continue; // an empty group socket
+            }
+            // A group repeated in a map (`* g`, `+ (k: v)`, `* $$socket`;
+            // dgtlrift/cddlc#135): its members, each repeated as the group is.
+            // A map holds a key once, so a member with a fixed key may appear
+            // at most once however the group repeats, which the map's lowering
+            // works out from its occurrence (dgtlrift/cddlc#184); one with a
+            // computed key holds as many entries as the repeats give. A group
+            // choice repeated any number of times (`* (a // b)`) is any of its
+            // alternatives' members, each so repeated.
+            if let Some((min, max)) = repeated {
+                if inner.len() > 1 && min > 0 {
+                    return Err(unsupported(
+                        "a group choice that must appear in a map (`+ (a // b)`)",
+                    ));
+                }
+                let mut members: Vec<Spanned<cddlc_parser::MemberEntry>> = Vec::new();
+                for m in inner.into_iter().flatten() {
+                    let (m_min, m_max) = occ_bounds(m.node.occurrence.as_ref().map(|o| &o.node));
+                    let mut m = m;
+                    m.node.occurrence = bounds_occ(
+                        min.saturating_mul(m_min),
+                        max.zip(m_max).map(|(a, b)| a.saturating_mul(b)),
+                    )
+                    .map(|o| Spanned::new(o, m.span));
+                    if !members.contains(&m) {
+                        members.push(m);
+                    }
+                }
+                inner = vec![members];
             }
             if optional {
                 if inner.len() == 1 {
@@ -3678,5 +3707,31 @@ impl LowerCtx<'_> {
                 }
             }
         }
+    }
+}
+
+/// An occurrence's fewest and most repeats (`None`: no most); none written is
+/// exactly once (RFC 8610 §3.2).
+fn occ_bounds(o: Option<&AstOcc>) -> (u64, Option<u64>) {
+    match o {
+        None => (1, Some(1)),
+        Some(AstOcc::Optional) => (0, Some(1)),
+        Some(AstOcc::ZeroOrMore) => (0, None),
+        Some(AstOcc::OneOrMore) => (1, None),
+        Some(AstOcc::Bounded { min, max }) => (min.unwrap_or(0), *max),
+    }
+}
+
+/// The occurrence of repeats from `min` to `max`, as written most simply.
+fn bounds_occ(min: u64, max: Option<u64>) -> Option<AstOcc> {
+    match (min, max) {
+        (1, Some(1)) => None,
+        (0, Some(1)) => Some(AstOcc::Optional),
+        (0, None) => Some(AstOcc::ZeroOrMore),
+        (1, None) => Some(AstOcc::OneOrMore),
+        (min, max) => Some(AstOcc::Bounded {
+            min: Some(min),
+            max,
+        }),
     }
 }

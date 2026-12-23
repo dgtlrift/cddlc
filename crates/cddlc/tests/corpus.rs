@@ -34,8 +34,6 @@ struct Case {
     expect: Expect,
 }
 
-const MAP_GROUP: &str = "a repeated group in a map";
-
 const CASES: &[Case] = &[
     // Its keys are rules that are literals (`iodef-version => text` with
     // `iodef-version = 1`), worked out as such (dgtlrift/cddlc#137).
@@ -73,7 +71,7 @@ const CASES: &[Case] = &[
     },
     Case {
         files: &["rfc/rfc9115.cddl"],
-        expect: Expect::Fails(MAP_GROUP, 135),
+        expect: Expect::Ok,
     },
     Case {
         files: &["rfc/rfc9164.cddl"],
@@ -129,24 +127,33 @@ const CASES: &[Case] = &[
         expect: Expect::Ok,
     },
     Case {
+        // `any-attribute`'s `label` is `text / int`.
         files: &["rfc/rfc9393.cddl"],
-        expect: Expect::Fails(MAP_GROUP, 135),
+        expect: Expect::IntKeyedOthers,
     },
     Case {
+        // `any-attribute`'s `label` is `text / int`.
         files: &["rfc/rfc9393-concise-swid-tag.cddl"],
-        expect: Expect::Fails(MAP_GROUP, 135),
+        expect: Expect::IntKeyedOthers,
     },
     Case {
-        files: &["rfc/rfc9393.cddl", "rfc/rfc9393-sign.cddl"],
-        expect: Expect::Fails(MAP_GROUP, 135),
+        // COSE_Sign's figure uses `cose-label` and `cose-values` from
+        // COSE_Sign1's.
+        files: &[
+            "rfc/rfc9393.cddl",
+            "rfc/rfc9393-sign1.cddl",
+            "rfc/rfc9393-sign.cddl",
+        ],
+        expect: Expect::IntKeyedOthers,
     },
     Case {
         files: &["rfc/rfc9393-sign1.cddl"],
         expect: Expect::IntKeyedOthers,
     },
     Case {
+        // `any-attribute`'s `label` is `text / int`.
         files: &["rfc/rfc9393-concise-swid-tag.cddl", "rfc/rfc9393-tags.cddl"],
-        expect: Expect::Fails(MAP_GROUP, 135),
+        expect: Expect::IntKeyedOthers,
     },
     Case {
         files: &["rfc/rfc9431.cddl"],
@@ -157,14 +164,15 @@ const CASES: &[Case] = &[
         expect: Expect::Ok,
     },
     Case {
-        files: &["rfc/rfc9528.cddl"],
-        expect: Expect::Fails(MAP_GROUP, 135),
+        // `header_map` is COSE's (RFC 9052).
+        files: &["rfc/rfc9052.cddl", "rfc/rfc9528.cddl"],
+        expect: Expect::IntKeyedOthers,
     },
     Case {
         // `etime-framework`'s several computed keys lower (dgtlrift/cddlc#136);
-        // `etime-detailed` repeats a group socket in a map.
+        // its repeated group socket lowers (#135); `~time` unwraps a tag.
         files: &["rfc/rfc9581.cddl"],
-        expect: Expect::Fails(MAP_GROUP, 135),
+        expect: Expect::Fails("`~` on a type other than a map or array", 435),
     },
     Case {
         files: &["rfc/rfc9594-error-handling.cddl"],

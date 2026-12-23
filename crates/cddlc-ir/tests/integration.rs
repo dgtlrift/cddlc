@@ -1128,7 +1128,10 @@ fn parenthesized_type_rule_is_a_type() {
 #[test]
 fn group_inlining_limits() {
     for (src, want) in [
-        ("r = { * g }\ng = ( a: uint )\n", "repeated group in a map"),
+        (
+            "r = { + g }\ng = ( a: uint // b: tstr )\n",
+            "a group choice that must appear in a map",
+        ),
         ("r = { g }\ng = ( a: uint, g )\n", "includes itself"),
         ("r = { ~t }\nt = uint\n", "other than a map or array"),
     ] {
