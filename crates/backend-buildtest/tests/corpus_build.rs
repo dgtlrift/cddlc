@@ -28,6 +28,27 @@ use cases::{Case, Expect, CASES, INT_KEYED_OTHERS};
 /// it fails in. A listed one that starts building fails the test, so the list
 /// stays current.
 const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
+    // Generates since `~` unwraps a tag (#435). Its rules `Etime`/`etime`,
+    // `Duration`/`duration` and `Period`/`period` take one type name in each
+    // language; Swift also rejects an other entry with a named member's key,
+    // and Node.js's TypeScript doesn't narrow `unknown` for `~time/~duration`.
+    (
+        "rfc9581",
+        435,
+        &[
+            "rust cbor",
+            "cpp cbor",
+            "csharp cbor",
+            "nodejs cbor",
+            "python cbor",
+            "go cbor",
+            "java cbor",
+            "lua cbor",
+            "dart cbor",
+            "php cbor",
+            "swift cbor",
+        ],
+    ),
     (
         "rfc8727",
         437,
@@ -459,7 +480,11 @@ fn case_name(case: &Case) -> String {
 fn generates(case: &Case, lang: &str, format: &str) -> bool {
     match case.expect {
         Expect::Ok => true,
-        Expect::IntKeyedOthers => format == "cbor" && INT_KEYED_OTHERS.contains(&lang),
+        Expect::IntKeyedOthers(refused) => {
+            format == "cbor"
+                && INT_KEYED_OTHERS.contains(&lang)
+                && !refused.iter().any(|(l, ..)| *l == lang)
+        }
         Expect::Fails(..) => false,
     }
 }

@@ -11,8 +11,9 @@ pub enum Expect {
     /// A map's other entries have integer keys: generates in CBOR in the
     /// languages that hold them, and is refused, with a reason, in JSON (whose
     /// objects have text keys, dgtlrift/cddlc#136) and in the others
-    /// (dgtlrift/cddlc#181).
-    IntKeyedOthers,
+    /// (dgtlrift/cddlc#181). The languages listed are refused in CBOR too,
+    /// with an error containing the text; the issue tracks the gap.
+    IntKeyedOthers(&'static [(&'static str, &'static str, u32)]),
 }
 
 /// The languages whose CBOR output holds a map's other entries with integer
@@ -49,11 +50,11 @@ pub const CASES: &[Case] = &[
     },
     Case {
         files: &["rfc/rfc9052.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         files: &["rfc/rfc9053.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         files: &["rfc/rfc9054.cddl"],
@@ -93,7 +94,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         files: &["rfc/rfc9203.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         files: &["rfc/rfc9237.cddl"],
@@ -114,7 +115,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         files: &["rfc/rfc9338.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         files: &["rfc/rfc9360.cddl"],
@@ -123,12 +124,12 @@ pub const CASES: &[Case] = &[
     Case {
         // `any-attribute`'s `label` is `text / int`.
         files: &["rfc/rfc9393.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         // `any-attribute`'s `label` is `text / int`.
         files: &["rfc/rfc9393-concise-swid-tag.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         // COSE_Sign's figure uses `cose-label` and `cose-values` from
@@ -138,16 +139,16 @@ pub const CASES: &[Case] = &[
             "rfc/rfc9393-sign1.cddl",
             "rfc/rfc9393-sign.cddl",
         ],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         files: &["rfc/rfc9393-sign1.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         // `any-attribute`'s `label` is `text / int`.
         files: &["rfc/rfc9393-concise-swid-tag.cddl", "rfc/rfc9393-tags.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         files: &["rfc/rfc9431.cddl"],
@@ -160,13 +161,19 @@ pub const CASES: &[Case] = &[
     Case {
         // `header_map` is COSE's (RFC 9052).
         files: &["rfc/rfc9052.cddl", "rfc/rfc9528.cddl"],
-        expect: Expect::IntKeyedOthers,
+        expect: Expect::IntKeyedOthers(&[]),
     },
     Case {
         // `etime-framework`'s several computed keys lower (dgtlrift/cddlc#136);
-        // its repeated group socket lowers (#135); `~time` unwraps a tag.
+        // its repeated group socket lowers (#135); `~time` unwraps a tag
+        // (#435). `etime-detailed`'s other entries have `uint` and
+        // `nint / text` keys, which C can't yet tell apart.
         files: &["rfc/rfc9581.cddl"],
-        expect: Expect::Fails("`~` on a type other than a map or array", 435),
+        expect: Expect::IntKeyedOthers(&[(
+            "c",
+            "C can't yet tell this computed key's type from the others'",
+            136,
+        )]),
     },
     Case {
         files: &["rfc/rfc9594-error-handling.cddl"],

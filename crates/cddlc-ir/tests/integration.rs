@@ -122,6 +122,43 @@ fn float_bounds_stay_float_and_exclusive() {
     );
 }
 
+/// `~` on a tag is its content's type (RFC 8610 §3.7, dgtlrift/cddlc#435):
+/// the prelude's `~time` is `number`, a rule's `~etime` is its map, a type of
+/// its own, and in an array `~duration` is one item.
+#[test]
+fn unwrapping_a_tag_gives_its_content() {
+    let m = compile(
+        "r = { 1: ~time, ? 2: ~etime / null }\n\
+         etime = #6.1001({* int => any})\n\
+         duration = #6.1002({* int => any})\n\
+         period = [~etime / null, ?~duration]\n\
+         bare = ~stamp\n\
+         stamp = #6.7(uint)",
+    );
+    let Some(TypeDef::Struct(r)) = m.get("r") else {
+        panic!("r: {:?}", m.get("r"));
+    };
+    assert_eq!(
+        r.fields[0].ty,
+        TypeRef::Choice(vec![
+            TypeRef::Primitive(Primitive::Int),
+            TypeRef::Primitive(Primitive::Float)
+        ])
+    );
+    assert!(
+        matches!(&r.fields[1].ty, TypeRef::Choice(c) if c.contains(&TypeRef::Named("etime-content".into()))),
+        "{:?}",
+        r.fields[1].ty
+    );
+    assert!(matches!(m.get("etime-content"), Some(TypeDef::Map(mp)) if mp.tagged.is_none()));
+    assert!(m.get("period").is_some());
+    assert!(
+        matches!(m.get("bare"), Some(TypeDef::Alias(a)) if a.ty == TypeRef::Primitive(Primitive::Uint) && a.tagged.is_none()),
+        "{:?}",
+        m.get("bare")
+    );
+}
+
 #[test]
 fn test_uint_range() {
     let m = compile("port = uint .ge 1 .le 65535");
@@ -1170,7 +1207,10 @@ fn group_inlining_limits() {
             "a group choice that must appear in a map",
         ),
         ("r = { g }\ng = ( a: uint, g )\n", "includes itself"),
-        ("r = { ~t }\nt = uint\n", "other than a map or array"),
+        (
+            "r = { ~t }\nt = uint\n",
+            "other than a map, an array or a tag",
+        ),
     ] {
         let parsed = parse_cddl(src, PathBuf::from("test.cddl")).unwrap();
         let err = cddlc_ir::lower(&parsed.value, 16, 64)
