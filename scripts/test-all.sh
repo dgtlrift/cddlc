@@ -72,13 +72,16 @@
 # Toolchains a group needs and lacks are reported and skipped, as the build
 # tests and interop do (CDDLC_REQUIRE_TOOLS makes them fail). Python uses
 # CDDLC_PYTHON if set.
+# Runs under bash 3.2 (macOS's /bin/bash) and later, with GNU or BSD tools.
 # Exit status: 0 when every step passed, 1 otherwise.
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
 root="$(pwd)"
 
-jobs=$(( $(nproc 2>/dev/null || echo 2) / 2 ))
+# nproc is GNU; macOS and the BSDs have sysctl.
+cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+jobs=$(( cpus / 2 ))
 (( jobs < 1 )) && jobs=1
 out=""
 interop=1
@@ -212,6 +215,8 @@ weight() {
 # Unset or empty CDDLC_TEST_HOSTS: this machine only.
 hosts=()
 read -r -a hosts <<<"$(echo "${CDDLC_TEST_HOSTS:-}" | tr ',' ' ')"
+# bash before 4.4 takes "${a[@]}" of an empty array for an unset variable
+# under `set -u`: ${a[@]+"${a[@]}"} expands to nothing instead.
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=10)
 
 # A command line for the host's shell: ssh joins its arguments with spaces,
@@ -262,8 +267,9 @@ EOS
     { git diff --name-only --diff-filter=d -z "$base"; git ls-files -z --others --exclude-standard; } \
         | tar --null -T - -cf - 2>>"$log" \
         | ssh "${ssh_opts[@]}" "$host" "cd $remote_root/$branch_dir/repo && tar -xf -" >>"$log" 2>&1 || return 1
+    # No -r (GNU): with no files, `rm -f --` does nothing.
     git diff --name-only --diff-filter=D -z "$base" \
-        | ssh "${ssh_opts[@]}" "$host" "cd $remote_root/$branch_dir/repo && xargs -0 -r rm -f --" >>"$log" 2>&1 || return 1
+        | ssh "${ssh_opts[@]}" "$host" "cd $remote_root/$branch_dir/repo && xargs -0 rm -f --" >>"$log" 2>&1 || return 1
 }
 
 # Runs `groups` on `host` and copies their logs back; prints the groups it
@@ -293,11 +299,11 @@ run_remote() {
         [[ -n "${!v:-}" ]] && env+=("$v=${!v}")
     done
     ssh "${ssh_opts[@]}" "$host" "$(rcmd bash -s -- "$remote_root" "$branch_dir" "$run" "$interop" \
-        "${CDDLC_TEST_REMOTE_ENV:-} ${env[*]}" "${groups[@]}")" <<'EOS' 2>&1 | tee -a "$log" | sed -u "s/^test-all:/test-all: [$host]/" | grep --line-buffered '^test-all:'
+        "${CDDLC_TEST_REMOTE_ENV:-} ${env[*]+${env[*]}}" "${groups[@]}")" <<'EOS' 2>&1 | tee -a "$log" | awk -v h="[$host]" '/^test-all:/ { sub(/^test-all:/, "test-all: " h); print; fflush() }'
 root="${1/#\~/$HOME}"; dir="$root/$2"; run="$3"; interop="$4"; envs="$5"; shift 5
 cd "$dir/repo" || exit 1
 flags=(); [ "$interop" = 1 ] || flags+=(--no-interop)
-env CDDLC_TEST_HOSTS= $envs scripts/test-all.sh -o "$dir/out/$run" "${flags[@]}" "$@"
+env CDDLC_TEST_HOSTS= $envs scripts/test-all.sh -o "$dir/out/$run" ${flags[@]+"${flags[@]}"} "$@"
 rc=$?
 rmdir "$dir/.lock" 2>/dev/null
 exit $rc
@@ -324,49 +330,53 @@ EOS
 started=$(date +%s)
 
 # Share the groups: longest first, each to the machine with the least so far.
-mapfile -t want < <(for g in "${want[@]}"; do echo "$(weight "$g") $g"; done | sort -k1,1nr -s | awk '{print $2}')
-declare -A load share
-slots=(local "${hosts[@]}")
-for h in "${slots[@]}"; do load[$h]=0; share[$h]=""; done
+# Slot 0 is this machine, slot i the i-th host; load and share are indexed
+# by slot (no associative arrays: bash 3.2).
+sorted=()
+while read -r g; do sorted+=("$g"); done < <(for g in "${want[@]}"; do echo "$(weight "$g") $g"; done | sort -k1,1nr -s | awk '{print $2}')
+want=("${sorted[@]}")
+slots=(local ${hosts[@]+"${hosts[@]}"})
+load=() share=()
+for i in "${!slots[@]}"; do load[i]=0; share[i]=""; done
 for g in "${want[@]}"; do
-    best=local
-    for h in "${slots[@]}"; do (( load[$h] < load[$best] )) && best=$h; done
+    best=0
+    for i in "${!slots[@]}"; do (( load[i] < load[best] )) && best=$i; done
     # The external schemas are on this machine.
-    [[ "$g" == schema-fuzz ]] && best=local
-    load[$best]=$(( load[$best] + $(weight "$g") ))
-    share[$best]+="$g "
+    [[ "$g" == schema-fuzz ]] && best=0
+    load[best]=$(( load[best] + $(weight "$g") ))
+    share[best]+="$g "
 done
 fallback="$out/fallback"
 : >"$fallback"
 remotes=()
-for h in "${hosts[@]}"; do
-    [[ -n "${share[$h]}" ]] || continue
+for i in "${!slots[@]}"; do
+    (( i > 0 )) && [[ -n "${share[i]}" ]] || continue
     # shellcheck disable=SC2086
-    run_remote "$h" "$fallback" ${share[$h]} &
+    run_remote "${slots[i]}" "$fallback" ${share[i]} &
     remotes+=($!)
 done
-read -r -a local_groups <<<"${share[local]}"
+local_groups=()
+read -r -a local_groups <<<"${share[0]}"
 
 started=${started:-$(date +%s)}
+# At most $jobs groups at once. `wait -n` is bash 4.3, so this polls the
+# running jobs instead (the groups take minutes; a second's delay is nothing).
 run_local() {
-    local running=0 g
+    local g
     for g in "$@"; do
-        if (( running >= jobs )); then
-            wait -n
-            running=$(( running - 1 ))
-        fi
+        while (( $(jobs -pr | wc -l) >= jobs )); do sleep 1; done
         run_group "$g" &
-        running=$(( running + 1 ))
     done
     wait
 }
-run_local "${local_groups[@]}" &
+run_local ${local_groups[@]+"${local_groups[@]}"} &
 local_pid=$!
-for p in "${remotes[@]}"; do wait "$p"; done
+for p in ${remotes[@]+"${remotes[@]}"}; do wait "$p"; done
 wait "$local_pid"
 # Groups a host couldn't run.
 if [[ -s "$fallback" ]]; then
-    mapfile -t again <"$fallback"
+    again=()
+    while read -r g; do again+=("$g"); done <"$fallback"
     run_local "${again[@]}"
 fi
 
