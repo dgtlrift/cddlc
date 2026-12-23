@@ -53,13 +53,14 @@ if [ -n "$unformatted" ]; then
 fi
 
 echo "check-generated-format: rustfmt"
-if ! find "$out" -name '*.rs' -print0 | xargs -0 -r rustfmt --edition 2021 --check >/dev/null; then
+# find -exec ... {} +, not xargs -r (GNU; older macOS lacks it): no files, no run.
+if ! find "$out" -name '*.rs' -exec rustfmt --edition 2021 --check {} + >/dev/null; then
     echo "  rustfmt would change generated Rust (is its crate's rustfmt.toml there?)"
     failed=1
 fi
 
 echo "check-generated-format: black"
-if ! find "$out" -name '*.py' -print0 | xargs -0 -r "$PYTHON" -m black --check -q; then
+if ! find "$out" -name '*.py' -exec "$PYTHON" -m black --check -q {} +; then
     echo "  black would change generated Python (is its '# fmt: off' there?)"
     failed=1
 fi
@@ -74,7 +75,8 @@ while IFS= read -r -d '' pkg; do
     fi
 done < <(find "$out" -name package.json -print0)
 
-counts="$(find "$out" -name '*.go' | wc -l) Go, $(find "$out" -name '*.rs' | wc -l) Rust, $(find "$out" -name '*.py' | wc -l) Python, $(find "$out" -name package.json | wc -l) TypeScript packages"
+# $(( )): BSD wc pads its count with spaces.
+counts="$(( $(find "$out" -name '*.go' | wc -l) )) Go, $(( $(find "$out" -name '*.rs' | wc -l) )) Rust, $(( $(find "$out" -name '*.py' | wc -l) )) Python, $(( $(find "$out" -name package.json | wc -l) )) TypeScript packages"
 if [ "$failed" -ne 0 ]; then
     echo "check-generated-format: FAILED ($counts)"
     exit 1

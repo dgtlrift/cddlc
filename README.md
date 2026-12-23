@@ -663,7 +663,8 @@ minutes on 8 CPUs, against about 40 one at a time). `scripts/test-all.sh -j 2 ru
 those groups; `--no-interop` skips interop. Each run writes its own directory,
 `target/test-all/<time>-<pid>/`: a log per step under each group's directory, and
 `summary.txt`. Each group gets its own temporary directory, so nothing two groups write is
-shared, and the Java group runs its Maven builds one at a time.
+shared, and the Java group runs its Maven builds one at a time. It runs on Linux and macOS:
+under macOS's own bash 3.2, with BSD tools, as well as GNU's (dgtlrift/cddlc#215).
 
 #### Running the tests on other machines
 
