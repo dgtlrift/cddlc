@@ -3113,9 +3113,11 @@ fn emit_dart_literal_checks(w: &mut IndentWriter, s: &StructDef, class_name: &st
         if let Some(lit) = dart_literal(f) {
             let fname = dart_field(&f.name);
             if cbor_map {
-                // The member's item, at its step (dgtlrift/cddlc#164).
+                // The member's item, at its step (dgtlrift/cddlc#164). Another
+                // value than the literal breaks a control, as in every other
+                // language (dgtlrift/cddlc#361).
                 w.line(&format!(
-                    "if (v.{fname} != {lit}) throw DecodeError('' r\"{lit}\", m[{}])..steps.insert(0, {});",
+                    "if (v.{fname} != {lit}) throw DecodeError('' r\"{lit}\", m[{}], constraint: true)..steps.insert(0, {});",
                     cbor_map_key(&f.key),
                     dart_str(&key_step(&f.key))
                 ));

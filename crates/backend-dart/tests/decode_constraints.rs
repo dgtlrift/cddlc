@@ -83,7 +83,7 @@ fn an_aliass_constraints_are_checked_where_it_is_read() {
 fn a_member_pinned_to_a_literal_keeps_its_own_check() {
     let s = library();
     // `kind: "x"` is checked once the value is made (dgtlrift/cddlc#157), not
-    // as a constraint.
+    // in its read; another value is still a broken control (dgtlrift/cddlc#361).
     assert!(
         s.contains(
             "kind: _member(m, CborString('kind'), '.kind', 'kind', 'Reading', (x) => _text(x)),"
@@ -117,6 +117,13 @@ const CASES: &[(&str, &str, &str)] = &[
         "Reading.decode",
         "a562696401656c6576656c03666c6162656c7381626162646b696e646178616d04",
         "\\$.m|32|4|constraint violated|true",
+    ),
+    // "kind": "y", not its literal "x": a broken control, as in the other
+    // languages (dgtlrift/cddlc#361).
+    (
+        "Reading.decode",
+        "a462696401656c6576656c03666c6162656c7381626162646b696e646179",
+        "\\$.kind|28|\"y\"|'x'|true",
     ),
     ("decodeSmall", "21", "\\$|0|-2|value must be <= -3|true"),
     (
