@@ -435,6 +435,43 @@ fn range_operator_enforces_both_bounds() {
     );
 }
 
+// ── Bounds on floats (dgtlrift/cddlc#360) ────────────────────────────────────
+
+const FLOAT_BOUNDS: &str = include_str!("../../backend-buildtest/schemas/float_bounds.cddl");
+
+#[test]
+fn integer_bound_on_a_float_stays_a_float_bound() {
+    let m = lower(FLOAT_BOUNDS);
+    // `float32 .gt 0` holds 0.5: it isn't the integers' `>= 1`.
+    assert_ok(&m, "positive-float", &json("0.5"));
+    let errors = assert_fails(&m, "positive-float", &json("0.0"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("must be greater than 0")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn exclusive_float_bounds_exclude_the_bound() {
+    let m = lower(FLOAT_BOUNDS);
+    assert_ok(
+        &m,
+        "measurement",
+        &json(r#"{"ratio": 0.5, "fraction": 0.5, "positive": 0.5, "half-up": 0.5, "scale": 2.0}"#),
+    );
+    let errors = assert_fails(
+        &m,
+        "measurement",
+        &json(r#"{"ratio": 0.5, "fraction": 1.0, "positive": 0.0, "half-up": 0.4}"#),
+    );
+    let text = format!("{errors:?}");
+    assert!(text.contains("must be less than 1"), "{text}");
+    assert!(text.contains("must be greater than 0"), "{text}");
+    assert!(text.contains("below the minimum 0.5"), "{text}");
+}
+
 // ── Literal-valued fields and union discrimination ───────────────────────────
 
 const LITERALS: &str = r#"

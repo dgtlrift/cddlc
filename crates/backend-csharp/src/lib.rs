@@ -4279,12 +4279,13 @@ fn cs_constraint_check(c: &Constraint, expr: &str, ty: &TypeRef) -> Option<Strin
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } if is_float => {
-            let le = if *inclusive { "<=" } else { "<" };
+            let (ge, le) = cddlc_codegen::float_cmp(*min_inclusive, *max_inclusive);
             let mut parts = Vec::new();
             if let Some(lo) = min {
-                parts.push(format!("{expr} >= {lo:?}"));
+                parts.push(format!("{expr} {ge} {lo:?}"));
             }
             if let Some(hi) = max {
                 parts.push(format!("{expr} {le} {hi:?}"));

@@ -1100,6 +1100,16 @@ fn valid_alias_val(constraints: &[Constraint], ty: &TypeRef) -> FieldVal {
             return FieldVal::Item(buf);
         }
     }
+    // A float inside its bounds (dgtlrift/cddlc#360).
+    if let Some(v) = cddlc_ir::float_range_sample(constraints, 0.0) {
+        if let FieldVal::Float { single, half, .. } = default_field_val(ty) {
+            return FieldVal::Float {
+                value: v,
+                single,
+                half,
+            };
+        }
+    }
     for c in constraints {
         match c {
             Constraint::SizeExact(n) => match ty {

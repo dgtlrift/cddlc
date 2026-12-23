@@ -26,6 +26,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("enums", include_str!("../schemas/enums.cddl")),
     ("arrays", include_str!("../schemas/arrays.cddl")),
     ("aliases", include_str!("../schemas/aliases.cddl")),
+    ("float_bounds", include_str!("../schemas/float_bounds.cddl")),
     ("tagged", include_str!("../schemas/tagged.cddl")),
     ("iot-sensor", include_str!("../schemas/iot_sensor.cddl")),
     (

@@ -1,0 +1,13 @@
+; Reference schema: bounds on floats (dgtlrift/cddlc#360). A bound on a float
+; is a float's, whatever its literal: `.gt 0` is `> 0.0`, not the integers'
+; `>= 1`. `.gt` and `.lt` exclude the bound, `.ge` and `.le` include it.
+
+measurement = {
+  ratio: float32 .gt 0,         ; RFC 8727's PositiveFloatType
+  fraction: float64 .lt 1,
+  positive: float64 .gt 0.0,
+  half-up: float .ge 0.5,
+  ? scale: float32 .le 2,
+}
+
+positive-float = float32 .gt 0

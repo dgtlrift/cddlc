@@ -30,7 +30,8 @@ pub use backend::{
 };
 #[rustfmt::skip]
 pub use describe::{
-    cddl_literal_text, cddl_type_text, cddl_variant_text, constraint_description, path_step,
+    cddl_literal_text, cddl_type_text, cddl_variant_text, constraint_description,
+    float_bounds_description, path_step,
 };
 pub use cddlc_ir::regexp_dfa::{module_regexps, regexp_name, regexp_rust_check, RegexpDfa};
 pub use emit::{
@@ -38,8 +39,8 @@ pub use emit::{
     check_several_rests, constraint_to_c_check, constraint_to_cpp_check, constraint_to_rust_check,
     cpp_ident, cpp_reserved_renames, csharp_reserved_renames, csharp_variant_name,
     dart_reserved_renames, dcbor_key_order, default_is_encodable, emit_doc_lines,
-    enum_variant_text, field_key_json, has_int_keys, inline_decl_order, is_indirect, literal_to_c,
-    literal_to_rust, map_with_non_text_rest, map_with_several_rests, module_uses_any,
+    enum_variant_text, field_key_json, float_cmp, has_int_keys, inline_decl_order, is_indirect,
+    literal_to_c, literal_to_rust, map_with_non_text_rest, map_with_several_rests, module_uses_any,
     module_uses_bits, primitive_to_c, primitive_to_rust, python_field_ident, record_backtracks,
     record_member_bounds, record_optionals_before, record_repeated, rename_types, repeat_bounds,
     reserved_renames, rest_keys_are_text, rust_field_ident, rust_reserved_renames, same_map_shape,

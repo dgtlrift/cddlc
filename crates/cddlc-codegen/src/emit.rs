@@ -185,6 +185,16 @@ pub fn primitive_to_c(p: &Primitive) -> &'static str {
 
 use cddlc_ir::Constraint;
 
+/// The comparisons for a float range's bounds, `(">=" or ">", "<=" or "<")`:
+/// either can be exclusive (dgtlrift/cddlc#360). The same in every C-like
+/// language cddlc writes.
+pub fn float_cmp(min_inclusive: bool, max_inclusive: bool) -> (&'static str, &'static str) {
+    (
+        if min_inclusive { ">=" } else { ">" },
+        if max_inclusive { "<=" } else { "<" },
+    )
+}
+
 /// Emit a Rust boolean expression that checks `val` against a constraint.
 /// Returns `None` for constraints that don't produce inline checks.
 pub fn constraint_to_rust_check(c: &Constraint, val_expr: &str) -> Option<String> {
@@ -233,10 +243,10 @@ pub fn constraint_to_rust_check(c: &Constraint, val_expr: &str) -> Option<String
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } => {
-            let ge = ">="; // CDDL ranges always include the lower bound
-            let le = if *inclusive { "<=" } else { "<" };
+            let (ge, le) = float_cmp(*min_inclusive, *max_inclusive);
             match (min, max) {
                 (Some(lo), Some(hi)) => Some(format!(
                     "{val_expr} {ge} {lo:.?} && {val_expr} {le} {hi:.?}"

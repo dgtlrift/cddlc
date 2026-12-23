@@ -74,6 +74,25 @@ fn bounds<T: std::fmt::Display>(
     }
 }
 
+/// A float range, as an error says what it wanted: `value must be > 0.0`.
+/// Either bound can be exclusive (dgtlrift/cddlc#360).
+pub fn float_bounds_description(
+    what: &str,
+    min: Option<f64>,
+    max: Option<f64>,
+    min_inclusive: bool,
+    max_inclusive: bool,
+) -> String {
+    let ge = if min_inclusive { ">=" } else { ">" };
+    let le = if max_inclusive { "<=" } else { "<" };
+    match (min, max) {
+        (Some(lo), Some(hi)) => format!("{what} must be {ge} {lo:?} and {le} {hi:?}"),
+        (Some(lo), None) => format!("{what} must be {ge} {lo:?}"),
+        (None, Some(hi)) => format!("{what} must be {le} {hi:?}"),
+        (None, None) => format!("{what} out of range"),
+    }
+}
+
 /// A control, as an error says what it wanted: `value must be <= 5`.
 pub fn constraint_description(c: &Constraint) -> String {
     match c {
@@ -92,8 +111,9 @@ pub fn constraint_description(c: &Constraint) -> String {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
-        } => bounds("value", *min, *max, *inclusive),
+            min_inclusive,
+            max_inclusive,
+        } => float_bounds_description("value", *min, *max, *min_inclusive, *max_inclusive),
         Constraint::Eq(v) => format!("must equal {}", cddl_literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", cddl_literal_text(v)),
         Constraint::Regexp { pattern, .. } => format!("must match {pattern:?}"),

@@ -1022,7 +1022,29 @@ fn required_default(f: &FieldDef, opts: &CodegenOptions) -> Option<String> {
     if let Some(lit) = field_literal(f) {
         return Some(literal_value_expr(lit, opts.no_std));
     }
-    regexp_value(f, opts)
+    regexp_value(f, opts).or_else(|| float_value(&f.ty, &f.constraints, 0.0))
+}
+
+/// A float inside a member's or alias's bounds, as a Rust literal, when 0.0
+/// isn't (`float32 .gt 0` is 1.0; dgtlrift/cddlc#360). With `preferred` 1.5,
+/// the explicit test's value.
+fn float_value(ty: &TypeRef, constraints: &[Constraint], preferred: f64) -> Option<String> {
+    let TypeRef::Primitive(p) = ty else {
+        return None;
+    };
+    if !is_float(p) {
+        return None;
+    }
+    let v = cddlc_ir::float_range_sample(constraints, preferred)?;
+    if v == preferred && preferred == 0.0 {
+        return None;
+    }
+    let width = if matches!(p, Primitive::Float16 | Primitive::Float32) {
+        "f32"
+    } else {
+        "f64"
+    };
+    Some(format!("{v:?}{width}"))
 }
 
 /// Text a text member's `.regexp` takes, as the member's Rust value.
@@ -3149,6 +3171,9 @@ fn newtype_ord(ty: &TypeRef) -> &'static str {
 /// value of its minimum size, or its lower bound; `None` when an empty or
 /// zero value does.
 fn alias_default(a: &AliasDef, opts: &CodegenOptions) -> Option<String> {
+    if let Some(v) = float_value(&a.ty, &a.constraints, 0.0) {
+        return Some(v);
+    }
     a.constraints.iter().find_map(|c| match c {
         Constraint::SizeExact(n) | Constraint::SizeRange { min: Some(n), .. } => {
             sized_value(&a.ty, *n, opts)
@@ -3806,6 +3831,11 @@ fn emit_struct_roundtrip(
             }
             (Occurrence::Required, _) if regexp_value(f, opts).is_some() => {
                 regexp_value(f, opts).expect("checked")
+            }
+            (Occurrence::Required, TypeRef::Primitive(_))
+                if float_value(&f.ty, &f.constraints, 1.5).is_some() =>
+            {
+                float_value(&f.ty, &f.constraints, 1.5).expect("checked")
             }
             (Occurrence::Required, TypeRef::Named(n)) => {
                 if let Some(v) = tstr_test_value_for(n, module, opts) {

@@ -389,15 +389,20 @@ fn constrained(cx: &Cx, ty: &TypeRef, constraints: &[Constraint]) -> String {
             Constraint::ValueRangeF64 {
                 min,
                 max,
-                inclusive,
+                min_inclusive,
+                max_inclusive,
             } if numeric => {
                 if let Some(lo) = min {
-                    s.push_str(&format!(".gte({})", crate::float_text(*lo)));
+                    s.push_str(&format!(
+                        ".{}({})",
+                        if *min_inclusive { "gte" } else { "gt" },
+                        crate::float_text(*lo)
+                    ));
                 }
                 if let Some(hi) = max {
                     s.push_str(&format!(
                         ".{}({})",
-                        if *inclusive { "lte" } else { "lt" },
+                        if *max_inclusive { "lte" } else { "lt" },
                         crate::float_text(*hi)
                     ));
                 }

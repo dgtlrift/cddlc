@@ -41,7 +41,7 @@ fn literal_fits(v: &LiteralValue, p: &Primitive) -> bool {
 }
 
 /// A float as a Dart double literal.
-fn dart_float(f: f64) -> String {
+pub(crate) fn dart_float(f: f64) -> String {
     let s = format!("{f:?}");
     if s.contains(['.', 'e', 'E']) || !f.is_finite() {
         s
@@ -120,14 +120,16 @@ fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<String> {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } if is_float(p) => {
+            let (ge, le) = cddlc_codegen::float_cmp(*min_inclusive, *max_inclusive);
             let mut parts = Vec::new();
             if let Some(lo) = min {
-                parts.push(format!("{v} >= {}", dart_float(*lo)));
+                parts.push(format!("{v} {ge} {}", dart_float(*lo)));
             }
             if let Some(hi) = max {
-                parts.push(format!("{v} {} {}", lt(*inclusive), dart_float(*hi)));
+                parts.push(format!("{v} {le} {}", dart_float(*hi)));
             }
             join(parts)
         }
@@ -204,8 +206,15 @@ fn describe(c: &Constraint) -> String {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
-        } => bounds("value", *min, *max, *inclusive),
+            min_inclusive,
+            max_inclusive,
+        } => cddlc_codegen::float_bounds_description(
+            "value",
+            *min,
+            *max,
+            *min_inclusive,
+            *max_inclusive,
+        ),
         Constraint::Eq(v) => format!("must equal {}", literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", literal_text(v)),
         Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),

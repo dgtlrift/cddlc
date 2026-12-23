@@ -2301,6 +2301,14 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
                 Some(TypeDef::Map(m)) => test_table_for(m, opts),
                 _ => test_default_for(&f.ty, &f.occurrence, opts),
             },
+            // A float inside its bounds (dgtlrift/cddlc#360).
+            (TypeRef::Primitive(_), Occurrence::Required)
+                if cddlc_ir::float_range_sample(&f.constraints, 0.0).is_some() =>
+            {
+                crate::constraints::dart_float(
+                    cddlc_ir::float_range_sample(&f.constraints, 0.0).expect("checked"),
+                )
+            }
             _ => test_default_for(&f.ty, &f.occurrence, opts),
         };
         w.line(&format!("{fname}: {default},"));

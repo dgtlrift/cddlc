@@ -34,7 +34,14 @@ pub fn lower_type_op(
                     None => {}
                 }
             }
-            lower_control_op(&op.node, &operand.node, rule_name, regex_hook, warnings)
+            lower_control_op(
+                &op.node,
+                &operand.node,
+                rule_name,
+                regex_hook,
+                float_base(base),
+                warnings,
+            )
         }
     }
 }
@@ -226,7 +233,8 @@ fn lower_range(
                     Constraint::ValueRangeF64 {
                         min: Some(lo),
                         max: Some(hi),
-                        inclusive,
+                        min_inclusive: true,
+                        max_inclusive: inclusive,
                     }
                 }
                 (None, LiteralValue::Uint(hi)) => Constraint::ValueRangeUint {
@@ -242,7 +250,8 @@ fn lower_range(
                 (None, LiteralValue::Float(hi)) => Constraint::ValueRangeF64 {
                     min: None,
                     max: Some(hi),
-                    inclusive,
+                    min_inclusive: true,
+                    max_inclusive: inclusive,
                 },
                 _ => {
                     return Err(IrError::BadRangeConstraint {
@@ -265,15 +274,16 @@ fn lower_control_op(
     operand: &Type2,
     rule_name: &str,
     regex_hook: Option<&str>,
+    float_base: bool,
     warnings: &mut Vec<IrWarning>,
 ) -> Result<Vec<Constraint>, IrError> {
     match op {
         CtlOp::Size => lower_size(operand, rule_name),
 
-        CtlOp::Lt => numeric_bound(operand, rule_name, BoundSide::Lt),
-        CtlOp::Le => numeric_bound(operand, rule_name, BoundSide::Le),
-        CtlOp::Gt => numeric_bound(operand, rule_name, BoundSide::Gt),
-        CtlOp::Ge => numeric_bound(operand, rule_name, BoundSide::Ge),
+        CtlOp::Lt => numeric_bound(operand, rule_name, BoundSide::Lt, float_base),
+        CtlOp::Le => numeric_bound(operand, rule_name, BoundSide::Le, float_base),
+        CtlOp::Gt => numeric_bound(operand, rule_name, BoundSide::Gt, float_base),
+        CtlOp::Ge => numeric_bound(operand, rule_name, BoundSide::Ge, float_base),
 
         CtlOp::Eq => Ok(vec![Constraint::Eq(require_literal_value(
             operand, rule_name, ".eq",
@@ -434,12 +444,55 @@ enum BoundSide {
     Ge,
 }
 
+/// A float's bound: `.gt` and `.lt` exclude it, `.ge` and `.le` include it.
+fn float_bound(f: f64, side: &BoundSide) -> Constraint {
+    let (min, max, inclusive) = match side {
+        BoundSide::Lt => (None, Some(f), false),
+        BoundSide::Le => (None, Some(f), true),
+        BoundSide::Gt => (Some(f), None, false),
+        BoundSide::Ge => (Some(f), None, true),
+    };
+    Constraint::ValueRangeF64 {
+        min,
+        max,
+        min_inclusive: min.is_none() || inclusive,
+        max_inclusive: max.is_none() || inclusive,
+    }
+}
+
+/// Whether `base` is one of the prelude's floats (`float`, `float16`,
+/// `float32-64`, ...).
+fn float_base(base: &Type2) -> bool {
+    matches!(base, Type2::Typename { name, args } if args.is_empty() && matches!(
+        name.node.as_str(),
+        "float" | "float16" | "float32" | "float64" | "float16-32" | "float32-64"
+    ))
+}
+
 fn numeric_bound(
     operand: &Type2,
     rule_name: &str,
     side: BoundSide,
+    float_base: bool,
 ) -> Result<Vec<Constraint>, IrError> {
     let v = require_literal(operand, rule_name, "numeric bound")?;
+
+    // On a float, every bound is a float's, whatever its literal: `float .gt 0`
+    // is `> 0.0`, not the integers' `>= 1` (dgtlrift/cddlc#360).
+    if float_base {
+        let f = match v {
+            Value::Uint(n) => *n as f64,
+            Value::Int(n) => *n as f64,
+            Value::Float(f) => *f,
+            _ => {
+                return Err(IrError::BadRangeConstraint {
+                    rule: rule_name.to_owned(),
+                    reason: "numeric bound operand must be a number literal".into(),
+                })
+            }
+        };
+        return Ok(vec![float_bound(f, &side)]);
+    }
 
     // Normalise: a uint literal that fits an i64 becomes ValueRangeInt, so it
     // merges with int bounds in the backends; one past i64::MAX stays
@@ -479,27 +532,7 @@ fn numeric_bound(
             max: None,
             inclusive: true,
         },
-        // Float bounds
-        (Value::Float(f), BoundSide::Lt) => Constraint::ValueRangeF64 {
-            min: None,
-            max: Some(*f),
-            inclusive: false,
-        },
-        (Value::Float(f), BoundSide::Le) => Constraint::ValueRangeF64 {
-            min: None,
-            max: Some(*f),
-            inclusive: true,
-        },
-        (Value::Float(f), BoundSide::Gt) => Constraint::ValueRangeF64 {
-            min: Some(*f),
-            max: None,
-            inclusive: false,
-        },
-        (Value::Float(f), BoundSide::Ge) => Constraint::ValueRangeF64 {
-            min: Some(*f),
-            max: None,
-            inclusive: true,
-        },
+        (Value::Float(f), side) => float_bound(*f, side),
         _ => {
             return Err(IrError::BadRangeConstraint {
                 rule: rule_name.to_owned(),

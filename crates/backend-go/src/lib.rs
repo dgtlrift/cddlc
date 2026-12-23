@@ -1994,12 +1994,13 @@ fn go_check(c: &Constraint, p: &Primitive, x: &str) -> Option<String> {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } if is_float(p) => {
-            let le = if *inclusive { "<=" } else { "<" };
+            let (ge, le) = cddlc_codegen::float_cmp(*min_inclusive, *max_inclusive);
             let mut parts = Vec::new();
             if let Some(lo) = min {
-                parts.push(format!("{x} >= {lo:?}"));
+                parts.push(format!("{x} {ge} {lo:?}"));
             }
             if let Some(hi) = max {
                 parts.push(format!("{x} {le} {hi:?}"));
@@ -2098,8 +2099,15 @@ fn describe(c: &Constraint) -> String {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
-        } => bounds_description("value", *min, *max, *inclusive),
+            min_inclusive,
+            max_inclusive,
+        } => cddlc_codegen::float_bounds_description(
+            "value",
+            *min,
+            *max,
+            *min_inclusive,
+            *max_inclusive,
+        ),
         Constraint::Eq(v) => format!("must equal {}", literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", literal_text(v)),
         Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
@@ -4656,6 +4664,19 @@ fn go_value(
                 }
                 (Constraint::ValueRangeUint { min: Some(lo), .. }, Primitive::Uint) => {
                     return format!("uint64({lo})")
+                }
+                // A float inside its bounds (dgtlrift/cddlc#360).
+                (Constraint::ValueRangeF64 { .. }, _) if is_float(p) => {
+                    let v =
+                        cddlc_ir::float_range_sample(constraints, if explicit { 1.5 } else { 0.0 });
+                    if let Some(v) = v {
+                        let width = if matches!(p, Primitive::Float16 | Primitive::Float32) {
+                            "float32"
+                        } else {
+                            "float64"
+                        };
+                        return format!("{width}({v:?})");
+                    }
                 }
                 // Only an upper bound: the largest value under it.
                 (

@@ -1059,14 +1059,16 @@ fn swift_check(cx: &Cx, c: &Constraint, p: &Primitive, x: &str) -> Option<String
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } if is_float(p) => {
+            let (ge, le) = cddlc_codegen::float_cmp(*min_inclusive, *max_inclusive);
             let mut parts = Vec::new();
             if let Some(lo) = min {
-                parts.push(format!("{x} >= {}", swift_float(*lo)));
+                parts.push(format!("{x} {ge} {}", swift_float(*lo)));
             }
             if let Some(hi) = max {
-                parts.push(format!("{x} {} {}", lt(*inclusive), swift_float(*hi)));
+                parts.push(format!("{x} {le} {}", swift_float(*hi)));
             }
             join(parts)
         }
@@ -1131,8 +1133,15 @@ fn describe(c: &Constraint) -> String {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
-        } => bounds_description("value", *min, *max, *inclusive),
+            min_inclusive,
+            max_inclusive,
+        } => cddlc_codegen::float_bounds_description(
+            "value",
+            *min,
+            *max,
+            *min_inclusive,
+            *max_inclusive,
+        ),
         Constraint::Eq(v) => format!("must equal {}", literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", literal_text(v)),
         Constraint::Bits(_) => "has a bit .bits doesn't allow".into(),

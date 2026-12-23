@@ -521,15 +521,21 @@ impl Sampler<'_> {
                     if let Constraint::ValueRangeF64 {
                         min,
                         max,
-                        inclusive,
+                        min_inclusive,
+                        max_inclusive,
                     } = c
                     {
                         if let Some(m) = min {
-                            lo = lo.max(*m);
+                            // An exclusive lower bound: a little above it.
+                            lo = lo.max(if *min_inclusive {
+                                *m
+                            } else {
+                                *m + (m.abs() * 1e-9).max(1e-9)
+                            });
                         }
                         if let Some(m) = max {
                             // An exclusive upper bound: a little below it.
-                            hi = hi.min(if *inclusive {
+                            hi = hi.min(if *max_inclusive {
                                 *m
                             } else {
                                 *m - (m.abs() * 1e-9).max(1e-9)

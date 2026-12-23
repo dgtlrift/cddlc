@@ -85,6 +85,43 @@ fn test_range_constraint() {
     }
 }
 
+/// A bound on a float is a float's, whatever its literal, and `.gt`/`.lt`
+/// exclude it (dgtlrift/cddlc#360).
+#[test]
+fn float_bounds_stay_float_and_exclusive() {
+    let m =
+        compile("p = float32 .gt 0\nq = float64 .gt 0.0\nr = float .lt 1\ns = float .ge 0.5 .le 2");
+    let constraints = |name: &str| match m.get(name) {
+        Some(TypeDef::Alias(a)) => a.constraints.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let f64_range = |min, max, min_inclusive, max_inclusive| Constraint::ValueRangeF64 {
+        min,
+        max,
+        min_inclusive,
+        max_inclusive,
+    };
+    assert_eq!(
+        constraints("p"),
+        vec![f64_range(Some(0.0), None, false, true)]
+    );
+    assert_eq!(
+        constraints("q"),
+        vec![f64_range(Some(0.0), None, false, true)]
+    );
+    assert_eq!(
+        constraints("r"),
+        vec![f64_range(None, Some(1.0), true, false)]
+    );
+    assert_eq!(
+        constraints("s"),
+        vec![
+            f64_range(Some(0.5), None, true, true),
+            f64_range(None, Some(2.0), true, true)
+        ]
+    );
+}
+
 #[test]
 fn test_uint_range() {
     let m = compile("port = uint .ge 1 .le 65535");

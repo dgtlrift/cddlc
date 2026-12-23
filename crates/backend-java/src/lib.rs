@@ -870,12 +870,13 @@ fn java_check(c: &Constraint, p: &Primitive, x: &str) -> Option<String> {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } if is_float(p) => {
-            let le = if *inclusive { "<=" } else { "<" };
+            let (ge, le) = cddlc_codegen::float_cmp(*min_inclusive, *max_inclusive);
             let mut parts = Vec::new();
             if let Some(lo) = min {
-                parts.push(format!("{x} >= {lo:?}"));
+                parts.push(format!("{x} {ge} {lo:?}"));
             }
             if let Some(hi) = max {
                 parts.push(format!("{x} {le} {hi:?}"));
@@ -951,8 +952,15 @@ fn describe(c: &Constraint) -> String {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
-        } => bounds_description("value", *min, *max, *inclusive),
+            min_inclusive,
+            max_inclusive,
+        } => cddlc_codegen::float_bounds_description(
+            "value",
+            *min,
+            *max,
+            *min_inclusive,
+            *max_inclusive,
+        ),
         Constraint::Eq(v) => format!("must equal {}", literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", literal_text(v)),
         Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
@@ -1070,12 +1078,9 @@ fn constraint_annotations(c: &Constraint, p: &Primitive) -> Vec<String> {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
-        } if is_float(p) => decimal_bounds(
-            min.map(|v| format!("{v:?}")),
-            max.map(|v| format!("{v:?}")),
-            *inclusive,
-        ),
+            min_inclusive,
+            max_inclusive,
+        } if is_float(p) => float_decimal_bounds(*min, *max, *min_inclusive, *max_inclusive),
         Constraint::Eq(LiteralValue::Bool(true)) if matches!(p, Primitive::Bool) => {
             vec![format!("@{BV}.AssertTrue")]
         }
@@ -1108,6 +1113,30 @@ fn decimal_bounds(min: Option<String>, max: Option<String>, inclusive: bool) -> 
         out.push(format!(
             "@{BV}.DecimalMax(value = {}, inclusive = {inclusive})",
             java_str(&hi)
+        ));
+    }
+    out
+}
+
+/// A float range's Bean Validation bounds: either can be exclusive
+/// (dgtlrift/cddlc#360).
+fn float_decimal_bounds(
+    min: Option<f64>,
+    max: Option<f64>,
+    min_inclusive: bool,
+    max_inclusive: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(lo) = min {
+        out.push(format!(
+            "@{BV}.DecimalMin(value = {}, inclusive = {min_inclusive})",
+            java_str(&format!("{lo:?}"))
+        ));
+    }
+    if let Some(hi) = max {
+        out.push(format!(
+            "@{BV}.DecimalMax(value = {}, inclusive = {max_inclusive})",
+            java_str(&format!("{hi:?}"))
         ));
     }
     out
@@ -3436,6 +3465,19 @@ fn java_value(
                     } else {
                         *hi as i128 - 1
                     });
+                }
+                // A float inside its bounds (dgtlrift/cddlc#360).
+                (Constraint::ValueRangeF64 { .. }, _) if is_float(p) => {
+                    let v =
+                        cddlc_ir::float_range_sample(constraints, if explicit { 1.5 } else { 0.0 });
+                    if let Some(v) = v {
+                        let suffix = if matches!(p, Primitive::Float16 | Primitive::Float32) {
+                            "f"
+                        } else {
+                            ""
+                        };
+                        return format!("{v:?}{suffix}");
+                    }
                 }
                 _ => {}
             }
