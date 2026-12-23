@@ -844,13 +844,13 @@ where
     B: Backend,
     F: Fn(&Path, &Vec<GeneratedFile>, &str) -> BuildOutcome,
 {
-    let mut outcomes = Vec::new();
     // `CDDLC_BUILDTEST_SCHEMAS=records,tagged` builds just those.
     let only: Option<Vec<String>> = std::env::var("CDDLC_BUILDTEST_SCHEMAS")
         .ok()
         .filter(|v| !v.is_empty())
         .map(|v| v.split(',').map(|s| s.trim().to_owned()).collect());
 
+    let mut schemas = Vec::new();
     for (schema_name, schema_src) in SCHEMAS {
         if only
             .as_ref()
@@ -862,18 +862,31 @@ where
             eprintln!("  [{schema_name}] not for this backend or format");
             continue;
         }
-        eprint!("  [{schema_name}] generating ... ");
+        let files = generate_schema(schema_name, schema_src, backend, opts);
+        schemas.push((schema_name.to_string(), files));
+    }
+    build_schemas(&schemas, build_fn, work_root)
+}
 
-        let files = match generate_schema(schema_name, schema_src, backend, opts) {
-            Ok(f) => {
-                eprintln!("{} files", f.len());
-                f
-            }
+/// Builds each schema's generated files (or reports the error that kept it
+/// from generating), each in its own directory under `work_root`.
+pub fn build_schemas<F>(
+    schemas: &[(String, Result<Vec<GeneratedFile>, String>)],
+    build_fn: F,
+    work_root: &Path,
+) -> Vec<BuildOutcome>
+where
+    F: Fn(&Path, &Vec<GeneratedFile>, &str) -> BuildOutcome,
+{
+    let mut outcomes = Vec::new();
+    for (schema_name, files) in schemas {
+        let files = match files {
+            Ok(f) => f,
             Err(e) => {
-                eprintln!("CODEGEN ERROR");
+                eprintln!("  [{schema_name}] CODEGEN ERROR: {e}");
                 outcomes.push(BuildOutcome::CodegenError {
                     schema: schema_name.to_string(),
-                    error: e,
+                    error: e.clone(),
                 });
                 continue;
             }
@@ -882,9 +895,9 @@ where
         let schema_work_dir = work_root.join(schema_name);
         std::fs::create_dir_all(&schema_work_dir).expect("create work dir");
 
-        eprint!("  [{schema_name}] building  ... ");
+        eprint!("  [{schema_name}] building {} files ... ", files.len());
         let outcome =
-            build_with_retries(&schema_work_dir, &files, schema_name, &build_fn, &outcomes);
+            build_with_retries(&schema_work_dir, files, schema_name, &build_fn, &outcomes);
 
         match &outcome {
             BuildOutcome::Built { build_ms, .. } => eprintln!("OK ({build_ms}ms)"),

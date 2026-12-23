@@ -85,28 +85,40 @@ jobs:
         include:
         - lang: rust
           tests: test_build_rust test_build_rust_no_std test_build_rust_json
+          corpus: corpus_rust
         - lang: c
           tests: test_build_c test_build_c_json
+          corpus: corpus_c
         - lang: cpp
           tests: test_build_cpp test_build_cpp_json
+          corpus: corpus_cpp
         - lang: csharp
           tests: test_build_csharp test_build_csharp_json
+          corpus: corpus_csharp
         - lang: nodejs
           tests: test_build_nodejs test_build_zod
+          corpus: corpus_nodejs corpus_zod
         - lang: python
           tests: test_build_python test_build_python_json
+          corpus: corpus_python
         - lang: go
           tests: test_build_go test_build_go_json
+          corpus: corpus_go
         - lang: java
           tests: test_build_java test_build_java_json test_build_java_ee test_build_java_ee_json
+          corpus: corpus_java
         - lang: lua
           tests: test_build_lua test_build_lua_json
+          corpus: corpus_lua
         - lang: dart
           tests: test_build_dart test_build_dart_json
+          corpus: corpus_dart
         - lang: php
           tests: test_build_php test_build_php_json
+          corpus: corpus_php
         - lang: swift
           tests: test_build_swift test_build_swift_json
+          corpus: corpus_swift
 
     env:
       # A schema whose toolchain is missing fails instead of being skipped.
@@ -188,6 +200,10 @@ jobs:
       run: cargo build
     - name: Build tests
       run: cargo test -p backend-buildtest --test build_validation -- --ignored --exact --nocapture ${{ matrix.tests }}
+    # The published schemas (crates/cddlc/tests/corpus) that generate, built
+    # and tested the same way (dgtlrift/cddlc#143).
+    - name: Corpus build tests
+      run: cargo test -p backend-buildtest --test corpus_build -- --ignored --exact --nocapture ${{ matrix.corpus }}
     - name: Interop vectors
       # The Rust-encoded vectors, decoded and re-encoded byte for byte by each
       # language (no Dart harness yet).

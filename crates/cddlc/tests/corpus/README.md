@@ -1,7 +1,8 @@
 # Published CDDL corpus
 
 Schemas written by others, which `tests/corpus.rs` runs through cddlc
-(dgtlrift/cddlc#113). They are copied unchanged.
+(dgtlrift/cddlc#113), and `crates/backend-buildtest/tests/corpus_build.rs` builds in
+each language (dgtlrift/cddlc#143). They are copied unchanged; `cases.rs` lists them.
 
 | Directory | Source | License |
 |---|---|---|

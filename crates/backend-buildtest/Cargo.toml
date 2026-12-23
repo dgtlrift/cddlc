@@ -32,3 +32,5 @@ backend-swift  = { workspace = true }
 backend-dart   = { workspace = true }
 backend-rust   = { workspace = true }
 backend-schema = { workspace = true }
+# The corpus build test loads the published schemas as `cddlc generate` does.
+cddlc          = { path = "../cddlc" }
