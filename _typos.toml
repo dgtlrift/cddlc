@@ -1,0 +1,25 @@
+# Spelling check (https://github.com/crate-ci/typos; dgtlrift/cddlc#334).
+# CI runs it on the tree and on the generated code
+# (scripts/check-generated-format.sh); scripts/test-all.sh runs it when it's
+# installed (`cargo install typos-cli`).
+
+[files]
+extend-exclude = [
+    # Published RFCs' CDDL, as published: not ours to fix.
+    "crates/cddlc/tests/corpus/",
+    # Generated Zod tests' sample values: random text (`"Ω_/ba"`).
+    "samples.test.ts",
+]
+
+[default.extend-words]
+# COSE, CBOR Object Signing and Encryption (RFC 9052).
+cose = "cose"
+# `lits`: literals, a variable in the Node.js backend.
+lits = "lits"
+# `2nd` and `m2nd` (a member key starting with a digit), and the `nd` of C's
+# decimal conversion in its runtime.
+nd = "nd"
+# `AllocStrat`, the allocation strategy (cddlc-codegen).
+strat = "strat"
+# A parser test's member name, misspelled on purpose.
+feild = "feild"

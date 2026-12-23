@@ -141,11 +141,12 @@ cddlc="$root/target/debug/cddlc"
 # ── Groups ────────────────────────────────────────────────────────────────────
 
 # The steps of a group: `build <test>`, `interop <lang>`, `fmt` (rustfmt's
-# check: cddlc's sources are formatted; dgtlrift/cddlc#231) or `workspace`.
+# check: cddlc's sources are formatted; dgtlrift/cddlc#231), `typos` (the
+# spelling check, when typos is installed; dgtlrift/cddlc#334) or `workspace`.
 steps_of() {
     local i=$interop
     case "$1" in
-        workspace) echo "fmt"; echo "workspace" ;;
+        workspace) echo "fmt"; echo "typos"; echo "workspace" ;;
         rust)    echo "build rust"; echo "build rust_json"; echo "build rust_no_std"; (( i )) && echo "interop rust" ;;
         c)       echo "build c"; echo "build c_json"; (( i )) && echo "interop c" ;;
         cpp)     echo "build cpp"; echo "build cpp_json"; (( i )) && echo "interop cpp" ;;
@@ -182,6 +183,9 @@ run_group() {
         start=$(date +%s)
         case "$kind" in
             fmt)       cargo fmt --all --check >"$log" 2>&1 ;;
+            # Reported, not failed, without typos, as a missing toolchain is.
+            typos)     if command -v typos >/dev/null 2>&1; then typos >"$log" 2>&1
+                       else echo "typos: skipped, not installed (cargo install typos-cli)" >"$log"; fi ;;
             workspace) TMPDIR="$tmp" cargo test -q --workspace --no-fail-fast >"$log" 2>&1 ;;
             # The scripts' own unit tests (scripts/tests).
             scripts)   "${CDDLC_PYTHON:-python3}" -m unittest discover -s scripts/tests >"$log" 2>&1 ;;

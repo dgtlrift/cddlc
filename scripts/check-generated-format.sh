@@ -13,6 +13,10 @@
 #   black --check             every .py file      ($PYTHON -m black)
 #   prettier --check .        in each TypeScript package  ($PRETTIER)
 #
+# and, when typos (https://github.com/crate-ci/typos) is installed, its
+# spelling check over every language's code for every reference schema
+# (dgtlrift/cddlc#334): a misspelling in an emitter, caught once.
+#
 # Usage: scripts/check-generated-format.sh
 #   PYTHON    a Python with black (default: python3)
 #   PRETTIER  the prettier command (default: npx --no-install prettier)
@@ -74,6 +78,22 @@ while IFS= read -r -d '' pkg; do
         failed=1
     fi
 done < <(find "$out" -name package.json -print0)
+
+if command -v typos >/dev/null 2>&1; then
+    echo "check-generated-format: typos"
+    for schema in crates/backend-buildtest/schemas/*.cddl; do
+        name=$(basename "$schema" .cddl)
+        for lang in c cpp csharp java lua dart php swift json-schema; do
+            "$cddlc" generate "$schema" -l "$lang" -o "$out/$name-$lang" >/dev/null 2>&1 || true
+        done
+    done
+    if ! typos --config _typos.toml "$out"; then
+        echo "  typos found misspellings in generated code (or add a word to _typos.toml)"
+        failed=1
+    fi
+else
+    echo "check-generated-format: typos not installed, skipped (cargo install typos-cli)"
+fi
 
 # $(( )): BSD wc pads its count with spaces.
 counts="$(( $(find "$out" -name '*.go' | wc -l) )) Go, $(( $(find "$out" -name '*.rs' | wc -l) )) Rust, $(( $(find "$out" -name '*.py' | wc -l) )) Python, $(( $(find "$out" -name package.json | wc -l) )) TypeScript packages"
