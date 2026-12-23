@@ -802,9 +802,18 @@ and the test fails when one starts working, so the list stays current.
   (`{ a: uint // b: tstr }`, or a group `g = (a // b)` used in one) is a choice between maps
   or arrays, one per alternative, up to 256 of them. Alternatives that differ by a text literal
   under one key (`method: "browser.close"` / `method: "session.end"`) are named after it
-  (`<rule>-browser.close`); others are numbered (`<rule>-alt1`, ...). A repeated group in a
-  map (`{ * g }`), and a socket extended by more than one `//=` with choices, are rejected as
-  unsupported; several `//=` extensions of one socket add members rather than alternatives.
+  (`<rule>-browser.close`); others are numbered (`<rule>-alt1`, ...). A socket extended by
+  more than one `//=` with choices is rejected as unsupported; several `//=` extensions of one
+  socket add members rather than alternatives.
+- **A repeated group in a map** (`{ * g }`, `{ + (k: v) }`, `{ * $$ext }`; #135) is its
+  members, each repeated as the group is. A map holds a key once, so a member with a fixed
+  key is optional when the group may be absent, required when it must appear, and an error
+  when it must appear twice or more; a member with a computed key holds as many entries as
+  the repeats give (`* (label => tstr)` is `* label => tstr`, and `2*3 (1*2 tstr => uint)`
+  is `2*6 tstr => uint`). A group choice or socket repeated any number of times
+  (`* $$ext`) is all of its alternatives' members, each so repeated, and one nothing
+  extends is no members. A group choice that must appear (`+ (a // b)`) is rejected as
+  unsupported.
 - **A repeated group in an array** (`[* (a: uint, b: tstr)]`, or `[+ pair]` for a group rule
   `pair`) is a list of `<rule>-entry` records whose members sit inline: `[1, "x", 2, "y"]` holds
   two. Each repetition must have the same members, so a group with optional or repeated
