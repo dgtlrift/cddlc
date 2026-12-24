@@ -31,6 +31,10 @@ impl Backend for CSharpBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "C#", true)?;
         cddlc_codegen::check_several_rests(module, "C# (JSON)", !opts.is_json())?;
         // A rule whose class would clash with a member of its JSON converter
@@ -4279,12 +4283,13 @@ fn cs_constraint_check(c: &Constraint, expr: &str, ty: &TypeRef) -> Option<Strin
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } if is_float => {
-            let le = if *inclusive { "<=" } else { "<" };
+            let (ge, le) = cddlc_codegen::float_cmp(*min_inclusive, *max_inclusive);
             let mut parts = Vec::new();
             if let Some(lo) = min {
-                parts.push(format!("{expr} >= {lo:?}"));
+                parts.push(format!("{expr} {ge} {lo:?}"));
             }
             if let Some(hi) = max {
                 parts.push(format!("{expr} {le} {hi:?}"));
@@ -4930,6 +4935,14 @@ fn cs_valid_constrained_value(
         (Primitive::Tstr, Some(n)) => return format!("new string('a', {n})"),
         (Primitive::Bstr, Some(n)) => return format!("new byte[{n}]"),
         _ => {}
+    }
+    // A float inside its bounds (dgtlrift/cddlc#360).
+    if let Some(v) = cddlc_ir::float_range_sample(constraints, 0.0) {
+        match p {
+            Primitive::Float32 | Primitive::Float16 => return format!("{v:?}f"),
+            Primitive::Float64 | Primitive::Float => return format!("{v:?}"),
+            _ => {}
+        }
     }
     // Ranges: the lower bound, or 0 when it's allowed, or the upper bound.
     for c in constraints {

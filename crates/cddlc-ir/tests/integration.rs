@@ -85,6 +85,117 @@ fn test_range_constraint() {
     }
 }
 
+/// A bound on a float is a float's, whatever its literal, and `.gt`/`.lt`
+/// exclude it (dgtlrift/cddlc#360).
+#[test]
+fn float_bounds_stay_float_and_exclusive() {
+    let m =
+        compile("p = float32 .gt 0\nq = float64 .gt 0.0\nr = float .lt 1\ns = float .ge 0.5 .le 2");
+    let constraints = |name: &str| match m.get(name) {
+        Some(TypeDef::Alias(a)) => a.constraints.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let f64_range = |min, max, min_inclusive, max_inclusive| Constraint::ValueRangeF64 {
+        min,
+        max,
+        min_inclusive,
+        max_inclusive,
+    };
+    assert_eq!(
+        constraints("p"),
+        vec![f64_range(Some(0.0), None, false, true)]
+    );
+    assert_eq!(
+        constraints("q"),
+        vec![f64_range(Some(0.0), None, false, true)]
+    );
+    assert_eq!(
+        constraints("r"),
+        vec![f64_range(None, Some(1.0), true, false)]
+    );
+    assert_eq!(
+        constraints("s"),
+        vec![
+            f64_range(Some(0.5), None, true, true),
+            f64_range(None, Some(2.0), true, true)
+        ]
+    );
+}
+
+/// `~` on a tag is its content's type (RFC 8610 §3.7, dgtlrift/cddlc#435):
+/// the prelude's `~time` is `number`, a rule's `~etime` is its map, a type of
+/// its own, and in an array `~duration` is one item.
+#[test]
+fn unwrapping_a_tag_gives_its_content() {
+    let m = compile(
+        "r = { 1: ~time, ? 2: ~etime / null }\n\
+         etime = #6.1001({* int => any})\n\
+         duration = #6.1002({* int => any})\n\
+         period = [~etime / null, ?~duration]\n\
+         bare = ~stamp\n\
+         stamp = #6.7(uint)",
+    );
+    let Some(TypeDef::Struct(r)) = m.get("r") else {
+        panic!("r: {:?}", m.get("r"));
+    };
+    assert_eq!(
+        r.fields[0].ty,
+        TypeRef::Choice(vec![
+            TypeRef::Primitive(Primitive::Int),
+            TypeRef::Primitive(Primitive::Float)
+        ])
+    );
+    assert!(
+        matches!(&r.fields[1].ty, TypeRef::Choice(c) if c.contains(&TypeRef::Named("etime-content".into()))),
+        "{:?}",
+        r.fields[1].ty
+    );
+    assert!(matches!(m.get("etime-content"), Some(TypeDef::Map(mp)) if mp.tagged.is_none()));
+    assert!(m.get("period").is_some());
+    assert!(
+        matches!(m.get("bare"), Some(TypeDef::Alias(a)) if a.ty == TypeRef::Primitive(Primitive::Uint) && a.tagged.is_none()),
+        "{:?}",
+        m.get("bare")
+    );
+}
+
+/// `( literals ) .default x` is an enum of the literals (webdriver-bidi's
+/// `includeShadowTree`): the parentheses hold a type (dgtlrift/cddlc#435).
+#[test]
+fn parenthesized_literals_with_a_default_are_an_enum() {
+    let m = compile("r = { ? a: (\"x\" / \"y\") .default \"x\" }");
+    let Some(TypeDef::Struct(r)) = m.get("r") else {
+        panic!("{:?}", m.get("r"))
+    };
+    let TypeRef::Named(n) = &r.fields[0].ty else {
+        panic!("{:?}", r.fields[0].ty)
+    };
+    let Some(TypeDef::Enum(e)) = m.get(n) else {
+        panic!("{:?}", m.get(n))
+    };
+    let names: Vec<_> = e.variants.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["X", "Y"]);
+}
+
+/// A `.default` on one of a choice's literals (RFC 8727's `"site-uri" /
+/// "ext-value" .default "ipv6-addr"`) leaves them literals: an enum, not a
+/// choice of `tstr`s that lost them (dgtlrift/cddlc#437).
+#[test]
+fn a_default_on_a_literal_keeps_the_choice_an_enum() {
+    let m = compile("r = { a: \"x\" / \"y\" .default \"y\" }");
+    let Some(TypeDef::Struct(r)) = m.get("r") else {
+        panic!("{:?}", m.get("r"))
+    };
+    let TypeRef::Named(n) = &r.fields[0].ty else {
+        panic!("{:?}", r.fields[0].ty)
+    };
+    let Some(TypeDef::Enum(e)) = m.get(n) else {
+        panic!("{:?}", m.get(n))
+    };
+    let names: Vec<_> = e.variants.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["X", "Y"]);
+}
+
 #[test]
 fn test_uint_range() {
     let m = compile("port = uint .ge 1 .le 65535");
@@ -1133,7 +1244,10 @@ fn group_inlining_limits() {
             "a group choice that must appear in a map",
         ),
         ("r = { g }\ng = ( a: uint, g )\n", "includes itself"),
-        ("r = { ~t }\nt = uint\n", "other than a map or array"),
+        (
+            "r = { ~t }\nt = uint\n",
+            "other than a map, an array or a tag",
+        ),
     ] {
         let parsed = parse_cddl(src, PathBuf::from("test.cddl")).unwrap();
         let err = cddlc_ir::lower(&parsed.value, 16, 64)

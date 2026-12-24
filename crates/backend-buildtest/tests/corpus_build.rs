@@ -28,16 +28,33 @@ use cases::{Case, Expect, CASES, INT_KEYED_OTHERS};
 /// it fails in. A listed one that starts building fails the test, so the list
 /// stays current.
 const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
+    // Generates since `~` unwraps a tag (#435). Rust's test value for
+    // `etime-detailed`'s `nint / text`-keyed other entries has a text key;
+    // Swift rejects an other entry with a named member's key; Node.js's
+    // TypeScript doesn't narrow `unknown` for `~time/~duration`. (Its
+    // `Etime`/`etime` names no longer clash, #437.)
+    (
+        "rfc9581",
+        435,
+        &[
+            "rust cbor",
+            "csharp cbor",
+            "nodejs cbor",
+            "python cbor",
+            "go cbor",
+            "java cbor",
+            "lua cbor",
+            "php cbor",
+            "swift cbor",
+        ],
+    ),
     (
         "rfc8727",
         437,
         &[
-            "rust cbor",
-            "rust json",
             "c cbor",
             "c json",
             "cpp cbor",
-            "cpp json",
             "csharp cbor",
             "csharp json",
             "nodejs cbor",
@@ -50,11 +67,8 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "java json",
             "lua cbor",
             "lua json",
-            "dart cbor",
-            "dart json",
             "php cbor",
             "php json",
-            "swift cbor",
             "swift json",
         ],
     ),
@@ -460,7 +474,11 @@ fn case_name(case: &Case) -> String {
 fn generates(case: &Case, lang: &str, format: &str) -> bool {
     match case.expect {
         Expect::Ok => true,
-        Expect::IntKeyedOthers => format == "cbor" && INT_KEYED_OTHERS.contains(&lang),
+        Expect::IntKeyedOthers(refused) => {
+            format == "cbor"
+                && INT_KEYED_OTHERS.contains(&lang)
+                && !refused.iter().any(|(l, ..)| *l == lang)
+        }
         Expect::Fails(..) => false,
     }
 }

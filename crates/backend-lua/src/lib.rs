@@ -38,6 +38,10 @@ impl Backend for LuaBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Lua", true)?;
         cddlc_codegen::check_several_rests(module, "Lua (JSON)", !opts.is_json())?;
         let name = module.name.as_str();
@@ -581,18 +585,16 @@ fn lua_check(c: &Constraint, p: &Primitive, x: &str) -> Option<String> {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } if is_float(p) => {
+            let (ge, le) = cddlc_codegen::float_cmp(*min_inclusive, *max_inclusive);
             let mut parts = Vec::new();
             if let Some(lo) = min {
-                parts.push(format!("{x} >= {}", lua_float(*lo)));
+                parts.push(format!("{x} {ge} {}", lua_float(*lo)));
             }
             if let Some(hi) = max {
-                parts.push(format!(
-                    "{x} {} {}",
-                    if *inclusive { "<=" } else { "<" },
-                    lua_float(*hi)
-                ));
+                parts.push(format!("{x} {le} {}", lua_float(*hi)));
             }
             join(parts)
         }
@@ -655,8 +657,15 @@ fn describe(c: &Constraint) -> String {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
-        } => bounds_description("value", *min, *max, *inclusive),
+            min_inclusive,
+            max_inclusive,
+        } => cddlc_codegen::float_bounds_description(
+            "value",
+            *min,
+            *max,
+            *min_inclusive,
+            *max_inclusive,
+        ),
         Constraint::Eq(v) => format!("must equal {}", literal_text(v)),
         Constraint::Ne(v) => format!("must not equal {}", literal_text(v)),
         Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
@@ -2603,6 +2612,14 @@ fn lua_value(
                 }
                 (Constraint::ValueRangeUint { min: Some(lo), .. }, Primitive::Uint) => {
                     return lua_int(*lo as i128)
+                }
+                // A float inside its bounds (dgtlrift/cddlc#360).
+                (Constraint::ValueRangeF64 { .. }, _) if is_float(p) => {
+                    let v =
+                        cddlc_ir::float_range_sample(constraints, if explicit { 1.5 } else { 0.0 });
+                    if let Some(v) = v {
+                        return lua_float(v);
+                    }
                 }
                 // Only an upper bound: the largest value under it.
                 (

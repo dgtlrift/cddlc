@@ -74,6 +74,10 @@ pub fn generate(
     langs: &InteropLangs,
     opts: &CodegenOptions,
 ) -> Vec<GeneratedFile> {
+    // A type whose name would be another's, whatever its case, is
+    // `<name>-2` (dgtlrift/cddlc#437).
+    let unclashed = cddlc_codegen::unclash_type_names(module);
+    let module = &unclashed;
     let name = module.name.as_str();
     let dir = format!("{name}-interop");
     let vectors = collect_vectors(module, opts);
@@ -1098,6 +1102,16 @@ fn valid_alias_val(constraints: &[Constraint], ty: &TypeRef) -> FieldVal {
             && encode_field_val(&mut enc, &content).is_some()
         {
             return FieldVal::Item(buf);
+        }
+    }
+    // A float inside its bounds (dgtlrift/cddlc#360).
+    if let Some(v) = cddlc_ir::float_range_sample(constraints, 0.0) {
+        if let FieldVal::Float { single, half, .. } = default_field_val(ty) {
+            return FieldVal::Float {
+                value: v,
+                single,
+                half,
+            };
         }
     }
     for c in constraints {

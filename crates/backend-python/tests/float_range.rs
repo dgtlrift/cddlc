@@ -85,5 +85,6 @@ fn the_generated_tests_use_a_float_in_range() {
         .expect("the tests")
         .content;
     assert!(tests.contains("Rr(x=0.5, y=None)"), "{tests}");
-    assert!(tests.contains("Rr(x=0.5, y=0.5)"), "{tests}");
+    // The explicit sample keeps 1.5 when it's in range (dgtlrift/cddlc#360).
+    assert!(tests.contains("Rr(x=0.5, y=1.5)"), "{tests}");
 }

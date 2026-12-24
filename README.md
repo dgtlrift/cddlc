@@ -107,6 +107,10 @@ mod sensor {
 }
 ```
 
+The module needs no features in the crate that includes it: its `std` or `no_std` (`.no_std(true)`)
+form, and its decode errors (which need a heap, so only with std), are settled when it's
+generated.
+
 `cddlc::load` and `cddlc::generate` do the same in memory, for any language; see
 [`crates/cddlc`](crates/cddlc/README.md). [docs/build-rs.md](docs/build-rs.md) is a guide for
 integrators: what regenerates when, generating code for other languages from the same schema,
@@ -957,6 +961,13 @@ cddlc/
 cddlc's sources are formatted by rustfmt: run `cargo fmt --all` before
 committing. CI and `scripts/test-all.sh` run `cargo fmt --all --check`, which
 fails, printing the changes it would make, when a file isn't formatted.
+
+Spelling is checked with [typos](https://github.com/crate-ci/typos) (`cargo install typos-cli`,
+then `typos` at the top of the repository). CI checks the tree, and the generated code in
+`scripts/check-generated-format.sh`, which catches a misspelling in an emitter once. `scripts/test-all.sh` runs it
+when it's installed. A word it flags that is right (COSE, a variable name) goes in
+`_typos.toml`'s `[default.extend-words]`; the published RFCs' CDDL in
+`crates/cddlc/tests/corpus/` isn't checked.
 
 Lists that many changes add to (the `pub use` lists in `cddlc-codegen`, the
 reserved-name lists) hold one item per line, sorted, with a trailing comma, and

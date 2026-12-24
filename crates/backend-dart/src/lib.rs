@@ -32,6 +32,10 @@ impl Backend for DartBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Dart", true)?;
         cddlc_codegen::check_several_rests(module, "Dart (JSON)", !opts.is_json())?;
         // A rule whose class would hide a type the generated code uses
@@ -1632,7 +1636,7 @@ fn emit_enum(w: &mut IndentWriter, module: &IrModule, e: &EnumDef, opts: &Codege
         if let TypeRef::Named(n) = &v.ty {
             w.line(&format!(
                 "typedef _{class_name}{} = {};",
-                to_pascal_case(&v.name),
+                dart_variant(&v.name),
                 to_pascal_case(n)
             ));
         }
@@ -1657,7 +1661,7 @@ fn emit_enum(w: &mut IndentWriter, module: &IrModule, e: &EnumDef, opts: &Codege
 
     // Named constructors for each variant
     for v in &e.variants {
-        let vname = to_pascal_case(&v.name);
+        let vname = dart_variant(&v.name);
         let kind_str = variant_kind_str(v);
         match &v.ty {
             // A text literal (`"on"`) is a constant; a `tstr` alternative holds
@@ -1725,7 +1729,7 @@ fn via_alias(expr: String, class_name: &str, v: &cddlc_ir::EnumVariant) -> Strin
     };
     let ty = format!("{}.", to_pascal_case(n));
     match expr.strip_prefix(&ty) {
-        Some(rest) => format!("_{class_name}{}.{rest}", to_pascal_case(&v.name)),
+        Some(rest) => format!("_{class_name}{}.{rest}", dart_variant(&v.name)),
         None => expr,
     }
 }
@@ -1788,7 +1792,7 @@ fn emit_enum_json(
     {
         w.line(&format!(
             "if (raw == null) return {class_name}.{};",
-            to_pascal_case(&v.name)
+            dart_variant(&v.name)
         ));
     }
     // String variants
@@ -1804,7 +1808,7 @@ fn emit_enum_json(
         for v in &e.variants {
             if matches!(&v.ty, TypeRef::Primitive(Primitive::Tstr)) && is_text_literal(v) {
                 let kind_str = variant_kind_str(v);
-                let vname = to_pascal_case(&v.name);
+                let vname = dart_variant(&v.name);
                 w.line(&format!("case {kind_str:?}: return {class_name}.{vname};"));
             }
         }
@@ -1816,7 +1820,7 @@ fn emit_enum_json(
         {
             Some(v) => w.line(&format!(
                 "default: return {class_name}.{}(raw);",
-                to_pascal_case(&v.name)
+                dart_variant(&v.name)
             )),
             None => w.line(&format!(
                 "default: throw ArgumentError('Unknown {class_name}: $raw');"
@@ -1845,7 +1849,7 @@ fn emit_enum_json(
             w.indent();
             for v in &int_variants {
                 let lit = variant_int_literal(&v.name).unwrap();
-                let vname = to_pascal_case(&v.name);
+                let vname = dart_variant(&v.name);
                 w.line(&format!("case {lit}: return {class_name}.{vname};"));
             }
             w.line(&format!(
@@ -2006,7 +2010,7 @@ fn emit_enum_cbor(
     {
         w.line(&format!(
             "if (v is CborNull) return {class_name}.{};",
-            to_pascal_case(&v.name)
+            dart_variant(&v.name)
         ));
     }
     // String variants
@@ -2022,7 +2026,7 @@ fn emit_enum_cbor(
         for v2 in &e.variants {
             if matches!(&v2.ty, TypeRef::Primitive(Primitive::Tstr)) && is_text_literal(v2) {
                 let kind_str = variant_kind_str(v2);
-                let vname = to_pascal_case(&v2.name);
+                let vname = dart_variant(&v2.name);
                 w.line(&format!("case {kind_str:?}: return {class_name}.{vname};"));
             }
         }
@@ -2034,7 +2038,7 @@ fn emit_enum_cbor(
         {
             Some(v) => w.line(&format!(
                 "default: return {class_name}.{}(v.toString());",
-                to_pascal_case(&v.name)
+                dart_variant(&v.name)
             )),
             None => w.line(&format!(
                 "default: throw DecodeError('one of the alternatives', v);"
@@ -2063,7 +2067,7 @@ fn emit_enum_cbor(
             w.indent();
             for v2 in &int_variants {
                 let lit = variant_int_literal(&v2.name).unwrap();
-                let vname = to_pascal_case(&v2.name);
+                let vname = dart_variant(&v2.name);
                 w.line(&format!("case {lit}: return {class_name}.{vname};"));
             }
             w.line(&format!(
@@ -2085,7 +2089,7 @@ fn emit_enum_cbor(
             {
                 w.line(&format!(
                     "return {class_name}.{}(v.toInt());",
-                    to_pascal_case(&v2.name)
+                    dart_variant(&v2.name)
                 ));
             }
         } else {
@@ -2301,6 +2305,14 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
                 Some(TypeDef::Map(m)) => test_table_for(m, opts),
                 _ => test_default_for(&f.ty, &f.occurrence, opts),
             },
+            // A float inside its bounds (dgtlrift/cddlc#360).
+            (TypeRef::Primitive(_), Occurrence::Required)
+                if cddlc_ir::float_range_sample(&f.constraints, 0.0).is_some() =>
+            {
+                crate::constraints::dart_float(
+                    cddlc_ir::float_range_sample(&f.constraints, 0.0).expect("checked"),
+                )
+            }
             _ => test_default_for(&f.ty, &f.occurrence, opts),
         };
         w.line(&format!("{fname}: {default},"));
@@ -2381,7 +2393,7 @@ fn emit_enum_test(w: &mut IndentWriter, module: &IrModule, e: &EnumDef, opts: &C
         .iter()
         .find(|v| matches!(&v.ty, TypeRef::Primitive(Primitive::Tstr | Primitive::Null)));
     if let Some(v) = first_str {
-        let vname = to_pascal_case(&v.name);
+        let vname = dart_variant(&v.name);
         w.line(&format!("test('{class_name} roundtrip', () {{"));
         w.indent();
         // A `tstr` alternative holds its text (dgtlrift/cddlc#180).
@@ -2417,7 +2429,7 @@ fn emit_enum_test(w: &mut IndentWriter, module: &IrModule, e: &EnumDef, opts: &C
         {
             continue;
         }
-        let vname = to_pascal_case(&v.name);
+        let vname = dart_variant(&v.name);
         let args: Vec<String> = st
             .fields
             .iter()
@@ -3025,6 +3037,35 @@ fn dart_field(s: &str) -> String {
     }
 }
 
+/// A choice's variant name: PascalCase, with a `_` after it when it would
+/// hide, in its class, a type the class uses (RFC 8727's `"string"` literal
+/// would be `static const String`, dgtlrift/cddlc#437).
+fn dart_variant(s: &str) -> String {
+    let name = to_pascal_case(s);
+    if DART_CLASS_TYPES.contains(&name.as_str()) || name.starts_with("Cbor") {
+        format!("{name}_")
+    } else {
+        name
+    }
+}
+
+/// The types a generated class names (besides the `Cbor...` ones), which a
+/// static member named like one would hide.
+const DART_CLASS_TYPES: &[&str] = &[
+    "BigInt",
+    "DecodeError",
+    "Function",
+    "Iterable",
+    "List",
+    "Map",
+    "Null",
+    "Object",
+    "Set",
+    "String",
+    "Type",
+    "Uint8List",
+];
+
 /// Dart's reserved words, which can't name a field, and the members of
 /// `Object`, which a field would clash with.
 const DART_RESERVED: &[&str] = &[
@@ -3105,9 +3146,11 @@ fn emit_dart_literal_checks(w: &mut IndentWriter, s: &StructDef, class_name: &st
         if let Some(lit) = dart_literal(f) {
             let fname = dart_field(&f.name);
             if cbor_map {
-                // The member's item, at its step (dgtlrift/cddlc#164).
+                // The member's item, at its step (dgtlrift/cddlc#164). Another
+                // value than the literal breaks a control, as in every other
+                // language (dgtlrift/cddlc#361).
                 w.line(&format!(
-                    "if (v.{fname} != {lit}) throw DecodeError('' r\"{lit}\", m[{}])..steps.insert(0, {});",
+                    "if (v.{fname} != {lit}) throw DecodeError('' r\"{lit}\", m[{}], constraint: true)..steps.insert(0, {});",
                     cbor_map_key(&f.key),
                     dart_str(&key_step(&f.key))
                 ));

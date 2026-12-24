@@ -185,6 +185,16 @@ pub fn primitive_to_c(p: &Primitive) -> &'static str {
 
 use cddlc_ir::Constraint;
 
+/// The comparisons for a float range's bounds, `(">=" or ">", "<=" or "<")`:
+/// either can be exclusive (dgtlrift/cddlc#360). The same in every C-like
+/// language cddlc writes.
+pub fn float_cmp(min_inclusive: bool, max_inclusive: bool) -> (&'static str, &'static str) {
+    (
+        if min_inclusive { ">=" } else { ">" },
+        if max_inclusive { "<=" } else { "<" },
+    )
+}
+
 /// Emit a Rust boolean expression that checks `val` against a constraint.
 /// Returns `None` for constraints that don't produce inline checks.
 pub fn constraint_to_rust_check(c: &Constraint, val_expr: &str) -> Option<String> {
@@ -233,10 +243,10 @@ pub fn constraint_to_rust_check(c: &Constraint, val_expr: &str) -> Option<String
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } => {
-            let ge = ">="; // CDDL ranges always include the lower bound
-            let le = if *inclusive { "<=" } else { "<" };
+            let (ge, le) = float_cmp(*min_inclusive, *max_inclusive);
             match (min, max) {
                 (Some(lo), Some(hi)) => Some(format!(
                     "{val_expr} {ge} {lo:.?} && {val_expr} {le} {hi:.?}"
@@ -933,6 +943,33 @@ pub fn rename_types(
         out.root = to.clone();
     }
     out
+}
+
+/// The module with each type whose name would be another's in a language,
+/// whatever its case, renamed `<name>-2` (`-3`, ...): RFC 8727's `iodef-Name`
+/// and `iodef-name` are both `IodefName`, and `iodef-format-id` and
+/// `iodef-formatid` are `IodefFormatId` and `IodefFormatid`, one file on a
+/// file system that ignores case; RFC 9581 has `Etime` and `etime`
+/// (dgtlrift/cddlc#437). The first keeps its name. Every backend that makes
+/// identifiers of rule names generates from this, so they all agree on the
+/// names; JSON Schema, whose `$defs` keys are the rule names as written,
+/// doesn't.
+pub fn unclash_type_names(module: &cddlc_ir::IrModule) -> cddlc_ir::IrModule {
+    let key = |n: &str| to_pascal_case(n).to_lowercase();
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut renames = std::collections::HashMap::new();
+    for name in module.types.keys() {
+        if taken.insert(key(name)) {
+            continue;
+        }
+        let new = (2..)
+            .map(|i| smol_str::SmolStr::from(format!("{name}-{i}")))
+            .find(|n| !module.types.contains_key(n) && !taken.contains(&key(n)))
+            .expect("a free name");
+        taken.insert(key(&new));
+        renames.insert(name.clone(), new);
+    }
+    rename_types(module, &renames)
 }
 
 /// The C library's and the runtime's `<name>_t` types, which a rule's type

@@ -34,7 +34,8 @@ fn exclusive_range_keeps_lower_bound() {
     let c = Constraint::ValueRangeF64 {
         min: Some(0.0),
         max: Some(1.0),
-        inclusive: false,
+        min_inclusive: true,
+        max_inclusive: false,
     };
     assert_eq!(
         constraint_to_rust_check(&c, "v").unwrap(),
@@ -56,5 +57,23 @@ fn inclusive_range_keeps_both_bounds() {
     assert_eq!(
         constraint_to_c_check(&c, "v").unwrap(),
         "v >= 1U && v <= 5U"
+    );
+}
+
+/// `.gt` on a float excludes its minimum (dgtlrift/cddlc#360).
+#[test]
+fn float_minimum_can_be_exclusive() {
+    let c = Constraint::ValueRangeF64 {
+        min: Some(0.0),
+        max: None,
+        min_inclusive: false,
+        max_inclusive: true,
+    };
+    assert_eq!(constraint_to_rust_check(&c, "v").unwrap(), "v > 0.0");
+    assert_eq!(cddlc_ir::float_range_sample(&[c.clone()], 0.0), Some(1.0));
+    assert_eq!(cddlc_ir::float_range_sample(&[c.clone()], 1.5), Some(1.5));
+    assert_eq!(
+        cddlc_codegen::constraint_description(&c),
+        "value must be > 0.0"
     );
 }

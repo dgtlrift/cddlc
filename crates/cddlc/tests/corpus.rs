@@ -86,10 +86,20 @@ fn published_schemas() {
                     }
                 }
             }
-            Expect::IntKeyedOthers => {
+            Expect::IntKeyedOthers(refused) => {
                 for lang in LANGS {
                     for format in ["cbor", "json"] {
                         let out = tmp.path().join(format!("{}-{lang}-{format}", case.files.len()));
+                        let refusal = refused.iter().find(|(l, ..)| l == lang).filter(|_| format == "cbor");
+                        if let Some((_, text, issue)) = refusal {
+                            match generate(&files, lang, format, &out) {
+                                Ok(()) => problems.push(format!("{name} ({lang}, {format}) now generates: see whether dgtlrift/cddlc#{issue} is done")),
+                                Err(e) if e.contains(text) => {}
+                                Err(e) => problems.push(format!("{name} ({lang}, {format}): expected an error containing {text:?}, got: {}", e.trim())),
+                            }
+                            let _ = std::fs::remove_dir_all(&out);
+                            continue;
+                        }
                         let held = format == "cbor" && INT_KEYED_OTHERS.contains(lang);
                         // Zod and JSON Schema describe the JSON form, whatever the format.
                         let json = format == "json" || JSON_ONLY.contains(lang);

@@ -789,8 +789,9 @@ impl<'m> Ctx<'m> {
                 Constraint::ValueRangeF64 {
                     min,
                     max,
-                    inclusive,
-                } => self.check_range_f64(value, *min, *max, *inclusive, path),
+                    min_inclusive,
+                    max_inclusive,
+                } => self.check_range_f64(value, *min, *max, *min_inclusive, *max_inclusive, path),
                 Constraint::Eq(lit) => {
                     if !literal_eq(lit, value) {
                         self.err(
@@ -1108,7 +1109,8 @@ impl<'m> Ctx<'m> {
         value: &Value,
         min: Option<f64>,
         max: Option<f64>,
-        inclusive: bool,
+        min_inclusive: bool,
+        max_inclusive: bool,
         path: &mut Vec<PathSeg>,
     ) {
         let n: Option<f64> = match value {
@@ -1125,15 +1127,22 @@ impl<'m> Ctx<'m> {
             return;
         };
         if let Some(min) = min {
-            if n < min {
+            // `.gt` excludes its minimum (dgtlrift/cddlc#360).
+            if min_inclusive && n < min {
                 self.err(path, format!("value {n} is below the minimum {min}"));
+                return;
+            }
+            if !min_inclusive && n <= min {
+                self.err(path, format!("value {n} must be greater than {min}"));
                 return;
             }
         }
         if let Some(max) = max {
-            let over = if inclusive { n > max } else { n >= max };
-            if over {
+            if max_inclusive && n > max {
                 self.err(path, format!("value {n} is above the maximum {max}"));
+            }
+            if !max_inclusive && n >= max {
+                self.err(path, format!("value {n} must be less than {max}"));
             }
         }
     }

@@ -439,10 +439,14 @@ pub enum Constraint {
         max: Option<u64>,
         inclusive: bool,
     },
+    /// A float's range. Unlike the integer ranges, either bound can be
+    /// exclusive: `.gt 0.0` excludes its minimum, `0.0...1.0` its maximum
+    /// (dgtlrift/cddlc#360).
     ValueRangeF64 {
         min: Option<f64>,
         max: Option<f64>,
-        inclusive: bool,
+        min_inclusive: bool,
+        max_inclusive: bool,
     },
 
     /// `.eq value`
@@ -589,3 +593,53 @@ impl LiteralValue {
 /// A CBOR tag number (`#6.NN`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CborTag(pub u64);
+
+/// A float for a generated test's sample that meets every
+/// [`Constraint::ValueRangeF64`] among `constraints`: `preferred` when it does,
+/// else an inclusive bound, or a step inside an exclusive one (`.gt 0.0`
+/// gives 1.0, `.lt 1.0` gives 0.0). Whole numbers and halves, so the sample is
+/// exact as a float16 too. `None` when there's no float range, or nothing
+/// meets them all (dgtlrift/cddlc#360).
+pub fn float_range_sample(constraints: &[Constraint], preferred: f64) -> Option<f64> {
+    let ranges: Vec<_> = constraints
+        .iter()
+        .filter_map(|c| match c {
+            Constraint::ValueRangeF64 {
+                min,
+                max,
+                min_inclusive,
+                max_inclusive,
+            } => Some((*min, *max, *min_inclusive, *max_inclusive)),
+            _ => None,
+        })
+        .collect();
+    if ranges.is_empty() {
+        return None;
+    }
+    let fits = |x: f64| {
+        ranges.iter().all(|(min, max, min_inc, max_inc)| {
+            min.is_none_or(|lo| if *min_inc { x >= lo } else { x > lo })
+                && max.is_none_or(|hi| if *max_inc { x <= hi } else { x < hi })
+        })
+    };
+    // A step away from `b`, big enough to change it.
+    let step = |b: f64, up: bool| {
+        let d = b.abs().max(1.0);
+        if up {
+            b + d
+        } else {
+            b - d
+        }
+    };
+    let lo = ranges.iter().filter_map(|r| r.0).reduce(f64::max);
+    let hi = ranges.iter().filter_map(|r| r.1).reduce(f64::min);
+    let candidates = [
+        Some(preferred),
+        lo,
+        hi,
+        lo.map(|lo| step(lo, true)),
+        hi.map(|hi| step(hi, false)),
+        lo.zip(hi).map(|(lo, hi)| (lo + hi) / 2.0),
+    ];
+    candidates.into_iter().flatten().find(|x| fits(*x))
+}

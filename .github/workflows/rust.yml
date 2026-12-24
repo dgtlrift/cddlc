@@ -29,6 +29,18 @@ jobs:
     - name: Run tests
       run: cargo test --verbose
 
+  # Spelling, in the code, docs and messages (crate-ci/typos, pinned;
+  # _typos.toml says what it skips; dgtlrift/cddlc#334). The generated code's
+  # is checked with it in generated-format.
+  typos:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Check spelling
+      uses: crate-ci/typos@8b391c196c2711a727fc315f8746b2257df46920 # v1.53.0
+
   # Every crate can be published (dgtlrift/cddlc#111): each is built from its own
   # .crate against the others', and a crate whose build.rs uses cddlc::Build builds
   # and runs.
@@ -66,6 +78,14 @@ jobs:
         node-version: '22'
     - name: Install prettier
       run: npm install --prefix "$RUNNER_TEMP/prettier" prettier@3.3.3
+    # The generated code's spelling: a misspelling in an emitter's comments
+    # or messages, caught once (dgtlrift/cddlc#334).
+    - name: Install typos
+      run: |
+        mkdir -p "$RUNNER_TEMP/typos"
+        curl -fsSL https://github.com/crate-ci/typos/releases/download/v1.53.0/typos-v1.53.0-x86_64-unknown-linux-musl.tar.gz \
+          | tar -xz -C "$RUNNER_TEMP/typos" ./typos
+        echo "$RUNNER_TEMP/typos" >> "$GITHUB_PATH"
     - name: Check the generated code's formatting
       env:
         PYTHON: python

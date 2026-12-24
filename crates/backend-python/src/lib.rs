@@ -29,6 +29,10 @@ impl Backend for PythonBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Python", true)?;
         // In CBOR (dgtlrift/cddlc#136); JSON's text keys would all go to the
         // first member.
@@ -2087,12 +2091,15 @@ fn py_constraint_check(c: &Constraint, expr: &str) -> Option<String> {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
+            min_inclusive,
+            max_inclusive,
         } => {
-            let le = if *inclusive { "<=" } else { "<" };
+            let (ge, le) = cddlc_codegen::float_cmp(*min_inclusive, *max_inclusive);
+            // `lo <= x`: the minimum's comparison, turned around.
+            let lo_le = if *min_inclusive { "<=" } else { "<" };
             match (min.map(py_float), max.map(py_float)) {
-                (Some(lo), Some(hi)) => Some(format!("{lo} <= {expr} {le} {hi}")),
-                (Some(lo), None) => Some(format!("{expr} >= {lo}")),
+                (Some(lo), Some(hi)) => Some(format!("{lo} {lo_le} {expr} {le} {hi}")),
+                (Some(lo), None) => Some(format!("{expr} {ge} {lo}")),
                 (None, Some(hi)) => Some(format!("{expr} {le} {hi}")),
                 (None, None) => None,
             }
@@ -2190,8 +2197,15 @@ fn py_constraint_description(c: &Constraint) -> String {
         Constraint::ValueRangeF64 {
             min,
             max,
-            inclusive,
-        } => bounds_description("value", *min, *max, *inclusive),
+            min_inclusive,
+            max_inclusive,
+        } => cddlc_codegen::float_bounds_description(
+            "value",
+            *min,
+            *max,
+            *min_inclusive,
+            *max_inclusive,
+        ),
         Constraint::Eq(v) => format!("must equal {}", py_literal(v)),
         Constraint::Ne(v) => format!("must not equal {}", py_literal(v)),
         Constraint::Regexp { pattern, .. } => format!("must match {pattern}"),
@@ -3267,15 +3281,12 @@ fn py_value(
             }
             (Constraint::ValueRangeUint { min: Some(lo), .. }, _) => return lo.to_string(),
             // A float in its range (dgtlrift/cddlc#343).
-            (Constraint::ValueRangeF64 { min: Some(lo), .. }, _) => return py_float(*lo),
-            (
-                Constraint::ValueRangeF64 {
-                    min: None,
-                    max: Some(hi),
-                    inclusive,
-                },
-                _,
-            ) => return py_float(if *inclusive { *hi } else { hi - 1.0 }),
+            (Constraint::ValueRangeF64 { .. }, _) => {
+                let preferred = if explicit { 1.5 } else { 0.0 };
+                if let Some(v) = cddlc_ir::float_range_sample(constraints, preferred) {
+                    return py_float(v);
+                }
+            }
             // `.bits`: every allowed bit set (dgtlrift/cddlc#107).
             (Constraint::Bits(b), TypeRef::Primitive(Primitive::Uint)) => {
                 return format!("{:#x}", cddlc_codegen::bits_mask_u64(b))

@@ -141,7 +141,7 @@ removes it from the index and leaves the files in place.
 | `.file(path)` | a schema; several are merged, in order |
 | `.include_dir(dir)` | where imported modules are looked for (also `CDDL_INCLUDE_PATH`) |
 | `.format(cddlc::Format::Json)` | serde and `serde_json` instead of minicbor (`serde`, `serde_json` and `base64` as dependencies) |
-| `.no_std(true)` | `no_std` types without a heap (`heapless` as a dependency) |
+| `.no_std(true)` | `no_std` types without a heap (`heapless` as a dependency), and no decode errors (`decode`, `explain`, `DecodeFailure`), which need one. Either way the module declares nothing the including crate must: no `alloc` or `no-std` feature |
 | `.lang(cddlc::Language::...)` | another language: its files, as `cddlc generate` writes them, under the output directory |
 | `.options(\|o\| ...)` | any other `CodegenOptions` field |
 | `.out_dir(dir)` | where to write, instead of `OUT_DIR` |

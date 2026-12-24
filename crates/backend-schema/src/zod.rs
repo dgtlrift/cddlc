@@ -36,6 +36,10 @@ impl Backend for ZodBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         let json_opts = CodegenOptions {
             format: cddlc_codegen::Format::Json,
             ..opts.clone()
@@ -389,15 +393,20 @@ fn constrained(cx: &Cx, ty: &TypeRef, constraints: &[Constraint]) -> String {
             Constraint::ValueRangeF64 {
                 min,
                 max,
-                inclusive,
+                min_inclusive,
+                max_inclusive,
             } if numeric => {
                 if let Some(lo) = min {
-                    s.push_str(&format!(".gte({})", crate::float_text(*lo)));
+                    s.push_str(&format!(
+                        ".{}({})",
+                        if *min_inclusive { "gte" } else { "gt" },
+                        crate::float_text(*lo)
+                    ));
                 }
                 if let Some(hi) = max {
                     s.push_str(&format!(
                         ".{}({})",
-                        if *inclusive { "lte" } else { "lt" },
+                        if *max_inclusive { "lte" } else { "lt" },
                         crate::float_text(*hi)
                     ));
                 }

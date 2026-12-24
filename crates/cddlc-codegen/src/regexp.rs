@@ -119,15 +119,7 @@ pub fn constrained_sample(
             }
         }
         Primitive::Float | Primitive::Float16 | Primitive::Float32 | Primitive::Float64 => {
-            constraints.iter().find_map(|c| match c {
-                Constraint::ValueRangeF64 { min: Some(lo), .. } => Some(SampleValue::Float(*lo)),
-                Constraint::ValueRangeF64 {
-                    min: None,
-                    max: Some(hi),
-                    inclusive,
-                } => Some(SampleValue::Float(if *inclusive { *hi } else { hi - 1.0 })),
-                _ => None,
-            })
+            cddlc_ir::float_range_sample(constraints, 0.0).map(SampleValue::Float)
         }
         _ => None,
     }

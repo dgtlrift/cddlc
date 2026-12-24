@@ -41,3 +41,12 @@ fn a_hook_is_called_instead() {
     let s = generated("; @regex-hook is_serial\nserial = tstr .regexp \"[A-Z]{3}-[0-9]+\"\nrec = { code: serial }");
     assert!(s.contains("is_serial("), "{s}");
 }
+
+/// A `.regexp` alias's default is text its pattern matches, as decoding
+/// checks it (RFC 8727's `IDtype`, dgtlrift/cddlc#437): not `""`.
+#[test]
+fn an_alias_defaults_to_a_match() {
+    let s = generated(r#"id = text .regexp "[a-zA-Z_][a-zA-Z0-9_.-]*""#);
+    assert!(s.contains(r#"Id("A".to_string())"#), "{s}");
+    assert!(!s.contains("PartialEq, Default"), "{s}");
+}

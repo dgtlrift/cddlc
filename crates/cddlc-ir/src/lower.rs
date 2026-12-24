@@ -552,7 +552,10 @@ impl<'m> LowerCtx<'m> {
 
             Type2::Unwrap(ident) => Ok(TypeDef::Alias(AliasDef {
                 name: name.into(),
-                ty: TypeRef::Named(ident.node.0.clone()),
+                ty: match self.unwrap_tag(ident.node.as_str(), name)? {
+                    Some(content) => content,
+                    None => TypeRef::Named(ident.node.0.clone()),
+                },
                 constraints: vec![],
                 tagged: meta.tag,
                 doc: meta.doc.clone(),
@@ -948,7 +951,17 @@ impl<'m> LowerCtx<'m> {
                 }
                 Some(Type2::Unwrap(name)) => match self.unwrap_alternatives(name.node.as_str()) {
                     Some(g) => g,
-                    None => return Err(unsupported("`~` on a type other than a map or array")),
+                    // A tag's content is one item, not a group to splice:
+                    // the entry is that type (dgtlrift/cddlc#435).
+                    None if self.is_tag_rule(name.node.as_str()) => {
+                        plain(&mut alts);
+                        continue;
+                    }
+                    None => {
+                        return Err(unsupported(
+                            "`~` on a type other than a map, an array or a tag",
+                        ))
+                    }
                 },
                 Some(Type2::Group(g)) => g.node.choices.iter().map(|c| c.entries.clone()).collect(),
                 _ => {
@@ -1558,6 +1571,64 @@ impl<'m> LowerCtx<'m> {
             }
             _ => None,
         }
+    }
+
+    /// The rule `name`'s type when it's one tag (`#6.n(T)`, `#6.<n>(T)`), or
+    /// the prelude's tag of that name (`time` is `#6.1(number)`).
+    fn tag_rule(&self, name: &str) -> Option<TagRule<'_>> {
+        if let Some(TypeRef::Tagged(_, inner)) = crate::prelude::prelude_typeref(name) {
+            return Some(TagRule::Prelude(*inner));
+        }
+        let rule = self
+            .module
+            .rules
+            .iter()
+            .map(|sr| &sr.node)
+            .find(|r| r.name.node.0 == name && r.generic_params.is_empty())?;
+        let RuleKind::Type { ty, extend: false } = &rule.kind else {
+            return None;
+        };
+        match single_type2(&ty.node)? {
+            Type2::Tagged { inner, .. } | Type2::TaggedBy { inner, .. } => {
+                Some(TagRule::Content(&inner.node))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_tag_rule(&self, name: &str) -> bool {
+        self.tag_rule(name).is_some()
+    }
+
+    /// `~name` for a tag (RFC 8610 §3.7): its content's type, `None` when
+    /// `name` isn't a tag (dgtlrift/cddlc#435). `~time` is `number`. A map or
+    /// array content is a type of its own, `<name>-content`, made once.
+    fn unwrap_tag(&mut self, name: &str, rule_name: &str) -> Result<Option<TypeRef>, IrError> {
+        let content = match self.tag_rule(name) {
+            None => return Ok(None),
+            Some(TagRule::Prelude(tr)) => return Ok(Some(tr)),
+            Some(TagRule::Content(t)) => t.clone(),
+        };
+        let inline = match single_type2(&content) {
+            Some(Type2::Map(g)) => Some((false, g.node.choices.clone())),
+            Some(Type2::Array(g)) => Some((true, g.node.choices.clone())),
+            _ => None,
+        };
+        let Some((is_array, choices)) = inline else {
+            return self.lower_type_single(&content, rule_name).map(Some);
+        };
+        let content_name: SmolStr = format!("{name}-content").into();
+        if !self.output.contains_key(&content_name) && !self.known_rules.contains(&content_name) {
+            self.known_rules.insert(content_name.clone());
+            let meta = PragmaMeta::default();
+            let def = if is_array {
+                self.lower_array_type(&content_name, &choices, &meta)?
+            } else {
+                self.lower_map_as_struct(&content_name, &choices, &meta)?
+            };
+            self.output.insert(content_name.clone(), def);
+        }
+        Ok(Some(TypeRef::Named(content_name)))
     }
 
     /// Lower `{ occ K => V }` to a [`MapDef`].
@@ -2571,6 +2642,18 @@ impl<'m> LowerCtx<'m> {
         if let Some(inner) = paren_type(ty) {
             return self.lower_field_type(inner, rule_name, field_name);
         }
+        // So is one with a `.default` (webdriver-bidi's `("none" / "open" /
+        // "all") .default "none"`), whose literals stay an enum; the default
+        // isn't kept, as it wasn't when `( ... )` lowered as `any`.
+        if let [only] = ty.choices.as_slice() {
+            if let Type2::Group(g) = &only.node.base.node {
+                if !only.node.ops.is_empty() && only.node.ops.iter().all(is_default_op) {
+                    if let Some(inner) = paren_type_of(&g.node) {
+                        return self.lower_field_type(inner, rule_name, field_name);
+                    }
+                }
+            }
+        }
         // An inline array or map (`names: [* tstr]`, `pos: { x: int, y: int }`) becomes a
         // synthesized named type (`<rule>-<field>`), lowered as a rule of that shape would
         // be. Lowered through `lower_type_to_ref` it would be `Primitive::Any`, which the
@@ -2638,9 +2721,13 @@ impl<'m> LowerCtx<'m> {
             self.output.insert(name.clone(), def);
             return Ok((TypeRef::Named(name), vec![]));
         }
+        // A `.default` on an alternative (RFC 8727's `"site-uri" / "ext-value"
+        // .default "ipv6-addr"`, which binds to the last) leaves it a literal:
+        // the default isn't kept, as it wasn't when the choice lowered as
+        // `tstr`s, which lost the literals too (dgtlrift/cddlc#437).
         let all_literals = ty.choices.len() > 1
             && ty.choices.iter().all(|c| {
-                c.node.ops.is_empty()
+                c.node.ops.iter().all(is_default_op)
                     && matches!(
                         c.node.base.node,
                         Type2::Value(Value::Text(_) | Value::Uint(_) | Value::Int(_))
@@ -2791,7 +2878,16 @@ impl<'m> LowerCtx<'m> {
             Type2::MajorType(mt, ai) => Ok(major_type(*mt, *ai).0),
             Type2::SimpleBy(arg) => Ok(self.simple_by(&arg.node, rule_name).0),
             Type2::Any => Ok(TypeRef::Primitive(Primitive::Any)),
-            Type2::Unwrap(id) => self.resolve_typeref(id.node.as_str(), rule_name),
+            Type2::Unwrap(id) => match self.unwrap_tag(id.node.as_str(), rule_name)? {
+                Some(content) => Ok(content),
+                None => self.resolve_typeref(id.node.as_str(), rule_name),
+            },
+            // `( type )`: the type (`(uint .feature "x") => any`, RFC 9581;
+            // dgtlrift/cddlc#435).
+            Type2::Group(g) if paren_type_of(&g.node).is_some() => {
+                let t = paren_type_of(&g.node).expect("checked").clone();
+                self.lower_type_single(&t, rule_name)
+            }
             Type2::Map(_) | Type2::Array(_) | Type2::Group(_) => {
                 // Inline complex type — generate a synthetic named type
                 Ok(TypeRef::Primitive(Primitive::Any))
@@ -3012,13 +3108,23 @@ fn single_type2(ty: &Type) -> Option<&Type2> {
     }
 }
 
+/// `.default`, which says what an absent member means and nothing of its type.
+fn is_default_op(op: &cddlc_parser::TypeOp) -> bool {
+    matches!(op, cddlc_parser::TypeOp::Control { op, .. } if op.node == cddlc_parser::CtlOp::Default)
+}
+
 /// The type inside parentheses, `( type )`: a group of one entry that is a
 /// bare type (no key, no occurrence).
 fn paren_type(ty: &Type) -> Option<&Type> {
     let Some(Type2::Group(g)) = single_type2(ty) else {
         return None;
     };
-    let [gc] = g.node.choices.as_slice() else {
+    paren_type_of(&g.node)
+}
+
+/// The type of a parenthesized group of one bare type, `( type )`.
+fn paren_type_of(g: &cddlc_parser::GroupEntry) -> Option<&Type> {
+    let [gc] = g.choices.as_slice() else {
         return None;
     };
     let [e] = gc.entries.as_slice() else {
@@ -3734,4 +3840,12 @@ fn bounds_occ(min: u64, max: Option<u64>) -> Option<AstOcc> {
             max,
         }),
     }
+}
+
+/// What a tag rule holds (`Lowerer::tag_rule`).
+enum TagRule<'a> {
+    /// The prelude's tag's content, lowered.
+    Prelude(TypeRef),
+    /// A rule's `#6.n(T)`: `T`.
+    Content(&'a Type),
 }

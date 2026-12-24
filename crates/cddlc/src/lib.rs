@@ -377,15 +377,25 @@ impl Build {
 }
 
 /// A generated crate's `lib.rs` as a module to `include!`: no inner attributes,
-/// and its own `no-std` feature settled as `no_std` says.
+/// and its own features settled as `no_std` says, so the including crate
+/// needn't declare them (dgtlrift/cddlc#375): `no-std` on with `no_std`, and
+/// `alloc` (the decode errors) on without it, as `no_std` means no heap.
 pub fn rust_module(lib_rs: &str, no_std: bool) -> String {
-    let settled = if no_std { "all()" } else { "any()" };
+    let (no_std_cfg, alloc_cfg) = if no_std {
+        ("all()", "any()")
+    } else {
+        ("any()", "all()")
+    };
     let mut out = String::with_capacity(lib_rs.len());
     for line in lib_rs.lines() {
         if line.trim_start().starts_with("#![") {
             continue;
         }
-        out.push_str(&line.replace("feature = \"no-std\"", settled));
+        out.push_str(
+            &line
+                .replace("feature = \"no-std\"", no_std_cfg)
+                .replace("feature = \"alloc\"", alloc_cfg),
+        );
         out.push('\n');
     }
     out

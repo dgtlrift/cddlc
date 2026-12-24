@@ -217,14 +217,22 @@ fn constraint_keys(mut s: J, p: Option<&Primitive>, constraints: &[Constraint]) 
             Constraint::ValueRangeF64 {
                 min,
                 max,
-                inclusive,
+                min_inclusive,
+                max_inclusive,
             } if numeric => {
                 if let Some(lo) = min {
-                    s.set("minimum", J::Num(crate::float_text(*lo)));
+                    s.set(
+                        if *min_inclusive {
+                            "minimum"
+                        } else {
+                            "exclusiveMinimum"
+                        },
+                        J::Num(crate::float_text(*lo)),
+                    );
                 }
                 if let Some(hi) = max {
                     s.set(
-                        if *inclusive {
+                        if *max_inclusive {
                             "maximum"
                         } else {
                             "exclusiveMaximum"
