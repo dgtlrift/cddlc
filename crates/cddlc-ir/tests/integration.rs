@@ -1796,3 +1796,26 @@ fn an_inline_name_steps_past_a_rule() {
     assert_eq!(a.element, TypeRef::Named("r-map-2".into()));
     assert!(matches!(m.get("r-map"), Some(TypeDef::Alias(_))));
 }
+
+/// A map's alternatives that take other entries try the one that requires
+/// more members first, so the one without `5` or `6` doesn't take `{ 5: h'' }`
+/// as an other entry (RFC 9052's `header_map`, dgtlrift/cddlc#445); without
+/// other entries they keep their order.
+#[test]
+fn alternatives_that_take_other_entries_try_the_fuller_first() {
+    let order = |src: &str| -> Vec<String> {
+        let m = compile(src);
+        let Some(TypeDef::Enum(e)) = m.get("h") else {
+            panic!("h isn't a choice")
+        };
+        e.variants.iter().map(|v| v.name.to_string()).collect()
+    };
+    assert_eq!(
+        order("h = { ? 1 => int, ? ( 5 => bstr // 6 => bstr ), * int => any }\n"),
+        ["alt2", "alt3", "alt1"]
+    );
+    assert_eq!(
+        order("h = { ? 1 => int, ? ( 5 => bstr // 6 => bstr ) }\n"),
+        ["alt1", "alt2", "alt3"]
+    );
+}

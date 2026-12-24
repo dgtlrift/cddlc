@@ -1468,6 +1468,34 @@ impl<'m> LowerCtx<'m> {
                 constraints: vec![],
             });
         }
+        // When a map's alternatives take other entries (`* label => values`),
+        // one takes another's member as one of them: `? ( 5 => bstr // 6 =>
+        // bstr )`'s alternative without either took `{ 5: h'' }` (RFC 9052's
+        // `header_map`, dgtlrift/cddlc#445). Then the one that requires more
+        // members is tried first; stable, so equals keep their order.
+        let takes_others = |v: &EnumVariant| match &v.ty {
+            TypeRef::Named(n) => matches!(
+                self.output.get(n),
+                Some(TypeDef::Struct(s)) if s.rest.is_some() || !s.more_rests.is_empty()
+            ),
+            _ => false,
+        };
+        // Only then: elsewhere the first alternative stays the one a test
+        // value is built from (RFC 8727's nested alternatives).
+        if !in_array && variants.iter().any(takes_others) {
+            let required = |v: &EnumVariant| match &v.ty {
+                TypeRef::Named(n) => match self.output.get(n) {
+                    Some(TypeDef::Struct(s)) => s
+                        .fields
+                        .iter()
+                        .filter(|f| matches!(f.occurrence, Occurrence::Required))
+                        .count(),
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            variants.sort_by_key(|v| std::cmp::Reverse(required(v)));
+        }
         Ok(TypeDef::Enum(EnumDef {
             name: name.into(),
             variants,
