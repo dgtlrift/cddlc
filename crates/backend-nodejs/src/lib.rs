@@ -4786,6 +4786,8 @@ fn ts_named_value(
         return match module.get(name) {
             Some(TypeDef::Enum(e)) => flat(e).unwrap_or(fallback),
             Some(TypeDef::Array(_)) => "[]".into(),
+            // A table is an empty `Map`, not `{}` (dgtlrift/cddlc#442).
+            Some(TypeDef::Map(_)) => "new Map()".into(),
             Some(TypeDef::Struct(s)) => {
                 shallow_struct_value(s, module, opts, depth, 3).unwrap_or(fallback)
             }
@@ -4861,6 +4863,9 @@ fn shallow_struct_value(
                 TypeRef::Primitive(_) => ts_field_value(f, module, opts, false, depth + 1),
                 TypeRef::Named(n) => match module.get(n) {
                     Some(TypeDef::Array(_)) => "[]".to_owned(),
+                    // A table is empty (RFC 8927's `properties: { + tstr =>
+                    // schema }`, dgtlrift/cddlc#442).
+                    Some(TypeDef::Map(_)) => "new Map()".to_owned(),
                     Some(TypeDef::Struct(inner)) => {
                         shallow_struct_value(inner, module, opts, depth + 1, levels - 1)?
                     }

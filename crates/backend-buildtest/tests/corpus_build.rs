@@ -124,11 +124,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         ],
     ),
     (
-        "rfc8927",
-        442,
-        &["c cbor", "c json", "nodejs cbor", "nodejs json"],
-    ),
-    (
         "webdriver-bidi",
         443,
         &[

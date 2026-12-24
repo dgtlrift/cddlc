@@ -57,8 +57,9 @@ impl Backend for CBackend {
         // A rule whose `<rule>_t` the C library or the runtime already has
         // (`mode_t`, `time_t`, `cbor_str_t`) is `<module>_<rule>_t`
         // (dgtlrift/cddlc#154).
-        let renamed =
+        let mut renamed =
             cddlc_codegen::rename_types(module, &cddlc_codegen::c_reserved_renames(module));
+        rename_keyword_members(&mut renamed);
         let module = &renamed;
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
@@ -3974,6 +3975,72 @@ fn emit_c_enum_test(
     ));
     w.dedent();
     w.line("}");
+}
+
+/// C's keywords, which a member can't be named.
+const C_KEYWORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "bool",
+    "true",
+    "false",
+    "alignas",
+    "alignof",
+    "nullptr",
+    "static_assert",
+    "thread_local",
+];
+
+/// Members whose C name is a keyword are `<name>_`: RFC 8927's `enum: [+ tstr]`
+/// was `enum_t enum;` (dgtlrift/cddlc#442). A member's key on the wire is its
+/// own, so only the C name changes.
+fn rename_keyword_members(module: &mut IrModule) {
+    let fix = |name: &mut smol_str::SmolStr| {
+        if C_KEYWORDS.contains(&to_snake_case(name).as_str()) {
+            *name = format!("{name}_").into();
+        }
+    };
+    for def in module.types.values_mut() {
+        if let TypeDef::Struct(st) = def {
+            st.fields.iter_mut().for_each(|f| fix(&mut f.name));
+            st.rest
+                .iter_mut()
+                .chain(st.more_rests.iter_mut())
+                .for_each(|r| fix(&mut r.name));
+        }
+    }
 }
 
 // ── C type helpers ────────────────────────────────────────────────────────────
