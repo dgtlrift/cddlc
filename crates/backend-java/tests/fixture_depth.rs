@@ -33,3 +33,14 @@ fn a_nested_value_ends_with_empty_arrays_and_tables() {
 
 const NULL_ENTRY: &str = "Map.of(\"hello\", null)";
 const EMPTY_TABLE: &str = "new NodeAttrs(Map.of())";
+
+/// A type that does not hold itself is built in full past the depth where
+/// the nesting stops: a required member is there (COSE's `header_map`, deep
+/// in a tagged message, dgtlrift/cddlc#445).
+const DEEP: &str = "top = [a: l1, n: uint]\nl1 = [b: l2, n: uint]\nl2 = [c: l3, n: uint]\nl3 = [d: l4, n: uint]\nl4 = [e: l5, n: uint]\nl5 = [f: l6, n: uint]\nl6 = [g: leaf, n: uint]\nleaf = { 5 => bstr // 6 => bstr }\n";
+
+#[test]
+fn a_deep_value_that_cannot_recur_is_built_in_full() {
+    let g = generate(DEEP);
+    assert!(g.contains("new L6(new Leaf.Alt1(new LeafAlt1("), "{g}");
+}
