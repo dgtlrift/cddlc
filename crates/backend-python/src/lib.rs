@@ -611,7 +611,7 @@ fn emit_type(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: &Code
         TypeDef::Enum(e) => emit_enum(w, e, opts),
         TypeDef::Array(a) => emit_array(w, a, flat_width(a, module), opts),
         TypeDef::Alias(a) => emit_alias(w, a, opts),
-        TypeDef::Map(m) => emit_map(w, m, opts),
+        TypeDef::Map(m) => emit_map(w, m, module, opts),
     }
 }
 
@@ -1935,7 +1935,7 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
 // ── Map ───────────────────────────────────────────────────────────────────────
 
 /// A table (`{ * tstr => uint }`): a dataclass holding a `dict` (dgtlrift/cddlc#82).
-fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
+fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenOptions) {
     cddlc_codegen::emit_doc_lines(w, m.doc.as_deref(), cddlc_codegen::DocStyle::Line("#"));
     if m.deprecated {
         w.line("# @deprecated");
@@ -1977,7 +1977,14 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         "raise DecodeError(at, \"a map ({class_name})\", _diag(raw))"
     ));
     w.dedent();
-    let key = py_from_raw(&m.key_ty, "key", "at + _seg(key)", opts);
+    // JSON writes an integer key as its decimal text: read it back as the
+    // integer (RFC 9594's `&(error-id: 0) => int`).
+    let raw_key = if opts.is_json() && cddlc_codegen::key_is_integer(&m.key_ty, module) {
+        "(int(key) if isinstance(key, str) and key.lstrip(\"-\").isdigit() else key)"
+    } else {
+        "key"
+    };
+    let key = py_from_raw(&m.key_ty, raw_key, "at + _seg(key)", opts);
     let val = py_from_raw(&m.val_ty, "value", "at + _seg(key)", opts);
     w.line(&format!(
         "return cls(entries={{{key}: {val} for key, value in raw.items()}})"

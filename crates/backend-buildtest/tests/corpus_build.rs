@@ -325,11 +325,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         ],
     ),
     (
-        "rfc9594-error-handling",
-        446,
-        &["nodejs cbor", "python json"],
-    ),
-    (
         "rfc9597",
         447,
         &[
