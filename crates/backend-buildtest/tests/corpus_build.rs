@@ -275,7 +275,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         445,
         &[
             "rust cbor",
-            "c cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -289,7 +288,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         445,
         &[
             "rust cbor",
-            "c cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -302,7 +300,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         445,
         &[
             "rust cbor",
-            "c cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -315,7 +312,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         445,
         &[
             "rust cbor",
-            "c cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
