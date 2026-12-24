@@ -1988,9 +1988,9 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
         "raise DecodeError(at, \"a map ({class_name})\", _diag(raw))"
     ));
     w.dedent();
-    // JSON writes an integer key as its decimal text: read it back as the
-    // integer (RFC 9594's `&(error-id: 0) => int`).
-    let raw_key = if opts.is_json() && cddlc_codegen::key_is_integer(&m.key_ty, module) {
+    // JSON writes an integer key as its decimal text: read integer text back as
+    // the integer (RFC 9594's `&(error-id: 0) => int`, RFC 9597's `int / text`).
+    let raw_key = if opts.is_json() && cddlc_codegen::key_may_be_integer(&m.key_ty, module) {
         "(int(key) if isinstance(key, str) and key.lstrip(\"-\").isdigit() else key)"
     } else {
         "key"

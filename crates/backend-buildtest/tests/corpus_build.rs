@@ -269,7 +269,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "swift cbor",
         ],
     ),
-    ("rfc9393-sign1", 444, &["lua cbor"]),
     (
         "rfc9052",
         445,
@@ -318,18 +317,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "java cbor",
             "lua cbor",
             "dart cbor",
-        ],
-    ),
-    (
-        "rfc9597",
-        447,
-        &[
-            "nodejs json",
-            "python json",
-            "go json",
-            "java json",
-            "lua cbor",
-            "lua json",
         ],
     ),
 ];

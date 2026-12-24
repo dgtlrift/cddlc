@@ -3844,6 +3844,17 @@ func encodeTable[K comparable, V any](m map[K]V, val func(V) ([]byte, error)) ([
 	}
 	return encodeEntries(keys, vals)
 }
+"#;
+
+const CBOR_TABLE_HELPERS: &str = r#"// encodeEntries writes encoded keys and values as a CBOR map.
+func encodeEntries(keys, vals [][]byte) ([]byte, error) {
+	out := head(5, uint64(len(keys)))
+	for i, k := range keys {
+		out = append(out, k...)
+		out = append(out, vals[i]...)
+	}
+	return out, nil
+}
 
 // decodeTable reads a map's entries, each key as a K.
 func decodeTable[K comparable](r []byte, at string) (map[K]raw, error) {
@@ -3855,17 +3866,8 @@ func decodeTable[K comparable](r []byte, at string) (map[K]raw, error) {
 		return nil, fmt.Errorf("%s: %w", at, err)
 	}
 	return m, nil
-}"#;
-
-const CBOR_TABLE_HELPERS: &str = r#"// encodeEntries writes encoded keys and values as a CBOR map.
-func encodeEntries(keys, vals [][]byte) ([]byte, error) {
-	out := head(5, uint64(len(keys)))
-	for i, k := range keys {
-		out = append(out, k...)
-		out = append(out, vals[i]...)
-	}
-	return out, nil
-}"#;
+}
+"#;
 
 const JSON_TABLE_HELPERS: &str = r#"// encodeEntries writes encoded keys and values as a JSON object. A key that
 // isn't text (an integer) is written as its text, which an integer-keyed Go
@@ -3889,7 +3891,53 @@ func encodeEntries(keys, vals [][]byte) ([]byte, error) {
 	}
 	buf.WriteByte('}')
 	return buf.Bytes(), nil
-}"#;
+}
+
+// decodeTable reads a map's entries, each key as a K. A JSON key is text:
+// integer text is read as the number it writes, if a K takes one (an
+// `int / text` key, RFC 9597's `Claim-Label`), and other text as text.
+func decodeTable[K comparable](r []byte, at string) (map[K]raw, error) {
+	if kindOf(r) != kindMap {
+		return nil, mismatch(at, "a map", r)
+	}
+	var texts map[string]raw
+	if err := unmarshal(r, &texts); err != nil {
+		return nil, fmt.Errorf("%s: %w", at, err)
+	}
+	m := make(map[K]raw, len(texts))
+	for s, v := range texts {
+		var k K
+		if !integerText(s) || unmarshal([]byte(s), &k) != nil {
+			q, err := marshal(s)
+			if err != nil {
+				return nil, err
+			}
+			if err := unmarshal(q, &k); err != nil {
+				return nil, fmt.Errorf("%s: key %q: %w", at, s, err)
+			}
+		}
+		m[k] = v
+	}
+	return m, nil
+}
+
+// integerText reports whether s is an integer in decimal, as JSON writes an
+// integer key.
+func integerText(s string) bool {
+	if len(s) > 0 && s[0] == '-' {
+		s = s[1:]
+	}
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+"#;
 
 /// A map's other entries are written in key order.
 const MAP_KEY_ORDER_HELPER: &str = r#"// mapKeyOrder returns a CBOR map's keys in the order they're written: which

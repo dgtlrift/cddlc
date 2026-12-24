@@ -770,6 +770,30 @@ pub fn key_is_integer(ty: &cddlc_ir::TypeRef, module: &cddlc_ir::IrModule) -> bo
     go(ty, module, 0)
 }
 
+/// Whether a map key may be an integer: one of its alternatives is (`int /
+/// text`, RFC 9597's `Claim-Label`), through aliases, tags and choices. A
+/// JSON object writes it in decimal, so its decoder reads integer text as
+/// that integer and other text as text.
+pub fn key_may_be_integer(ty: &cddlc_ir::TypeRef, module: &cddlc_ir::IrModule) -> bool {
+    fn go(ty: &cddlc_ir::TypeRef, module: &cddlc_ir::IrModule, depth: usize) -> bool {
+        use cddlc_ir::{Primitive, TypeDef, TypeRef};
+        if depth >= 32 {
+            return false;
+        }
+        match ty {
+            TypeRef::Primitive(p) => matches!(p, Primitive::Uint | Primitive::Int),
+            TypeRef::Named(n) => match module.get(n) {
+                Some(TypeDef::Alias(a)) => go(&a.ty, module, depth + 1),
+                Some(TypeDef::Enum(e)) => e.variants.iter().any(|v| go(&v.ty, module, depth + 1)),
+                _ => false,
+            },
+            TypeRef::Tagged(_, inner) => go(inner, module, depth + 1),
+            TypeRef::Choice(cs) => cs.iter().any(|c| go(c, module, depth + 1)),
+        }
+    }
+    go(ty, module, 0)
+}
+
 /// Whether a map's other entries (`* tstr => V`) have text keys, through
 /// aliases. Their keys may also be integers or a choice of them (COSE's
 /// `* label => values`, dgtlrift/cddlc#136).

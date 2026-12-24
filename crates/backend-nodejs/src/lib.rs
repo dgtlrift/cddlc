@@ -3311,8 +3311,14 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
     w.indent();
     if opts.is_json() {
         let conv = ts_json_encode_expr(&m.val_ty, "value", opts);
+        // A key is written as its JSON value, as text: a choice's `{ kind,
+        // value }` as the integer or text it holds (RFC 9597's `int / text`).
+        let key = match &m.key_ty {
+            TypeRef::Named(_) => format!("String({})", ts_json_encode_expr(&m.key_ty, "key", opts)),
+            _ => "key".to_owned(),
+        };
         w.line(&format!(
-            "return new TextEncoder().encode(JSON.stringify(Object.fromEntries([...val].map(([key, value]) => [key, {conv}]))));"
+            "return new TextEncoder().encode(JSON.stringify(Object.fromEntries([...val].map(([key, value]) => [{key}, {conv}]))));"
         ));
     } else {
         w.line("const enc = new CborEncoder();");
@@ -3344,8 +3350,9 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
         ));
         let key = ts_json_decode_expr(&m.key_ty, "key", &format!("{type_name} key"), opts);
         let val = ts_json_decode_expr(&m.val_ty, "value", &format!("{type_name} value"), opts);
-        // A JSON object's keys are text: an integer key is its digits.
-        let entries = if cddlc_codegen::key_is_integer(&m.key_ty, module) {
+        // A JSON object's keys are text: an integer key is its digits, and
+        // other text stays text (RFC 9597's `int / text`).
+        let entries = if cddlc_codegen::key_may_be_integer(&m.key_ty, module) {
             "Object.entries(obj as Record<string, unknown>).map(([k, value]) => [/^-?[0-9]+$/.test(k) ? Number(k) : k, value] as [unknown, unknown])"
         } else {
             "Object.entries(obj as Record<string, unknown>)"
