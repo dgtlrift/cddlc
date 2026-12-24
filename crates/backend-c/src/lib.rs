@@ -3292,7 +3292,7 @@ fn emit_c_struct_test(
     }
 
     // Build a zeroed instance
-    w.line(&format!("{type_name}_t original = {{0}};"));
+    w.line(&format!("static {type_name}_t original = {{0}};"));
 
     // Fill in default values for each field
     for f in &s.fields {
@@ -3436,7 +3436,7 @@ fn emit_c_struct_test(
     w.blank();
 
     // Decode
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3537,7 +3537,7 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
         })
         .filter(|_| matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)));
 
-    w.line(&format!("{type_name}_t original = {{0}};"));
+    w.line(&format!("static {type_name}_t original = {{0}};"));
     if let Some(set) = c_alias_pinned(a) {
         w.line(&format!("original.value = {set};"));
     } else if let Some(max) = a.constraints.iter().find_map(|c| match c {
@@ -3566,7 +3566,7 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
         "assert({pfx}_{type_name}_encode(&enc, &original) == 0);"
     ));
     w.line("size_t enc_len = nanocbor_encoded_len(&enc);");
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3585,7 +3585,7 @@ fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &Code
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
     ));
     w.indent();
-    w.line(&format!("{type_name}_t original = {{0}};"));
+    w.line(&format!("static {type_name}_t original = {{0}};"));
     w.line("original.count = 0;");
     w.line("nanocbor_encoder_t enc;");
     w.line("nanocbor_encoder_init(&enc, buf, sizeof(buf));");
@@ -3593,7 +3593,7 @@ fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &Code
         "assert({pfx}_{type_name}_encode(&enc, &original) == 0);"
     ));
     w.line("size_t enc_len = nanocbor_encoded_len(&enc);");
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3613,7 +3613,7 @@ fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOp
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
     ));
     w.indent();
-    w.line(&format!("{type_name}_t original = {{0}};"));
+    w.line(&format!("static {type_name}_t original = {{0}};"));
     // One entry when the key is text and the value a scalar.
     let value = c_default_value(&m.val_ty, opts);
     let one = matches!(m.key_ty, TypeRef::Primitive(Primitive::Tstr)) && value.is_some();
@@ -3628,7 +3628,7 @@ fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOp
         "assert({pfx}_{type_name}_encode(&enc, &original) == 0);"
     ));
     w.line("size_t enc_len = nanocbor_encoded_len(&enc);");
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3698,7 +3698,7 @@ fn emit_c_enum_test(
             }
         }
     } else {
-        w.line(&format!("{type_name}_t original = {{0}};"));
+        w.line(&format!("static {type_name}_t original = {{0}};"));
     }
     w.line("nanocbor_encoder_t enc;");
     w.line("nanocbor_encoder_init(&enc, buf, sizeof(buf));");
@@ -3706,7 +3706,7 @@ fn emit_c_enum_test(
         "assert({pfx}_{type_name}_encode(&enc, &original) == 0);"
     ));
     w.line("size_t enc_len = nanocbor_encoded_len(&enc);");
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -5641,7 +5641,7 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             // A required pointer member points at a zero value of its type
             // (dgtlrift/cddlc#156).
             for f in s
@@ -5670,7 +5670,7 @@ fn emit_json_type_test(
             }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             w.line("free(encoded);");
             if needs_release(&s.name, module) {
@@ -5686,7 +5686,7 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             // A first alternative that's a pointer points at a zero value of
             // its type (dgtlrift/cddlc#156).
             if let Some(v) = e
@@ -5703,7 +5703,7 @@ fn emit_json_type_test(
             }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             w.line("free(encoded);");
             if needs_release(&e.name, module) {
@@ -5719,10 +5719,10 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             w.line("free(encoded);");
             w.dedent();
@@ -5735,10 +5735,10 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             w.line("free(encoded);");
             w.dedent();
@@ -5751,7 +5751,7 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             // A value that holds a pointer has no valid zero value: the
             // table stays empty (dgtlrift/cddlc#156).
             let one = named_of(&m.val_ty).is_none_or(|n| !needs_release(n, module));
@@ -5761,7 +5761,7 @@ fn emit_json_type_test(
             }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             if one {
                 w.line("assert(decoded.count == 1 && strcmp(decoded.entries[0].key, \"k\") == 0);");

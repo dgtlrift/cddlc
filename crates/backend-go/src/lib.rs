@@ -1871,9 +1871,11 @@ fn emit_decode(w: &mut IndentWriter, ty: &TypeRef, src: &str, dst: &str, at: &st
             w.line(&format!("    {dst} = nil"));
             w.line("} else {");
             w.indent();
-            w.line(&format!("var x {}", go_type(t)));
-            emit_decode(w, t, src, "x", at);
-            w.line(&format!("{dst} = &x"));
+            // `nv`, not `x`: the destination is often a local named `x`
+            // (an optional `text / null`, RFC 9321).
+            w.line(&format!("var nv {}", go_type(t)));
+            emit_decode(w, t, src, "nv", at);
+            w.line(&format!("{dst} = &nv"));
             w.dedent();
             w.line("}");
         }
@@ -4660,8 +4662,9 @@ fn go_value(
 ) -> String {
     match occ {
         Occurrence::Optional if !explicit => return "nil".into(),
-        // A choice's field is `*any`, so its pointer must be one too.
-        Occurrence::Optional if matches!(ty, TypeRef::Choice(_)) => {
+        // A choice's field is `*any`, so its pointer must be one too; a
+        // type-or-null's is `**T` (RFC 9321's `? id: text / null`).
+        Occurrence::Optional if matches!(ty, TypeRef::Choice(cs) if or_null(cs).is_none()) => {
             return format!(
                 "ptr[any]({})",
                 go_value(

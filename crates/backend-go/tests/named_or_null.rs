@@ -42,3 +42,19 @@ fn a_recursive_choice_stops_nesting_at_null() {
     let (_, tests) = generate("link = next / null\nnext = { value: int, link: link }");
     assert!(tests.contains("NewLinkNull()"), "{tests}");
 }
+
+/// An optional `text / null` is a `**string`: its decode takes the address
+/// of a value of its own, not of the `x` it decodes into, and its test value
+/// is a pointer to a pointer (RFC 9321, dgtlrift/cddlc#455).
+#[test]
+fn an_optional_type_or_null_is_a_pointer_to_one() {
+    let (src, tests) = generate("r = { ? id: text / null, n: uint }");
+    assert!(
+        src.lines()
+            .any(|l| l.split_whitespace().eq(["Id", "**string"])),
+        "{src}"
+    );
+    assert!(src.contains("x = &nv"), "{src}");
+    assert!(!src.contains("x = &x"), "{src}");
+    assert!(!tests.contains("ptr[any]("), "{tests}");
+}
