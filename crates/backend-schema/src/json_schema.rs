@@ -406,10 +406,14 @@ fn record_schema(_module: &IrModule, s: &StructDef) -> J {
         );
         return out;
     }
-    out.set(
-        "prefixItems",
-        J::Arr(s.fields.iter().map(member_schema).collect()),
-    );
+    // `[]` has no items: `prefixItems` may not be empty (RFC 8990's
+    // `(locator-option / [])`), and `maxItems: 0` says it all.
+    if !s.fields.is_empty() {
+        out.set(
+            "prefixItems",
+            J::Arr(s.fields.iter().map(member_schema).collect()),
+        );
+    }
     out.set("items", J::Bool(false));
     out
 }

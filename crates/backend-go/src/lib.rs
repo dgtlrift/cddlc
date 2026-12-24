@@ -3865,7 +3865,9 @@ func encodeEntries(keys, vals [][]byte) ([]byte, error) {
 	return out, nil
 }"#;
 
-const JSON_TABLE_HELPERS: &str = r#"// encodeEntries writes encoded keys and values as a JSON object.
+const JSON_TABLE_HELPERS: &str = r#"// encodeEntries writes encoded keys and values as a JSON object. A key that
+// isn't text (an integer) is written as its text, which an integer-keyed Go
+// map reads back.
 func encodeEntries(keys, vals [][]byte) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteByte('{')
@@ -3873,7 +3875,13 @@ func encodeEntries(keys, vals [][]byte) ([]byte, error) {
 		if i > 0 {
 			buf.WriteByte(',')
 		}
-		buf.Write(k)
+		if len(k) > 0 && k[0] != '"' {
+			buf.WriteByte('"')
+			buf.Write(k)
+			buf.WriteByte('"')
+		} else {
+			buf.Write(k)
+		}
 		buf.WriteByte(':')
 		buf.Write(vals[i])
 	}
@@ -4038,7 +4046,9 @@ func roundtrip[T encodable](t *testing.T, orig T, decode func([]byte) (T, error)
 }
 
 // roundtripBytes encodes orig, decodes the result and checks it encodes the
-// same: for a value that may decode as another alternative of its choice.
+// same: for a value that may decode as another alternative of its choice, or
+// holds one typed any. The same item counts, whatever its maps' key order: an
+// any holding a map writes it in Go's map order.
 func roundtripBytes[T encodable](t *testing.T, orig T, decode func([]byte) (T, error)) {
 	t.Helper()
 	data, err := orig.Encode()
@@ -4053,9 +4063,18 @@ func roundtripBytes[T encodable](t *testing.T, orig T, decode func([]byte) (T, e
 	if err != nil {
 		t.Fatalf("encode again: %v", err)
 	}
-	if !reflect.DeepEqual(again, data) {
+	if !reflect.DeepEqual(again, data) && !sameItem(again, data) {
 		t.Fatalf("roundtrip mismatch:\n got  %x\n want %x", again, data)
 	}
+}
+
+// sameItem reports whether a and b encode the same item.
+func sameItem(a, b []byte) bool {
+	var x, y any
+	if unmarshal(a, &x) != nil || unmarshal(b, &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 func ptr[T any](v T) *T { return &v }"#;
@@ -4194,7 +4213,10 @@ fn emit_struct_tests(
         test_fn(
             w,
             &format!("Test{name}Roundtrip{suffix}"),
-            &[format!("roundtrip(t, {value}, Decode{name})")],
+            &[format!(
+                "{}(t, {value}, Decode{name})",
+                roundtrip_check(&s.name, module)
+            )],
         );
     }
     // Decoding keeps the order the other entries came in (dgtlrift/cddlc#136).
@@ -4255,6 +4277,7 @@ fn emit_enum_tests(w: &mut IndentWriter, e: &EnumDef, module: &IrModule, opts: &
             .iter()
             .take_while(|x| x.name != v.name)
             .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module))
+            || (has_payload(v) && type_holds_any_choice(&v.ty, module, &mut Default::default()))
         {
             "roundtripBytes"
         } else {
@@ -4322,7 +4345,8 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, module: &IrModule) {
         w,
         &format!("Test{name}RoundtripItems"),
         &[format!(
-            "roundtrip(t, {name}{{{item}, {item}}}, Decode{name})"
+            "{}(t, {name}{{{item}, {item}}}, Decode{name})",
+            roundtrip_check(&a.name, module)
         )],
     );
 }
@@ -4338,10 +4362,64 @@ fn emit_map_tests(w: &mut IndentWriter, m: &MapDef, module: &IrModule) {
         w,
         &format!("Test{name}RoundtripEntries"),
         &[format!(
-            "roundtrip(t, {}, Decode{name})",
+            "{}(t, {}, Decode{name})",
+            roundtrip_check(&m.name, module),
             go_map_value(m, module, true, 1)
         )],
     );
+}
+
+/// The check a test value of `name` gets: `roundtrip`, which compares the
+/// decoded value with it, or `roundtripBytes`, which compares their encodings,
+/// when it holds a choice typed `any` somewhere. That decodes as a plain CBOR
+/// value (a `map[any]any`, a `uint64`), not as the alternative the test built.
+fn roundtrip_check(name: &str, module: &IrModule) -> &'static str {
+    let mut seen = std::collections::HashSet::new();
+    if holds_any_choice(name, module, &mut seen) {
+        "roundtripBytes"
+    } else {
+        "roundtrip"
+    }
+}
+
+fn holds_any_choice<'a>(
+    name: &'a str,
+    module: &'a IrModule,
+    seen: &mut std::collections::HashSet<&'a str>,
+) -> bool {
+    if !seen.insert(name) {
+        return false;
+    }
+    let check = |ty: &'a TypeRef, seen: &mut std::collections::HashSet<&'a str>| {
+        type_holds_any_choice(ty, module, seen)
+    };
+    match module.get(name) {
+        Some(TypeDef::Struct(s)) => s.fields.iter().any(|f| check(&f.ty, seen)),
+        Some(TypeDef::Array(a)) => check(&a.element, seen),
+        Some(TypeDef::Map(m)) => check(&m.key_ty, seen) || check(&m.val_ty, seen),
+        Some(TypeDef::Alias(a)) => check(&a.ty, seen),
+        Some(TypeDef::Enum(e)) => e
+            .variants
+            .iter()
+            .any(|v| has_payload(v) && check(&v.ty, seen)),
+        None => false,
+    }
+}
+
+fn type_holds_any_choice<'a>(
+    ty: &'a TypeRef,
+    module: &'a IrModule,
+    seen: &mut std::collections::HashSet<&'a str>,
+) -> bool {
+    match ty {
+        TypeRef::Primitive(_) => false,
+        TypeRef::Named(n) => holds_any_choice(n, module, seen),
+        TypeRef::Tagged(_, inner) => type_holds_any_choice(inner, module, seen),
+        TypeRef::Choice(cs) => match or_null(cs) {
+            Some(t) => type_holds_any_choice(t, module, seen),
+            None => true,
+        },
+    }
 }
 
 // ── Test values ───────────────────────────────────────────────────────────────
@@ -4758,7 +4836,10 @@ fn go_value(
         },
         TypeRef::Named(n) => {
             let tn = go_type_name(n);
-            if depth > MAX_FIXTURE_DEPTH {
+            // An alias doesn't nest: it's its type's value even past the
+            // limit, where `T{}` wouldn't compile (`IDtype` is a string,
+            // RFC 8727's `iodef-SameDomainContact` 121; dgtlrift/cddlc#437).
+            if depth > MAX_FIXTURE_DEPTH && !matches!(module.get(n), Some(TypeDef::Alias(_))) {
                 // The nesting stops here, with a value that decodes back to
                 // itself (dgtlrift/cddlc#226).
                 return go_minimal(ty, &Occurrence::Required, module, &mut Vec::new())

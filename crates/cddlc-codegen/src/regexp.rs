@@ -134,3 +134,62 @@ pub fn regexp_text_sample(constraints: &[cddlc_ir::Constraint]) -> Option<String
         _ => None,
     })
 }
+
+/// Text the `.regexp` among `constraints` rejects, for a test that a
+/// validator does: the first of a few short strings it doesn't match, when
+/// its pattern is one [`cddlc_ir::regexp_dfa::RegexpDfa`] takes.
+pub fn regexp_text_mismatch(constraints: &[cddlc_ir::Constraint]) -> Option<String> {
+    constraints.iter().find_map(|c| match c {
+        cddlc_ir::Constraint::Regexp { pattern, .. } => {
+            let dfa = cddlc_ir::regexp_dfa::RegexpDfa::new(pattern)?;
+            ["", "!", " ", "~", "0", "a", "\u{1}"]
+                .into_iter()
+                .find(|t| !dfa.matches(t.as_bytes()))
+                .map(str::to_owned)
+        }
+        _ => None,
+    })
+}
+
+/// An I-Regexp (RFC 9485) `pattern` as a JavaScript one with the `u` flag:
+/// the same, but `\-` outside a class is `-`, an escape the `u` flag refuses.
+pub fn regexp_for_javascript(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut in_class = false;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('-') if !in_class => out.push('-'),
+                Some(e) => {
+                    out.push('\\');
+                    out.push(e);
+                }
+                None => out.push('\\'),
+            },
+            '[' => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' => {
+                in_class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod javascript_tests {
+    use super::regexp_for_javascript;
+
+    #[test]
+    fn a_hyphen_escape_outside_a_class_is_a_hyphen() {
+        assert_eq!(
+            regexp_for_javascript(r"[0-9]+(\-[0-9]+)?[\-a]\."),
+            r"[0-9]+(-[0-9]+)?[\-a]\."
+        );
+    }
+}

@@ -1998,7 +1998,13 @@ fn emit_record_items(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str, prop
     ));
     w.indent();
     w.line(&format!("try {t}.validate(v)"));
-    w.line("var a: [CddlItem] = []");
+    // `[]` has no members to add: a `var` it never changes is a warning,
+    // which the build treats as an error.
+    w.line(if s.fields.is_empty() {
+        "let a: [CddlItem] = []"
+    } else {
+        "var a: [CddlItem] = []"
+    });
     let mut gap = false;
     let mut first_optional = true;
     for (f, p) in s.fields.iter().zip(props) {

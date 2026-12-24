@@ -4357,7 +4357,14 @@ fn json_value_expr(ty: &TypeRef, expr: &str, mod_name: &str) -> String {
             format!("{mod_name}_{snake}_to_json(&{expr})")
         }
         TypeRef::Tagged(_, inner) => json_value_expr(inner, expr, mod_name),
-        TypeRef::Choice(_) => "cJSON_CreateNull()".into(),
+        // A choice is held as its first alternative (`typeref_to_c_json`), and
+        // decoded as it: write that alternative, not null.
+        TypeRef::Choice(cs) => match cs.first() {
+            Some(c @ (TypeRef::Named(_) | TypeRef::Tagged(..))) => {
+                json_value_expr(c, expr, mod_name)
+            }
+            _ => "cJSON_CreateNull()".into(),
+        },
     }
 }
 

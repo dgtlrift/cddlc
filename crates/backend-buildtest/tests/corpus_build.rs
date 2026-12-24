@@ -9,7 +9,8 @@
 //!   cargo test -p backend-buildtest --test corpus_build -- --ignored --exact --nocapture corpus_rust
 //!
 //! `CDDLC_BUILDTEST_SCHEMAS=rfc9052,webdriver-bidi` builds just those (names
-//! as printed: the case's file stems joined with `+`).
+//! as printed: the case's file stems joined with `+`). `CDDLC_BUILDTEST_DETAIL=1`
+//! prints why each listed failure still fails, too.
 use std::path::PathBuf;
 
 use backend_buildtest::{
@@ -56,12 +57,8 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "cpp cbor",
             "csharp cbor",
             "csharp json",
-            "nodejs cbor",
-            "nodejs json",
             "python cbor",
             "python json",
-            "go cbor",
-            "go json",
             "java cbor",
             "java json",
             "lua cbor",
@@ -282,7 +279,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "swift cbor",
         ],
     ),
-    ("rfc9393-sign1", 444, &["c cbor", "nodejs cbor", "lua cbor"]),
+    ("rfc9393-sign1", 444, &["c cbor", "lua cbor"]),
     (
         "rfc9052",
         445,
@@ -342,9 +339,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         446,
         &[
             "nodejs cbor",
-            "nodejs json",
             "python json",
-            "go json",
             "java json",
             "lua cbor",
             "lua json",
@@ -355,7 +350,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         "rfc9597",
         447,
         &[
-            "nodejs cbor",
             "nodejs json",
             "python json",
             "go json",
@@ -367,20 +361,12 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
     (
         "rfc9594-sign_info-parameter",
         448,
-        &[
-            "rust json",
-            "c cbor",
-            "c json",
-            "go cbor",
-            "go json",
-            "java cbor",
-            "java json",
-        ],
+        &["rust json", "c cbor", "c json", "java cbor", "java json"],
     ),
     (
         "rfc9594-sign_info_entry-with-a-gene",
         448,
-        &["c cbor", "go cbor", "go json", "java cbor", "java json"],
+        &["c cbor", "java cbor", "java json"],
     ),
     (
         "rfc9594-example-extended-scope-aif",
@@ -390,19 +376,12 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
     (
         "rfc9594-example-extended-scope-text",
         449,
-        &[
-            "rust json",
-            "c cbor",
-            "go cbor",
-            "go json",
-            "java cbor",
-            "java json",
-        ],
+        &["rust json", "c cbor", "java cbor", "java json"],
     ),
     (
         "rfc9594-example-scope-text",
         449,
-        &["go cbor", "go json", "java cbor", "java json"],
+        &["java cbor", "java json"],
     ),
     (
         "rfc9360",
@@ -420,17 +399,9 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         451,
         &["c cbor", "c json", "nodejs cbor", "nodejs json"],
     ),
-    (
-        "rfc9594-get_creds",
-        452,
-        &["go cbor", "go json", "java cbor", "java json"],
-    ),
-    (
-        "rfc9526",
-        453,
-        &["go cbor", "go json", "java cbor", "java json"],
-    ),
-    ("rfc9165", 454, &["c cbor", "nodejs cbor", "nodejs json"]),
+    ("rfc9594-get_creds", 452, &["java cbor", "java json"]),
+    ("rfc9526", 453, &["java cbor", "java json"]),
+    ("rfc9165", 454, &["c cbor"]),
     ("rfc9321", 455, &["c json", "go cbor", "go json"]),
     ("rfc9164", 456, &["c cbor", "c json", "nodejs json"]),
 ];
@@ -552,13 +523,15 @@ where
                     continue;
                 }
             };
+            let detail = || match &outcome {
+                BuildOutcome::Failed { stdout, stderr, .. } => failure_detail(stdout, stderr),
+                BuildOutcome::CodegenError { error, .. } => error.clone(),
+                _ => unreachable!(),
+            };
             if known_failure(&name, lang, fmt).is_none() {
-                let detail = match &outcome {
-                    BuildOutcome::Failed { stdout, stderr, .. } => failure_detail(stdout, stderr),
-                    BuildOutcome::CodegenError { error, .. } => error.clone(),
-                    _ => unreachable!(),
-                };
-                problems.push(format!("{name} ({lang}, {fmt}) fails:\n{detail}"));
+                problems.push(format!("{name} ({lang}, {fmt}) fails:\n{}", detail()));
+            } else if std::env::var_os("CDDLC_BUILDTEST_DETAIL").is_some() {
+                eprintln!("{name} ({lang}, {fmt}) still fails:\n{}", detail());
             }
         }
     }

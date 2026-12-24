@@ -1752,3 +1752,47 @@ fn one_member_choice_key_is_a_literal() {
     );
     assert!(s.rest.is_some() && s.more_rests.is_empty());
 }
+
+/// An inline array in a member's choice is a type of its own, named after
+/// the rule, not `any` (dgtlrift/cddlc#437, RFC 8727).
+#[test]
+fn an_inline_array_in_a_choice_is_named() {
+    let m = compile("t = { f: text / [+ text] }\n");
+    let Some(TypeDef::Struct(s)) = m.get("t") else {
+        panic!()
+    };
+    assert_eq!(
+        s.fields[0].ty,
+        TypeRef::Choice(vec![
+            TypeRef::Primitive(Primitive::Tstr),
+            TypeRef::Named("t-array".into()),
+        ])
+    );
+    let Some(TypeDef::Array(a)) = m.get("t-array") else {
+        panic!()
+    };
+    assert_eq!(a.element, TypeRef::Primitive(Primitive::Tstr));
+}
+
+/// An inline map as an array's element is a struct of its own
+/// (dgtlrift/cddlc#437).
+#[test]
+fn an_inline_map_as_an_element_is_named() {
+    let m = compile("r = [* { a: uint }]\n");
+    let Some(TypeDef::Array(a)) = m.get("r") else {
+        panic!()
+    };
+    assert_eq!(a.element, TypeRef::Named("r-map".into()));
+    assert!(matches!(m.get("r-map"), Some(TypeDef::Struct(_))));
+}
+
+/// The name for an inline map steps past a rule that has it already.
+#[test]
+fn an_inline_name_steps_past_a_rule() {
+    let m = compile("r = [* { a: uint }]\nr-map = 1\n");
+    let Some(TypeDef::Array(a)) = m.get("r") else {
+        panic!()
+    };
+    assert_eq!(a.element, TypeRef::Named("r-map-2".into()));
+    assert!(matches!(m.get("r-map"), Some(TypeDef::Alias(_))));
+}

@@ -47,7 +47,10 @@ pub use emit::{
     to_pascal_case, to_screaming_snake, to_snake_case, unclash_type_names, with_source_docs,
     DocStyle, IndentWriter,
 };
-pub use regexp::{constrained_sample, regexp_sample, regexp_text_sample, SampleValue};
+pub use regexp::{
+    constrained_sample, regexp_for_javascript, regexp_sample, regexp_text_mismatch,
+    regexp_text_sample, SampleValue,
+};
 pub use strings::{java_comment_safe, string_literal, StringSyntax};
 
 /// A generated Rust crate's `rustfmt.toml`: `cargo fmt` leaves the generated

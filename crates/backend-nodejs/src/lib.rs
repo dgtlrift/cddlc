@@ -161,6 +161,16 @@ impl Backend for NodeJsBackend {
                 .map(|(k, _)| k.to_string())
                 .collect()
         });
+        NULL_ALIASES.with(|n| {
+            *n.borrow_mut() = module
+                .types
+                .iter()
+                .filter(
+                    |(_, d)| matches!(d, TypeDef::Alias(a) if alias_holds_null(&a.ty, module, 0)),
+                )
+                .map(|(k, _)| k.to_string())
+                .collect()
+        });
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
         let crate_dir = format!("{name}-{fmt_tag}");
@@ -848,7 +858,7 @@ fn emit_type(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: &Code
         TypeDef::Enum(e) => emit_enum(w, e, opts),
         TypeDef::Array(a) => emit_array(w, a, flat_width(a, module), opts),
         TypeDef::Alias(a) => emit_alias(w, a, opts),
-        TypeDef::Map(m) => emit_map(w, m, opts),
+        TypeDef::Map(m) => emit_map(w, m, module, opts),
     }
 }
 
@@ -3233,7 +3243,7 @@ fn emit_flat_chunks(w: &mut IndentWriter, flat: Option<usize>, type_name: &str) 
 
 /// A table (`{ * tstr => uint }`): a `ReadonlyMap` (dgtlrift/cddlc#82). Its keys
 /// are text: cborg decodes a map to an object, which has text keys only.
-fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
+fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenOptions) {
     let type_name = to_pascal_case(&m.name);
     let key_ty = ts_typeref(&m.key_ty, opts);
     let val_ty = ts_typeref(&m.val_ty, opts);
@@ -3292,8 +3302,14 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         ));
         let key = ts_json_decode_expr(&m.key_ty, "key", &format!("{type_name} key"), opts);
         let val = ts_json_decode_expr(&m.val_ty, "value", &format!("{type_name} value"), opts);
+        // A JSON object's keys are text: an integer key is its digits.
+        let entries = if key_is_integer(&m.key_ty, module) {
+            "Object.entries(obj as Record<string, unknown>).map(([k, value]) => [/^-?[0-9]+$/.test(k) ? Number(k) : k, value] as [unknown, unknown])"
+        } else {
+            "Object.entries(obj as Record<string, unknown>)"
+        };
         w.line(&format!(
-            "return new Map(Object.entries(obj as Record<string, unknown>).map(([key, value]) => [{key}, {val}]));"
+            "return new Map({entries}.map(([key, value]) => [{key}, {val}]));"
         ));
     } else {
         open_cbor_decoder(w, &m.name, &type_name);
@@ -3307,8 +3323,9 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         ));
         let key = ts_convert_expr(&m.key_ty, "key", "at + $seg(key)", opts);
         let val = ts_convert_expr(&m.val_ty, "value", "at + $seg(key)", opts);
+        // The keys as decoded: `Object.entries` makes an integer key text.
         w.line(&format!(
-            "return new Map(Object.entries(obj as Record<string, unknown>).map(([key, value]) => [{key}, {val}]));"
+            "return new Map($entries(obj as Record<string, unknown>).map(([key, value]) => [{key}, {val}]));"
         ));
     }
     w.dedent();
@@ -3488,6 +3505,14 @@ fn ts_json_decode_expr(ty: &TypeRef, raw_expr: &str, at: &str, opts: &CodegenOpt
             "({raw_expr} === null ? null : {})",
             ts_json_decode_expr(or_null(cs).unwrap(), raw_expr, at, opts)
         ),
+        // Any other choice: the first alternative it decodes as.
+        TypeRef::Choice(cs) if !cs.is_empty() => {
+            let alts: Vec<String> = cs
+                .iter()
+                .map(|c| ts_json_decode_expr(c, "_c", at, opts))
+                .collect();
+            choice_expr(raw_expr, &alts, at)
+        }
         TypeRef::Choice(_) => format!("{raw_expr} as unknown"),
     }
 }
@@ -3557,6 +3582,21 @@ fn or_null(cs: &[TypeRef]) -> Option<&TypeRef> {
 thread_local! {
     /// The enums with a `nil` variant, set for each `generate`.
     static NULLABLE_ENUMS: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    /// The aliases of `any` or `null` (`BYTE = eb64legacy`, `#6.22(any)`), set
+    /// for each `generate`: a required member of one may be null.
+    static NULL_ALIASES: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+}
+
+/// Whether an alias's type is `any` or `null`, through tags and aliases.
+fn alias_holds_null(ty: &TypeRef, module: &IrModule, depth: usize) -> bool {
+    match ty {
+        TypeRef::Primitive(p) => matches!(p, Primitive::Any | Primitive::Null),
+        TypeRef::Tagged(_, inner) => alias_holds_null(inner, module, depth),
+        TypeRef::Named(n) if depth < 16 => {
+            matches!(module.get(n), Some(TypeDef::Alias(a)) if alias_holds_null(&a.ty, module, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a value of `ty` may be null: a choice of one type and `null`, or
@@ -3576,7 +3616,12 @@ fn optional_present(ty: &TypeRef) -> &'static str {
 /// A member whose value may be `null`: a type-or-null, `null`, or `any`
 /// (dgtlrift/cddlc#137), so it's missing only when it's `undefined`.
 fn may_hold_null(ty: &TypeRef) -> bool {
-    is_or_null(ty) || matches!(ty, TypeRef::Primitive(Primitive::Null | Primitive::Any))
+    match ty {
+        TypeRef::Primitive(Primitive::Null | Primitive::Any) => true,
+        TypeRef::Tagged(_, inner) => may_hold_null(inner),
+        TypeRef::Named(n) if NULL_ALIASES.with(|a| a.borrow().contains(n.as_str())) => true,
+        _ => is_or_null(ty),
+    }
 }
 
 fn is_or_null(ty: &TypeRef) -> bool {
@@ -3718,6 +3763,25 @@ fn ts_convert_expr(ty: &TypeRef, raw_expr: &str, at: &str, opts: &CodegenOptions
             "({raw_expr} === null ? null : {})",
             ts_convert_expr(or_null(cs).unwrap(), raw_expr, at, opts)
         ),
+        // Any other choice: the first alternative it decodes as, so a field
+        // typed `text / [+ text]` holds a string or an array, not `unknown`.
+        TypeRef::Choice(cs) if !cs.is_empty() => {
+            let alts: Vec<String> = cs
+                .iter()
+                .map(|c| {
+                    format!(
+                        "[{}, () => {}]",
+                        lit(&cddlc_codegen::cddl_type_text(c)),
+                        ts_convert_expr(c, "_c", at, opts)
+                    )
+                })
+                .collect();
+            format!(
+                "((_c: unknown) => $choice(_c, {at}, {}, [{}]))({raw_expr})",
+                lit(&cddlc_codegen::cddl_type_text(ty)),
+                alts.join(", ")
+            )
+        }
         TypeRef::Choice(_) => format!("{raw_expr} as unknown"),
     }
 }
@@ -3816,7 +3880,7 @@ fn ts_constraint_check(c: &Constraint, expr: &str, json: bool) -> Option<String>
             format!(
                 "new RegExp({}, \"u\").test({expr})",
                 cddlc_codegen::string_literal(
-                    &format!("^(?:{pattern})$"),
+                    &format!("^(?:{})$", cddlc_codegen::regexp_for_javascript(pattern)),
                     cddlc_codegen::StringSyntax::JavaScript
                 )
             )
@@ -4663,12 +4727,16 @@ fn ts_named_value(
             .find(|v| !matches!(v.ty, TypeRef::Named(_)))
             .map(|v| ts_enum_variant_value(e, v, module, opts, depth + 1))
     };
-    if depth >= MAX_FIXTURE_DEPTH {
+    // An alias goes on to what it names (`IDREFType = IDtype`): `{}` isn't text.
+    if depth >= MAX_FIXTURE_DEPTH && !matches!(module.get(name), Some(TypeDef::Alias(_))) {
         // Where the nesting stops: an enum's variant that doesn't nest, an
         // empty array.
         return match module.get(name) {
             Some(TypeDef::Enum(e)) => flat(e).unwrap_or(fallback),
             Some(TypeDef::Array(_)) => "[]".into(),
+            Some(TypeDef::Struct(s)) => {
+                shallow_struct_value(s, module, opts, depth, 3).unwrap_or(fallback)
+            }
             _ => fallback,
         };
     }
@@ -4714,6 +4782,56 @@ fn ts_named_value(
         Some(TypeDef::Map(m)) => ts_map_value(m, module, opts, explicit, depth),
         None => fallback,
     }
+}
+
+/// A struct's value where the nesting stops, when each required member can be
+/// one that doesn't nest (an empty array, a scalar, a struct of such, a few
+/// levels on): `{}` would leave them out, and encoding them fails.
+fn shallow_struct_value(
+    s: &StructDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+    depth: usize,
+    levels: usize,
+) -> Option<String> {
+    if !s.more_rests.is_empty() || s.rest.is_some() || levels == 0 {
+        return None;
+    }
+    let mut members = Vec::new();
+    for f in &s.fields {
+        if matches!(f.occurrence, Occurrence::Optional) {
+            continue;
+        }
+        let value = if f.occurrence.is_repeated() {
+            "[]".to_owned()
+        } else {
+            match &f.ty {
+                TypeRef::Primitive(_) => ts_field_value(f, module, opts, false, depth + 1),
+                TypeRef::Named(n) => match module.get(n) {
+                    Some(TypeDef::Array(_)) => "[]".to_owned(),
+                    Some(TypeDef::Struct(inner)) => {
+                        shallow_struct_value(inner, module, opts, depth + 1, levels - 1)?
+                    }
+                    Some(TypeDef::Alias(_)) => ts_field_value(f, module, opts, false, depth + 1),
+                    Some(TypeDef::Enum(e))
+                        if e.variants
+                            .iter()
+                            .any(|v| !matches!(v.ty, TypeRef::Named(_))) =>
+                    {
+                        ts_field_value(f, module, opts, false, depth + 1)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        };
+        members.push(format!("{}: {value}", to_snake_case(&f.name)));
+    }
+    Some(format!(
+        "{{ {} }} as {}",
+        members.join(", "),
+        to_pascal_case(&s.name)
+    ))
 }
 
 fn ts_valid_constrained_value(
@@ -4762,6 +4880,15 @@ fn ts_valid_constrained_value(
                     } else {
                         format!("{lo}n")
                     };
+                }
+            }
+            // Text its `.regexp` takes (dgtlrift/cddlc#437).
+            Constraint::Regexp { .. } if matches!(ty, TypeRef::Primitive(Primitive::Tstr)) => {
+                if let Some(t) = cddlc_codegen::regexp_text_sample(constraints) {
+                    return cddlc_codegen::string_literal(
+                        &t,
+                        cddlc_codegen::StringSyntax::JavaScript,
+                    );
                 }
             }
             _ => {}
@@ -4834,8 +4961,31 @@ fn ts_invalid_constrained_value(
                     return format!("{v}{} as any", if opts.is_json() { "" } else { "n" });
                 }
             }
+            // Text its `.regexp` rejects: `null` is tested as "null", which a
+            // pattern may take.
+            Constraint::Regexp { .. } if matches!(ty, TypeRef::Primitive(Primitive::Tstr)) => {
+                if let Some(t) = cddlc_codegen::regexp_text_mismatch(constraints) {
+                    return cddlc_codegen::string_literal(
+                        &t,
+                        cddlc_codegen::StringSyntax::JavaScript,
+                    );
+                }
+            }
             _ => {}
         }
     }
     "null as any".into()
+}
+
+/// Whether a map's keys are integers, through aliases.
+fn key_is_integer(ty: &TypeRef, module: &IrModule) -> bool {
+    match ty {
+        TypeRef::Primitive(p) => matches!(p, Primitive::Uint | Primitive::Int),
+        TypeRef::Named(n) => match module.get(n) {
+            Some(TypeDef::Alias(a)) => key_is_integer(&a.ty, module),
+            _ => false,
+        },
+        TypeRef::Tagged(_, inner) => key_is_integer(inner, module),
+        TypeRef::Choice(cs) => !cs.is_empty() && cs.iter().all(|c| key_is_integer(c, module)),
+    }
 }
