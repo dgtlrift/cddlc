@@ -38,7 +38,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         435,
         &[
             "rust cbor",
-            "csharp cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -196,8 +195,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "java json",
             "lua cbor",
             "lua json",
-            "dart cbor",
-            "dart json",
         ],
     ),
     (
@@ -421,13 +418,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
     (
         "rfc9115",
         451,
-        &[
-            "rust cbor",
-            "c cbor",
-            "c json",
-            "nodejs cbor",
-            "nodejs json",
-        ],
+        &["c cbor", "c json", "nodejs cbor", "nodejs json"],
     ),
     (
         "rfc9594-get_creds",
@@ -439,11 +430,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         453,
         &["go cbor", "go json", "java cbor", "java json"],
     ),
-    (
-        "rfc9165",
-        454,
-        &["rust cbor", "c cbor", "nodejs cbor", "nodejs json"],
-    ),
+    ("rfc9165", 454, &["c cbor", "nodejs cbor", "nodejs json"]),
     ("rfc9321", 455, &["c json", "go cbor", "go json"]),
     ("rfc9164", 456, &["c cbor", "c json", "nodejs json"]),
 ];
