@@ -375,7 +375,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         451,
         &["c cbor", "c json", "nodejs cbor", "nodejs json"],
     ),
-    ("rfc9165", 454, &["c cbor"]),
     ("rfc9164", 456, &["c cbor", "c json", "nodejs json"]),
 ];
 

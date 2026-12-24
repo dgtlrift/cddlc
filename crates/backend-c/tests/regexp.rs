@@ -41,3 +41,26 @@ fn a_hook_is_called_instead() {
     let s = generated("; @regex-hook is_serial\nserial = tstr .regexp \"[A-Z]{3}-[0-9]+\"\nrec = { code: serial }");
     assert!(s.contains("is_serial("), "{s}");
 }
+
+/// A text alias's roundtrip test starts from text its pattern takes, tagged
+/// or not: an empty one would fail its own decode (RFC 9165's
+/// `#6.1004(text .abnf full-date)`, dgtlrift/cddlc#454).
+#[test]
+fn an_alias_test_value_matches_its_pattern() {
+    let parsed = parse_cddl(
+        "d = #6.1004(text .regexp \"[0-9]{4}\")\n",
+        PathBuf::from("re.cddl"),
+    )
+    .expect("parse");
+    let m = lower(&parsed.value, 16, 64).expect("lower").module;
+    let test = CBackend
+        .generate(&m, &CodegenOptions::default())
+        .expect("generate")
+        .files
+        .into_iter()
+        .find(|f| f.path.ends_with("test_roundtrip.c"))
+        .expect("test file")
+        .content;
+    assert!(test.contains("original.value.ptr = _val_data;"), "{test}");
+    assert!(test.contains("original.value.len = 4;"), "{test}");
+}

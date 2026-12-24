@@ -3551,11 +3551,19 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
     }) {
         w.line(&format!("original.value = {max};"));
     }
-    if let Some(n) = tstr_size {
-        let s_lit: String = "a".repeat(n);
+    // Or text its `.regexp` (an `.abnf` too) takes, tagged or not (RFC
+    // 9165's `#6.1004(text .abnf full-date)`).
+    let text = tstr_size.map(|n| "a".repeat(n)).or_else(|| {
+        matches!(effective_primitive(&a.ty), Some(Primitive::Tstr))
+            .then(|| cddlc_codegen::regexp_text_sample(&a.constraints))
+            .flatten()
+    });
+    if let Some(t) = text {
+        let n = t.len();
         w.line(&format!(
-            "static const char _val_data[{n}] = {};",
-            q_lit(&s_lit)
+            "static const char _val_data[{}] = {};",
+            n.max(1),
+            q_lit(&t)
         ));
         w.line(&format!("original.value.ptr = _val_data;"));
         w.line(&format!("original.value.len = {n};"));
