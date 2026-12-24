@@ -305,10 +305,20 @@ fn module_uses_bstr(module: &IrModule) -> bool {
 
 fn type_uses_bstr(def: &TypeDef) -> bool {
     match def {
-        TypeDef::Struct(s) => s.fields.iter().any(|f| typeref_uses_bstr(&f.ty)),
+        TypeDef::Struct(s) => {
+            s.fields.iter().any(|f| typeref_uses_bstr(&f.ty))
+                || s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .any(|r| typeref_uses_bstr(&r.key_ty) || typeref_uses_bstr(&r.val_ty))
+        }
         TypeDef::Array(a) => typeref_uses_bstr(&a.element),
         TypeDef::Alias(a) => typeref_uses_bstr(&a.ty),
-        _ => false,
+        // A choice's byte-string alternative and a table's byte-string keys
+        // or values are `Uint8List`s too (RFC 9171's `crc-value = (bstr .size
+        // 2) / (bstr .size 4)`, dgtlrift/cddlc#440).
+        TypeDef::Enum(e) => e.variants.iter().any(|v| typeref_uses_bstr(&v.ty)),
+        TypeDef::Map(m) => typeref_uses_bstr(&m.key_ty) || typeref_uses_bstr(&m.val_ty),
     }
 }
 

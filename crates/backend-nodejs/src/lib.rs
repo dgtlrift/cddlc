@@ -4678,6 +4678,18 @@ fn ts_field_value(
                 return cddlc_codegen::string_literal(&t, cddlc_codegen::StringSyntax::JavaScript);
             }
         }
+        // An integer inside its bounds, when 0 isn't (RFC 9171's
+        // `block-number: (uint .gt 1)`, dgtlrift/cddlc#440).
+        if let (TypeRef::Primitive(p @ (Primitive::Uint | Primitive::Int)), false) =
+            (&f.ty, explicit)
+        {
+            let n = if opts.is_json() { "" } else { "n" };
+            match cddlc_codegen::constrained_sample(p, &f.constraints) {
+                Some(cddlc_codegen::SampleValue::Uint(v)) if v != 0 => return format!("{v}{n}"),
+                Some(cddlc_codegen::SampleValue::Int(v)) if v != 0 => return format!("{v}{n}"),
+                _ => {}
+            }
+        }
     }
     bool_literal_value(f, explicit)
         .unwrap_or_else(|| ts_test_value(&f.ty, &f.occurrence, module, opts, explicit, depth))

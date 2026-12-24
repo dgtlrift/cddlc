@@ -1308,7 +1308,7 @@ fn emit_c_fill_value(
                     q_lit(t),
                     t.len()
                 ));
-            } else if let Some(x) = scalar_literal_of(f) {
+            } else if let Some(x) = scalar_literal_of(f).or_else(|| int_range_sample(f)) {
                 w.line(&format!("{m} = {x};"));
             } else if matches!(f.ty, TypeRef::Named(_)) && !indirect(&st.name, &f.ty, module) {
                 emit_c_fill_value(w, &m, &f.ty, module, depth + 1);
@@ -3734,6 +3734,27 @@ fn emit_c_struct_test(
     w.line("}");
 }
 
+/// The record or choice a plain alias (no constraints, no tag) stands for,
+/// through other plain aliases (`ext-data-previous-node = eid`): C declares
+/// each a typedef of it.
+fn plain_alias_target<'a>(a: &'a AliasDef, module: &'a IrModule) -> Option<&'a TypeDef> {
+    let mut a = a;
+    for _ in 0..16 {
+        if !a.constraints.is_empty() || a.tagged.is_some() {
+            return None;
+        }
+        let TypeRef::Named(n) = &a.ty else {
+            return None;
+        };
+        match module.get(n)? {
+            TypeDef::Alias(next) => a = next,
+            t @ (TypeDef::Struct(_) | TypeDef::Enum(_)) => return Some(t),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn emit_c_alias_test(
     w: &mut IndentWriter,
     a: &AliasDef,
@@ -3744,11 +3765,9 @@ fn emit_c_alias_test(
     // A plain alias of a choice is that choice's type, and tested as it is:
     // its zero value isn't one when an alternative pins a member (RFC 9171's
     // `eid = $eid .within eid-structure`, dgtlrift/cddlc#441).
-    if let (TypeRef::Named(n), true, None) = (&a.ty, a.constraints.is_empty(), a.tagged) {
-        if let Some(TypeDef::Enum(e)) = module.get(n) {
-            emit_c_enum_test(w, e, &a.name, pfx, module, opts);
-            return;
-        }
+    if let Some(TypeDef::Enum(e)) = plain_alias_target(a, module) {
+        emit_c_enum_test(w, e, &a.name, pfx, module, opts);
+        return;
     }
     let type_name = to_snake_case(&a.name);
     w.line(&format!(
@@ -3769,7 +3788,12 @@ fn emit_c_alias_test(
         .filter(|_| matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)));
 
     w.line(&format!("static {type_name}_t original = {{0}};"));
-    if let Some(set) = c_alias_pinned(a) {
+    // A plain alias of a record is that record (a typedef): its literal and
+    // ranged members hold their values (RFC 9171's `payload-block =
+    // payload-block-structure .within ...`, dgtlrift/cddlc#440).
+    if matches!(plain_alias_target(a, module), Some(TypeDef::Struct(_))) {
+        emit_c_fill_value(w, "original", &a.ty, module, 0);
+    } else if let Some(set) = c_alias_pinned(a) {
         w.line(&format!("original.value = {set};"));
     } else if let Some(max) = a.constraints.iter().find_map(|c| match c {
         // A negative-only integer (`nint`): zero isn't one (dgtlrift/cddlc#136).
@@ -4221,6 +4245,19 @@ fn text_literal_of(f: &cddlc_ir::FieldDef) -> Option<&str> {
 }
 
 /// The C value of a bool or integer member pinned to one literal, if any.
+/// An integer inside a member's bounds, when 0 isn't (RFC 9171's
+/// `block-number: (uint .gt 1)`, dgtlrift/cddlc#440).
+fn int_range_sample(f: &cddlc_ir::FieldDef) -> Option<String> {
+    let TypeRef::Primitive(p @ (Primitive::Uint | Primitive::Int)) = &f.ty else {
+        return None;
+    };
+    match cddlc_codegen::constrained_sample(p, &f.constraints)? {
+        cddlc_codegen::SampleValue::Uint(n) if n != 0 => Some(format!("{n}U")),
+        cddlc_codegen::SampleValue::Int(n) if n != 0 => Some(format!("{n}")),
+        _ => None,
+    }
+}
+
 fn scalar_literal_of(f: &cddlc_ir::FieldDef) -> Option<String> {
     f.constraints.iter().find_map(|c| match c {
         Constraint::Eq(cddlc_ir::LiteralValue::Bool(b)) => Some(b.to_string()),

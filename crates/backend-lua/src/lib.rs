@@ -2693,6 +2693,11 @@ fn lua_value(
                 (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Int) => {
                     return lua_int(*lo as i128)
                 }
+                // A `uint` with an int range (RFC 9171's `block-number:
+                // (uint .gt 1)`, dgtlrift/cddlc#440).
+                (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Uint) => {
+                    return lua_int((*lo).max(0) as i128)
+                }
                 (Constraint::ValueRangeUint { min: Some(lo), .. }, Primitive::Uint) => {
                     return lua_int(*lo as i128)
                 }

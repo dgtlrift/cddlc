@@ -1034,7 +1034,23 @@ fn required_default(f: &FieldDef, opts: &CodegenOptions) -> Option<String> {
     if let Some(lit) = field_literal(f) {
         return Some(literal_value_expr(lit, opts.no_std));
     }
-    regexp_value(f, opts).or_else(|| float_value(&f.ty, &f.constraints, 0.0))
+    regexp_value(f, opts)
+        .or_else(|| float_value(&f.ty, &f.constraints, 0.0))
+        .or_else(|| int_range_value(&f.ty, &f.constraints))
+}
+
+/// An integer inside a member's bounds, as a Rust literal, when 0 isn't
+/// (RFC 9171's `block-number: (uint .gt 1)` is 2, dgtlrift/cddlc#440).
+fn int_range_value(ty: &TypeRef, constraints: &[Constraint]) -> Option<String> {
+    let TypeRef::Primitive(p @ (Primitive::Uint | Primitive::Int)) = ty else {
+        return None;
+    };
+    match cddlc_codegen::constrained_sample(p, constraints)? {
+        cddlc_codegen::SampleValue::Uint(0) | cddlc_codegen::SampleValue::Int(0) => None,
+        cddlc_codegen::SampleValue::Uint(n) => Some(n.to_string()),
+        cddlc_codegen::SampleValue::Int(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// A float inside a member's or alias's bounds, as a Rust literal, when 0.0

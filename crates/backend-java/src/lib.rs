@@ -3496,6 +3496,11 @@ fn java_value(
                 (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Int) => {
                     return long_lit(*lo as i128)
                 }
+                // A `uint` with an int range (RFC 9171's `block-number:
+                // (uint .gt 1)`, dgtlrift/cddlc#440).
+                (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Uint) => {
+                    return long_lit((*lo).max(0) as i128)
+                }
                 (Constraint::ValueRangeUint { min: Some(lo), .. }, Primitive::Uint) => {
                     return long_lit(*lo as i128)
                 }

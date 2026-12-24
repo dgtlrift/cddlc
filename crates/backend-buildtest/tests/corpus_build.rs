@@ -67,25 +67,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
     ("rfc8990", 438, &["csharp cbor", "csharp json"]),
     ("rfc8990-cleaned", 438, &["csharp cbor", "csharp json"]),
     (
-        "rfc9171",
-        440,
-        &[
-            "rust cbor",
-            "c cbor",
-            "nodejs cbor",
-            "nodejs json",
-            "python cbor",
-            "python json",
-            "go cbor",
-            "go json",
-            "java cbor",
-            "java json",
-            "lua cbor",
-            "lua json",
-            "dart json",
-        ],
-    ),
-    (
         "webdriver-bidi",
         443,
         &[

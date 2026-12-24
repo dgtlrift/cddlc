@@ -4788,12 +4788,17 @@ fn go_value(
                     Constraint::SizeExact(n) | Constraint::SizeRange { min: Some(n), .. },
                     Primitive::Bstr,
                 ) => return format!("make([]byte, {n})"),
-                (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Int) => {
-                    return format!("int64({lo})")
-                }
-                (Constraint::ValueRangeUint { min: Some(lo), .. }, Primitive::Uint) => {
-                    return format!("uint64({lo})")
-                }
+                // An integer inside its bounds, a `uint` with an int range
+                // too (RFC 9171's `block-number: (uint .gt 1)`,
+                // dgtlrift/cddlc#440).
+                (
+                    Constraint::ValueRangeInt { .. } | Constraint::ValueRangeUint { .. },
+                    Primitive::Uint | Primitive::Int,
+                ) => match cddlc_codegen::constrained_sample(p, constraints) {
+                    Some(cddlc_codegen::SampleValue::Uint(n)) => return format!("uint64({n})"),
+                    Some(cddlc_codegen::SampleValue::Int(n)) => return format!("int64({n})"),
+                    _ => {}
+                },
                 // A float inside its bounds (dgtlrift/cddlc#360).
                 (Constraint::ValueRangeF64 { .. }, _) if is_float(p) => {
                     let v =
@@ -4806,17 +4811,6 @@ fn go_value(
                         };
                         return format!("{width}({v:?})");
                     }
-                }
-                // Only an upper bound: the largest value under it.
-                (
-                    Constraint::ValueRangeInt {
-                        min: None,
-                        max: Some(hi),
-                        inclusive,
-                    },
-                    Primitive::Int,
-                ) => {
-                    return format!("int64({})", if *inclusive { *hi } else { hi - 1 });
                 }
                 _ => {}
             }
