@@ -138,7 +138,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         &[
             "rust cbor",
             "c cbor",
-            "c json",
             "nodejs cbor",
             "nodejs json",
             "python cbor",
@@ -157,7 +156,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         441,
         &[
             "c cbor",
-            "c json",
             "nodejs cbor",
             "nodejs json",
             "python cbor",
@@ -343,11 +341,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "lua json",
         ],
     ),
-    (
-        "rfc9594-sign_info-parameter",
-        448,
-        &["rust json", "c cbor", "c json"],
-    ),
+    ("rfc9594-sign_info-parameter", 448, &["rust json", "c cbor"]),
     ("rfc9594-sign_info_entry-with-a-gene", 448, &["c cbor"]),
     (
         "rfc9594-example-extended-scope-aif",
@@ -370,12 +364,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "python json",
         ],
     ),
-    (
-        "rfc9115",
-        451,
-        &["c cbor", "c json", "nodejs cbor", "nodejs json"],
-    ),
-    ("rfc9164", 456, &["c cbor", "c json", "nodejs json"]),
+    ("rfc9115", 451, &["c cbor", "nodejs cbor", "nodejs json"]),
 ];
 
 /// The issue tracking `schema`'s failure in `lang` and `format`, if it's known.

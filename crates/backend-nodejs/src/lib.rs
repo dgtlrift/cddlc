@@ -1487,6 +1487,9 @@ fn emit_record_codec(
                     "if (val.{prop} !== undefined) items.push({expr});"
                 ));
             } else {
+                // Set when `len` counts it, which TypeScript can't see: the
+                // `!` says so (RFC 9164's `?ip-zone-identifier`).
+                let expr = ts_json_encode_expr(&f.ty, &format!("val.{prop}!"), opts);
                 w.line(&format!("if (items.length < len) items.push({expr});"));
             }
         }
