@@ -65,3 +65,26 @@ fn other_text_tries_a_named_alternative() {
         assert!(!switch.contains("default:"), "{switch}");
     }
 }
+
+/// A `bstr` alternative is written as its bytes, base64url text in JSON, and
+/// decoded from them, not written as null (RFC 9360's `COSE_X509 = bstr /
+/// [2*certs: bstr]`, dgtlrift/cddlc#450).
+#[test]
+fn a_bstr_alternative_holds_its_bytes() {
+    let src = "x = bstr / [2*c: bstr]\n";
+    let cbor = generate(src, Format::Cbor);
+    assert!(
+        cbor.contains("enc.bytes((val as any).value); break;"),
+        "{cbor}"
+    );
+    assert!(
+        cbor.contains("if (inner instanceof Uint8Array) return { kind: \"Bstr\""),
+        "{cbor}"
+    );
+    let json = generate(src, Format::Json);
+    assert!(
+        json.contains("JSON.stringify(toBase64Url((val as any).value))"),
+        "{json}"
+    );
+    assert!(json.contains("value: fromBase64Url(inner) }"), "{json}");
+}

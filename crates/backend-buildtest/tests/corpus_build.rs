@@ -336,17 +336,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "lua json",
         ],
     ),
-    (
-        "rfc9360",
-        450,
-        &[
-            "c cbor",
-            "c json",
-            "nodejs cbor",
-            "nodejs json",
-            "python json",
-        ],
-    ),
 ];
 
 /// The issue tracking `schema`'s failure in `lang` and `format`, if it's known.

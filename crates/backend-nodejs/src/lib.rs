@@ -2765,6 +2765,11 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
                     let ef = encode_fn_name(n);
                     w.line(&format!("return {ef}((val as any).value);"));
                 }
+                // Bytes are base64url text in JSON.
+                TypeRef::Primitive(Primitive::Bstr) => {
+                    w.line("if (!('value' in val)) throw new Error('Missing value');");
+                    w.line("return new TextEncoder().encode(JSON.stringify(toBase64Url((val as any).value)));");
+                }
                 _ => {
                     w.line("if (!('value' in val)) throw new Error('Missing value');");
                     w.line("return new TextEncoder().encode(JSON.stringify((val as any).value));");
@@ -2806,6 +2811,10 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
                 TypeRef::Primitive(Primitive::Int) => w.line("enc.int((val as any).value); break;"),
                 TypeRef::Primitive(Primitive::Bool) => {
                     w.line("enc.bool((val as any).value); break;")
+                }
+                // A `bstr` variant writes its bytes (RFC 9360's `COSE_X509`).
+                TypeRef::Primitive(Primitive::Bstr) => {
+                    w.line("enc.bytes((val as any).value); break;")
                 }
                 TypeRef::Primitive(Primitive::Float16) => {
                     w.line("enc.float16((val as any).value); break;")
@@ -3024,6 +3033,29 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         w.line(&format!("return {{ kind: {vname:?}, value: inner }};"));
         w.dedent();
         w.line("}");
+    }
+    // A `bstr` variant takes a byte string: base64url text in JSON, when no
+    // text variant took the text (RFC 9360's `COSE_X509 = bstr / [2*certs:
+    // bstr]`).
+    if let Some(v) = e
+        .variants
+        .iter()
+        .find(|v| matches!(&v.ty, TypeRef::Primitive(Primitive::Bstr)))
+    {
+        let vname = to_pascal_case(&v.name);
+        if !opts.is_json() {
+            w.line(&format!(
+                "if (inner instanceof Uint8Array) return {{ kind: {vname:?}, value: inner }};"
+            ));
+        } else if !e
+            .variants
+            .iter()
+            .any(|v| matches!(&v.ty, TypeRef::Primitive(Primitive::Tstr)) && !is_text_literal(v))
+        {
+            w.line(&format!(
+                "if (typeof inner === 'string') return {{ kind: {vname:?}, value: fromBase64Url(inner) }};"
+            ));
+        }
     }
     // Variants of a named type (a map, an array, ...): the first whose decoder
     // accepts the value (dgtlrift/cddlc#102).
@@ -4389,6 +4421,9 @@ fn ts_enum_variant_value(
         }
         TypeRef::Primitive(Primitive::Bool) => {
             format!("{{ kind: {vname:?}, value: false }} as {type_name}")
+        }
+        TypeRef::Primitive(Primitive::Bstr) => {
+            format!("{{ kind: {vname:?}, value: new Uint8Array([1, 2]) }} as {type_name}")
         }
         // 1.5 is exact in every float width, so it roundtrips through a float32.
         TypeRef::Primitive(

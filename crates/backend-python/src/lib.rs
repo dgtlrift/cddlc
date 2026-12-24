@@ -1790,12 +1790,23 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         ));
         w.dedent();
     }
-    if !opts.is_json() {
-        if let Some(v) = payload(&|p| matches!(p, Primitive::Bstr)) {
+    if let Some(v) = payload(&|p| matches!(p, Primitive::Bstr)) {
+        if !opts.is_json() {
             w.line("if isinstance(raw, bytes):");
             w.indent();
             w.line(&format!(
                 "return cls(kind={}, value=raw)",
+                q_lit(&to_pascal_case(&v.name))
+            ));
+            w.dedent();
+        } else if tstr_payload.is_none() {
+            // In JSON a byte string is base64url text (RFC 9360's
+            // `COSE_X509 = bstr / [2*certs: bstr]`); a text alternative
+            // would have taken it above.
+            w.line("if isinstance(raw, str):");
+            w.indent();
+            w.line(&format!(
+                "return cls(kind={}, value=_bytes(raw, at))",
                 q_lit(&to_pascal_case(&v.name))
             ));
             w.dedent();

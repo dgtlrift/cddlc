@@ -147,3 +147,41 @@ fn a_choice_member_with_a_primitive_first_is_that_primitive() {
     assert!(!src.contains("_array_encode(enc, &val->aud)"), "{src}");
     assert!(!src.contains("_array_decode(&_probe, &out->aud"), "{src}");
 }
+
+/// A `bstr` alternative is written as its bytes and decoded from them, and
+/// in JSON as base64url text (RFC 9360's `COSE_X509`, dgtlrift/cddlc#450).
+#[test]
+fn a_bstr_alternative_holds_its_bytes() {
+    let gen = |format| {
+        let parsed =
+            parse_cddl("x = bstr / [2*c: bstr]\n", PathBuf::from("re.cddl")).expect("parse");
+        let m = lower(&parsed.value, 16, 64).expect("lower").module;
+        let opts = CodegenOptions {
+            format,
+            ..CodegenOptions::default()
+        };
+        CBackend
+            .generate(&m, &opts)
+            .expect("generate")
+            .files
+            .into_iter()
+            .find(|f| f.path.ends_with("src/re.c"))
+            .expect("source")
+            .content
+    };
+    let cbor = gen(cddlc_codegen::Format::Cbor);
+    assert!(
+        cbor.contains("nanocbor_put_bstr(enc, val->value.Bstr.ptr"),
+        "{cbor}"
+    );
+    assert!(
+        cbor.contains("nanocbor_get_bstr(&probe, &out->value.Bstr.ptr"),
+        "{cbor}"
+    );
+    let json = gen(cddlc_codegen::Format::Json);
+    assert!(
+        json.contains("cddlc_b64url_encode(obj->value.Bstr.data"),
+        "{json}"
+    );
+    assert!(json.contains("cddlc_b64url_decode(s, &_bl)"), "{json}");
+}

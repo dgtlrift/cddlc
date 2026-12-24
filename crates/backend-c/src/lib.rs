@@ -2006,6 +2006,10 @@ fn emit_encode_fn(
                         w.line(&format!("nanocbor_fmt_bool(enc, val->value.{vname});")),
                     TypeRef::Primitive(Primitive::Null) =>
                         w.line("nanocbor_fmt_null(enc);"),
+                    // A byte string alternative (RFC 9360's `COSE_X509`).
+                    TypeRef::Primitive(Primitive::Bstr) => w.line(&format!(
+                        "nanocbor_put_bstr(enc, val->value.{vname}.ptr, val->value.{vname}.len);"
+                    )),
                     // The encoded item, written back unchanged (dgtlrift/cddlc#178).
                     TypeRef::Primitive(Primitive::Any) => w.line(&format!(
                         "if (cddlc_put_item(enc, val->value.{vname}.ptr, val->value.{vname}.len) < 0) return -1;"
@@ -2730,6 +2734,9 @@ fn emit_decode_fn(
                     TypeRef::Primitive(Primitive::Bool) => {
                         format!("nanocbor_get_bool(&probe, &out->value.{vname})")
                     }
+                    TypeRef::Primitive(Primitive::Bstr) => format!(
+                        "nanocbor_get_bstr(&probe, &out->value.{vname}.ptr, &out->value.{vname}.len)"
+                    ),
                     TypeRef::Primitive(Primitive::Uint) => {
                         format!("nanocbor_get_uint64(&probe, &out->value.{vname})")
                     }
@@ -5362,6 +5369,10 @@ fn emit_json_enum_impl(
             TypeRef::Primitive(Primitive::Bool) => {
                 w.line(&format!("return cJSON_CreateBool(obj->value.{vsnake});"))
             }
+            // A byte string is base64url text (RFC 9360's `COSE_X509`).
+            TypeRef::Primitive(Primitive::Bstr) => w.line(&format!(
+                "{{ char* _b = cddlc_b64url_encode(obj->value.{vsnake}.data, obj->value.{vsnake}.len); cJSON* _j = _b ? cJSON_CreateString(_b) : NULL; free(_b); return _j; }}"
+            )),
             // The value an `any` holds as text (dgtlrift/cddlc#178).
             TypeRef::Primitive(Primitive::Any) => {
                 w.line(&format!("return cddlc_json_any_to(&obj->value.{vsnake});"))
@@ -5485,6 +5496,25 @@ fn emit_json_enum_impl(
         w.line(&format!(
             "strcpy(out->value.{vsnake}, s); out->tag = {vconst}; return true;"
         ));
+    }
+    // Without one, a byte string alternative takes base64url text.
+    if let (None, Some(v)) = (
+        tstr,
+        e.variants
+            .iter()
+            .find(|v| matches!(&v.ty, TypeRef::Primitive(Primitive::Bstr))),
+    ) {
+        let vconst = format!(
+            "{}_{}",
+            to_screaming_snake(&e.name),
+            to_screaming_snake(&v.name)
+        );
+        let vsnake = to_snake_case(&v.name);
+        w.line("size_t _bl; uint8_t* _bd = cddlc_b64url_decode(s, &_bl);");
+        w.line(&format!(
+            "if (_bd && _bl <= sizeof(out->value.{vsnake}.data)) {{ memcpy(out->value.{vsnake}.data, _bd, _bl); out->value.{vsnake}.len = _bl; free(_bd); out->tag = {vconst}; return true; }}"
+        ));
+        w.line("free(_bd);");
     }
     // An `any` alternative takes what the others don't (dgtlrift/cddlc#178).
     let any = e
