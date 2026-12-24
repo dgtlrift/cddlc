@@ -57,7 +57,7 @@ fn byte_list(b: &[u8]) -> String {
 
 /// A Dart boolean expression that holds when `v`, a value of primitive `p`,
 /// meets the constraint; `None` when it doesn't apply.
-fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<String> {
+pub(crate) fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<String> {
     // CDDL's .size on text is its length in UTF-8.
     let len = match p {
         Primitive::Tstr => Some(format!("utf8.encode({v}).length")),

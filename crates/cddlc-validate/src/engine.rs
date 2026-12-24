@@ -64,6 +64,18 @@ pub fn matches(module: &IrModule, ty: &TypeRef, constraints: &[Constraint], valu
     ctx.errors.is_empty()
 }
 
+/// Whether a computed member's key `k` meets its text key's `.regexp` and
+/// `.size` (dgtlrift/cddlc#136): one that breaks them goes to a later member.
+pub(crate) fn key_meets(module: &IrModule, r: &cddlc_ir::MapRest, k: &Value) -> bool {
+    r.key_constraints.is_empty()
+        || matches(
+            module,
+            &TypeRef::Primitive(cddlc_ir::Primitive::Tstr),
+            &r.key_constraints,
+            k,
+        )
+}
+
 struct Ctx<'m> {
     module: &'m IrModule,
     errors: Vec<ValidationError>,
@@ -251,7 +263,9 @@ impl<'m> Ctx<'m> {
             path.push(PathSeg::Key(key_label(k)));
             let to = rests.iter().enumerate().position(|(i, r)| {
                 let (_, max) = cddlc_ir::member_bounds(&r.occurrence);
-                max.is_none_or(|m| counts[i] < m) && self.key_fits(&r.key_ty, k, path)
+                max.is_none_or(|m| counts[i] < m)
+                    && self.key_fits(&r.key_ty, k, path)
+                    && key_meets(self.module, r, k)
             });
             match to {
                 Some(i) => {

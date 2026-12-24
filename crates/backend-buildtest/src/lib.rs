@@ -79,6 +79,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("any", include_str!("../schemas/any.cddl")),
     ("rfc9165-9682", include_str!("../schemas/rfc9165_9682.cddl")),
     ("several-keys", include_str!("../schemas/several_keys.cddl")),
+    ("text-keys", include_str!("../schemas/text_keys.cddl")),
 ];
 
 /// Reference schemas only some backends can generate yet: each with the
@@ -87,6 +88,8 @@ pub const SCHEMAS: &[(&str, &str)] = &[
 ///   have text keys; dgtlrift/cddlc#136, #181).
 /// - A map with several members with computed keys, in CBOR, in the backends
 ///   that hold one so far (dgtlrift/cddlc#136).
+/// - Several text-keyed ones, routed by their keys' `.regexp` and `.size`, in
+///   CBOR and JSON, in the backends that route them so far (dgtlrift/cddlc#136).
 const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[
     (
         "other-keys",
@@ -101,6 +104,13 @@ const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[
             "rs", "py", "go", "java", "ts", "h", "hpp", "swift", "lua", "dart", "php", "cs",
         ],
         true,
+    ),
+    (
+        "text-keys",
+        &[
+            "py", "go", "java", "lua", "ts", "rs", "swift", "dart", "h", "hpp", "php", "cs",
+        ],
+        false,
     ),
 ];
 

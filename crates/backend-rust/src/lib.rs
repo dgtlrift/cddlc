@@ -428,9 +428,7 @@ impl Backend for RustBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Rust", true)?;
-        // In CBOR (dgtlrift/cddlc#136); JSON's text keys would all go to the
-        // first member.
-        cddlc_codegen::check_several_rests(module, "Rust (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "Rust", opts)?;
         NO_STD.with(|n| n.set(opts.no_std));
         // A member whose type is an inline choice holds any alternative, in
         // an enum of its own (dgtlrift/cddlc#146).
@@ -452,7 +450,13 @@ impl Backend for RustBackend {
         } else {
             emit_roundtrip_tests(module, opts)
         };
-        let cargo_toml = emit_cargo_toml(&crate_name, opts, module_has_boxes(module)).replace(
+        let cargo_toml = emit_cargo_toml(
+            &crate_name,
+            opts,
+            module_has_boxes(module),
+            module_has_several_rests(module),
+        )
+        .replace(
             "minicbor = { version = \"2.3\", features = [\"derive\"",
             if module_has_float16(module) {
                 "minicbor = { version = \"2.3\", features = [\"derive\", \"half\""
@@ -869,7 +873,21 @@ fn emit_routed_entry(
             "let k = (|| -> Result<{}, DecodeError> {{ Ok({read}) }})();",
             rest_key_held(r, opts)
         ));
-        w.line("if let Ok(k) = k {");
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: Vec<String> = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| cddlc_codegen::constraint_to_rust_check(c, "k.as_str()"))
+            .collect();
+        if key_ok.is_empty() {
+            w.line("if let Ok(k) = k {");
+        } else {
+            w.line(&format!(
+                "if let Some(k) = k.ok().filter(|k| {}) {{",
+                key_ok.join(" && ")
+            ));
+        }
         w.indent();
         // A key seen before replaces the entry, keeping its place.
         let var = format!("{}::{}", names.key, to_pascal_case(&r.name));
@@ -1004,7 +1022,15 @@ fn rest_value_heap(ty: &TypeRef, opts: &CodegenOptions) -> String {
 
 /// A test value for a map's other entries: one entry under a key no named
 /// member has.
-fn rest_test_value(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptions) -> String {
+/// A test value for `s`'s `i`th computed member: one entry, with a text key
+/// that member takes back (dgtlrift/cddlc#136).
+fn rest_test_value(s: &StructDef, i: usize, module: &IrModule, opts: &CodegenOptions) -> String {
+    let r = s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .nth(i)
+        .expect("a computed member");
     // A plain alias of a byte string is a `ByteVec` outside `--no-std`, which
     // has no `Default` (dgtlrift/cddlc#179).
     let val = match plain_alias(&r.val_ty, Some(module)) {
@@ -1015,7 +1041,17 @@ fn rest_test_value(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptio
         }
         resolved => primitive_default_expr(resolved, opts),
     };
-    let key = rest_test_key(r, module, opts);
+    let key = match &r.key_ty {
+        TypeRef::Primitive(Primitive::Tstr) => {
+            let k = format!("{:?}", cddlc_codegen::rest_text_key(s, i, 0));
+            if opts.no_std {
+                no_std_text(&k)
+            } else {
+                format!("{k}.to_string()")
+            }
+        }
+        _ => rest_test_key(r, module, opts),
+    };
     if opts.no_std {
         format!(
             "{{ let mut m = {}::new(); m.insert({key}, {val}).expect(\"capacity\"); m }}",
@@ -3805,7 +3841,12 @@ fn emit_doc(w: &mut IndentWriter, doc: Option<&str>) {
 }
 // ── Cargo.toml generation ─────────────────────────────────────────────────────
 
-fn emit_cargo_toml(crate_name: &str, opts: &CodegenOptions, boxes: bool) -> String {
+fn emit_cargo_toml(
+    crate_name: &str,
+    opts: &CodegenOptions,
+    boxes: bool,
+    several_rests: bool,
+) -> String {
     let mut s = String::new();
     s.push_str(&cddlc_codegen::header_text(
         opts,
@@ -3819,7 +3860,13 @@ fn emit_cargo_toml(crate_name: &str, opts: &CodegenOptions, boxes: bool) -> Stri
     s.push_str("[dependencies]\n");
     if opts.is_json() {
         s.push_str("serde      = { version = \"1\", features = [\"derive\"] }\n");
-        s.push_str("serde_json = \"1\"\n");
+        // A map with several computed members routes its other entries in
+        // the order they're written (dgtlrift/cddlc#136).
+        if several_rests {
+            s.push_str("serde_json = { version = \"1\", features = [\"preserve_order\"] }\n");
+        } else {
+            s.push_str("serde_json = \"1\"\n");
+        }
         s.push_str("base64     = \"0.23\"\n");
         s.push('\n');
         s.push_str("[dev-dependencies]\n");
@@ -3970,14 +4017,14 @@ fn emit_struct_roundtrip(
         w.line(&format!(
             "{}: {},",
             field_ident(&r.name),
-            rest_test_value(r, module, opts)
+            rest_test_value(s, 0, module, opts)
         ));
     }
     // Another computed member gets an entry only when it needs one: an
     // earlier member might take it back otherwise (dgtlrift/cddlc#136).
-    for r in &s.more_rests {
+    for (i, r) in s.more_rests.iter().enumerate() {
         let val = if cddlc_ir::member_bounds(&r.occurrence).0 > 0 {
-            rest_test_value(r, module, opts)
+            rest_test_value(s, i + 1, module, opts)
         } else {
             "Default::default()".into()
         };
@@ -4472,6 +4519,15 @@ fn emit_module_json(module: &IrModule, opts: &CodegenOptions) -> String {
 
     w.line("use serde::{Deserialize, Serialize};");
     w.blank();
+    if module_has_several_rests(module) {
+        w.line("/// cddlc's runtime types, apart from the schema's.");
+        w.line(&format!("pub mod {RUNTIME_MOD} {{"));
+        w.indent();
+        emit_wire_order_type(&mut w);
+        w.dedent();
+        w.line("}");
+        w.blank();
+    }
     if cddlc_codegen::module_uses_bits(module) {
         emit_bits_check(&mut w, module);
         w.blank();
@@ -4824,6 +4880,7 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
         .iter()
         .any(|f| cddlc_codegen::repeat_bounds(&f.occurrence).0 > 0);
     let default = if needs_items { "" } else { ", Default" };
+    let several = !record && !s.more_rests.is_empty();
     if record {
         // A record is a JSON array: see `emit_record_json_impls`.
         w.line(&format!("#[derive(Debug, Clone, PartialEq{default})]"));
@@ -4835,10 +4892,17 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
         if s.rest.is_none() {
             w.line("#[serde(deny_unknown_fields)]");
         }
+        // Several computed members: read and written through the map's
+        // entries as they are, routed to each (dgtlrift/cddlc#136).
+        if several {
+            let raw = format!("{}Raw", to_pascal_case(&s.name));
+            w.line(&format!("#[serde(try_from = \"{raw}\", into = \"{raw}\")]"));
+        }
     }
     w.line(&format!("pub struct {} {{", to_pascal_case(&s.name)));
     w.indent();
     let mut field_types = Vec::new();
+    let mut field_attrs = Vec::new();
     for f in &s.fields {
         emit_doc(w, f.doc.as_deref());
         let fname = field_ident(&f.name);
@@ -4867,9 +4931,33 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
         };
         w.line(&format!("pub {fname}: {ty_str},"));
         field_types.push(ty_str);
+        field_attrs.push(attrs);
     }
-    // The other entries: every key no named member takes.
-    if let Some(r) = &s.rest {
+    let wire = several.then(|| wire_order_names(s, module));
+    if let Some(names) = &wire {
+        for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            if i == 0 {
+                w.line("/// The map's other entries.");
+            } else {
+                w.line(&format!(
+                    "/// Other entries {} doesn't take.",
+                    field_ident(s.rest.as_ref().map_or("", |r| r.name.as_str()))
+                ));
+            }
+            w.line(&format!(
+                "pub {}: std::collections::BTreeMap<String, {}>,",
+                field_ident(&r.name),
+                typeref_to_rust(&r.val_ty, opts)
+            ));
+        }
+        w.line("/// The order the other entries were decoded in; see `others`.");
+        w.line(&format!(
+            "pub {}: {},",
+            names.field,
+            wire_order_type(s, names, opts)
+        ));
+    } else if let Some(r) = &s.rest {
+        // The other entries: every key no named member takes.
         w.line("/// The map's other entries.");
         w.line("#[serde(flatten)]");
         w.line(&format!(
@@ -4897,8 +4985,11 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
             };
             w.line(&format!("{}: {val},", field_ident(&f.name)));
         }
-        if let Some(r) = &s.rest {
+        for r in s.rest.iter().chain(&s.more_rests) {
             w.line(&format!("{}: Default::default(),", field_ident(&r.name)));
+        }
+        if let Some(names) = &wire {
+            w.line(&format!("{}: Default::default(),", names.field));
         }
         w.dedent();
         w.line("}");
@@ -4910,6 +5001,12 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
     }
     if record {
         emit_record_json_impls(w, s, &field_types, module);
+        w.blank();
+    }
+    if let Some(names) = &wire {
+        emit_routed_json(w, s, &field_types, &field_attrs, names, opts);
+        w.blank();
+        emit_wire_order(w, s, names, opts);
         w.blank();
     }
 
@@ -4934,6 +5031,160 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
         w.blank();
         emit_literal_marker_json(w, marker, lit);
     }
+}
+
+/// A JSON map with several computed members (dgtlrift/cddlc#136): serde reads
+/// and writes it through `<Type>Raw`, its named members and its other
+/// entries as they are. Reading routes each other entry, in the order it was
+/// written, to the first computed member whose key's `.regexp` and `.size` it
+/// meets and that has room for it; then each must have its fewest entries.
+fn emit_routed_json(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    field_types: &[String],
+    field_attrs: &[String],
+    names: &WireOrderNames,
+    opts: &CodegenOptions,
+) {
+    let ty = to_pascal_case(&s.name);
+    let raw = format!("{ty}Raw");
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    w.line("#[derive(Serialize, Deserialize)]");
+    w.line("#[doc(hidden)]");
+    w.line(&format!("pub struct {raw} {{"));
+    w.indent();
+    for ((f, t), a) in s.fields.iter().zip(field_types).zip(field_attrs) {
+        if !a.is_empty() {
+            w.line(a);
+        }
+        w.line(&format!("{}: {t},", field_ident(&f.name)));
+    }
+    w.line("#[serde(flatten)]");
+    w.line("cddlc_other: serde_json::Map<String, serde_json::Value>,");
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line(&format!("impl From<{ty}> for {raw} {{"));
+    w.indent();
+    w.line(&format!("fn from(v: {ty}) -> Self {{"));
+    w.indent();
+    w.line("let mut cddlc_other = serde_json::Map::new();");
+    for r in &rests {
+        w.line(&format!(
+            "for (k, x) in v.{} {{ cddlc_other.insert(k, serde_json::to_value(x).expect(\"encode\")); }}",
+            field_ident(&r.name)
+        ));
+    }
+    let named: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| {
+            let n = field_ident(&f.name);
+            format!("{n}: v.{n}")
+        })
+        .collect();
+    let named = if named.is_empty() {
+        String::new()
+    } else {
+        format!("{}, ", named.join(", "))
+    };
+    w.line(&format!("Self {{ {named}cddlc_other }}"));
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+    w.blank();
+    w.line(&format!("impl TryFrom<{raw}> for {ty} {{"));
+    w.indent();
+    w.line("type Error = String;");
+    w.line(&format!(
+        "fn try_from(raw: {raw}) -> Result<Self, String> {{"
+    ));
+    w.indent();
+    for (i, _) in rests.iter().enumerate() {
+        w.line(&format!(
+            "let mut {} = std::collections::BTreeMap::new();",
+            rest_local(i)
+        ));
+    }
+    w.line("let mut cddlc_order = Vec::new();");
+    w.line("'entries: for (k, x) in raw.cddlc_other {");
+    w.indent();
+    let mut taken_all = false;
+    for (i, r) in rests.iter().enumerate() {
+        let local = rest_local(i);
+        let mut conds: Vec<String> = Vec::new();
+        if let (_, Some(max)) = cddlc_ir::member_bounds(&r.occurrence) {
+            conds.push(format!("({local}.len() as u64) < {max}"));
+        }
+        conds.extend(
+            r.key_constraints
+                .iter()
+                .filter_map(|c| cddlc_codegen::constraint_to_rust_check(c, "k.as_str()")),
+        );
+        // A member that takes any key takes the rest.
+        let any_key = conds.is_empty();
+        if !any_key {
+            w.line(&format!("if {} {{", conds.join(" && ")));
+            w.indent();
+        }
+        w.line("let held = k.clone();");
+        w.line(&format!(
+            "let val: {} = serde_json::from_value(x).map_err(|e| e.to_string())?;",
+            typeref_to_rust(&r.val_ty, opts)
+        ));
+        w.line(&format!(
+            "if {local}.insert(k, val).is_none() {{ cddlc_order.push({}::{}(held)); }}",
+            names.key,
+            to_pascal_case(&r.name)
+        ));
+        if any_key {
+            taken_all = true;
+            break;
+        }
+        w.line("continue 'entries;");
+        w.dedent();
+        w.line("}");
+    }
+    if !taken_all {
+        w.line(&format!(
+            "return Err(format!(\"no other members ({}) take {{k}}\"));",
+            s.name
+        ));
+    }
+    w.dedent();
+    w.line("}");
+    for (i, r) in rests.iter().enumerate() {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            w.line(&format!(
+                "if ({}.len() as u64) < {min} {{ return Err(\"at least {min} entries for '{}' ({})\".into()); }}",
+                rest_local(i),
+                r.name,
+                s.name
+            ));
+        }
+    }
+    let mut parts: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| {
+            let n = field_ident(&f.name);
+            format!("{n}: raw.{n}")
+        })
+        .collect();
+    for (i, r) in rests.iter().enumerate() {
+        parts.push(format!("{}: {}", field_ident(&r.name), rest_local(i)));
+    }
+    parts.push(format!(
+        "{}: {RUNTIME_MOD}::WireOrder(cddlc_order)",
+        names.field
+    ));
+    w.line(&format!("Ok(Self {{ {} }})", parts.join(", ")));
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
 }
 
 /// serde writes a struct as a JSON object, so a record (RFC 8610 §3.4) gets
@@ -5991,11 +6242,24 @@ fn emit_struct_roundtrip_json(
         };
         w.line(&format!("{fname}: {val},"));
     }
-    if let Some(r) = &s.rest {
-        let val = primitive_default_expr(&r.val_ty, opts);
+    // An entry for the first computed member, and for each other that needs
+    // one, with a key that member takes back (dgtlrift/cddlc#136).
+    for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        let val = if i == 0 || cddlc_ir::member_bounds(&r.occurrence).0 > 0 {
+            format!(
+                "std::collections::BTreeMap::from([({:?}.to_string(), {})])",
+                cddlc_codegen::rest_text_key(s, i, 0),
+                primitive_default_expr(&r.val_ty, opts)
+            )
+        } else {
+            "Default::default()".to_owned()
+        };
+        w.line(&format!("{}: {val},", field_ident(&r.name)));
+    }
+    if !s.more_rests.is_empty() && s.encoding != cddlc_ir::StructEncoding::Array {
         w.line(&format!(
-            "{}: std::collections::BTreeMap::from([(\"k\".to_string(), {val})]),",
-            field_ident(&r.name)
+            "{}: Default::default(),",
+            wire_order_names(s, module).field
         ));
     }
     w.dedent();

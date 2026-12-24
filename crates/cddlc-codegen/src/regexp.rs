@@ -193,3 +193,82 @@ mod javascript_tests {
         );
     }
 }
+
+/// Whether `text` meets the `.regexp` and `.size` among `constraints` (the
+/// others don't apply to text).
+pub fn text_meets(text: &str, constraints: &[cddlc_ir::Constraint]) -> bool {
+    use cddlc_ir::Constraint;
+    constraints.iter().all(|c| match c {
+        Constraint::Regexp { pattern, .. } => {
+            regex::Regex::new(&format!(r"\A(?:{pattern})\z")).map_or(true, |re| re.is_match(text))
+        }
+        Constraint::SizeExact(n) => text.len() == *n,
+        Constraint::SizeRange { min, max } => {
+            min.is_none_or(|m| text.len() >= m) && max.is_none_or(|m| text.len() <= m)
+        }
+        _ => true,
+    })
+}
+
+/// The `n`th text key (from 0) for test entries of `s`'s `i`th member with a
+/// computed key (`rest` is 0): keys that meet its `.regexp` and `.size`, that
+/// no named member has, and that no earlier text-keyed member takes, so
+/// decoding gives them back to the same member (dgtlrift/cddlc#136). Keys
+/// that only an earlier member would take when there are too few, then
+/// `other-key-<n>`.
+pub fn rest_text_key(s: &cddlc_ir::StructDef, i: usize, n: usize) -> String {
+    use cddlc_ir::{Constraint, FieldKey, Primitive, TypeRef};
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    let Some(r) = rests.get(i) else {
+        return format!("other-key-{n}");
+    };
+    let mut bases: Vec<String> = Vec::new();
+    bases.extend(regexp_text_sample(&r.key_constraints));
+    bases.push("other-key".to_owned());
+    for c in &r.key_constraints {
+        match c {
+            Constraint::SizeExact(k) => bases.push("k".repeat(*k)),
+            Constraint::SizeRange { min, max } => {
+                bases.push("k".repeat(min.unwrap_or(1)));
+                bases.extend(max.map(|k| "k".repeat(k)));
+            }
+            _ => {}
+        }
+    }
+    // Each base, then each with its last letter changed or a letter added.
+    let mut tries = bases.clone();
+    for l in 'a'..='z' {
+        for b in &bases {
+            let mut changed: String = b
+                .chars()
+                .take(b.chars().count().saturating_sub(1))
+                .collect();
+            changed.push(l);
+            tries.push(changed);
+            tries.push(format!("{b}{l}"));
+        }
+    }
+    let named = |t: &str| {
+        s.fields
+            .iter()
+            .any(|f| matches!(&f.key, FieldKey::Text(k) if k.as_str() == t))
+    };
+    let taken_earlier = |t: &str| {
+        rests[..i].iter().any(|e| {
+            matches!(e.key_ty, TypeRef::Primitive(Primitive::Tstr))
+                && text_meets(t, &e.key_constraints)
+        })
+    };
+    let mut fits: Vec<&String> = Vec::new();
+    for t in &tries {
+        if text_meets(t, &r.key_constraints) && !named(t) && !fits.contains(&t) {
+            fits.push(t);
+        }
+    }
+    let (free, taken): (Vec<_>, Vec<_>) = fits.into_iter().partition(|t| !taken_earlier(t));
+    free.into_iter()
+        .chain(taken)
+        .nth(n)
+        .cloned()
+        .unwrap_or_else(|| format!("other-key-{n}"))
+}

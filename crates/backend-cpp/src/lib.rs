@@ -35,7 +35,7 @@ impl Backend for CppBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "C++", true)?;
-        cddlc_codegen::check_several_rests(module, "C++ (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "C++", opts)?;
         // A rule named like a runtime type (`ErrorCode`) is `<module>-<rule>`.
         let renamed =
             cddlc_codegen::rename_types(module, &cddlc_codegen::cpp_reserved_renames(module));
@@ -3189,7 +3189,15 @@ fn emit_cpp_routed_rests(
         emit_cpp_decode_field(w, &r.key_ty, "e.first", &[], &r.name, "&kd", opts);
         w.line("return 0;");
         w.dedent();
-        w.line("}() == 0) {");
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| cpp_constraint_check(c, "e.first", &Primitive::Tstr))
+            .map(|c| format!(" && ({c})"))
+            .collect();
+        w.line(&format!("}}() == 0{key_ok}) {{"));
         w.indent();
         w.line(&format!(
             "if (key_is_int) detail::enter_index(key_int, {0}); else detail::enter(key, {0});",
@@ -3877,9 +3885,10 @@ fn emit_cpp_type_test(
                         let key = match &r.key_ty {
                             TypeRef::Primitive(Primitive::Uint) => format!("{base}u"),
                             TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
-                            TypeRef::Primitive(Primitive::Tstr) => {
-                                format!("std::string_view(\"other-key-{n}-{j}\")")
-                            }
+                            TypeRef::Primitive(Primitive::Tstr) => format!(
+                                "std::string_view({})",
+                                q_lit(&cddlc_codegen::rest_text_key(s, n, j))
+                            ),
                             _ => continue,
                         };
                         let value = match &r.val_ty {
@@ -4392,9 +4401,15 @@ fn emit_cpp_json_type_decl(
                 };
                 w.line(&format!("{ty} {fname}{};", cpp_pinned_init(f, true)));
             }
-            // The map's other entries (dgtlrift/cddlc#82).
-            if let Some(r) = &s.rest {
-                w.line("/// The map's other entries.");
+            // The map's other entries (dgtlrift/cddlc#82); with several
+            // members with computed keys, each holds those it takes
+            // (dgtlrift/cddlc#136).
+            for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+                w.line(if i == 0 {
+                    "/// The map's other entries."
+                } else {
+                    "/// Other entries the members before it don't take."
+                });
                 w.line(&format!(
                     "std::map<std::string, {}> {}{{}};",
                     cpp_json_field_type(&r.val_ty, opts),
@@ -4406,7 +4421,7 @@ fn emit_cpp_json_type_decl(
                 .fields
                 .iter()
                 .map(|f| f.name.as_str())
-                .chain(s.rest.iter().map(|r| r.name.as_str()))
+                .chain(s.rest.iter().chain(&s.more_rests).map(|r| r.name.as_str()))
                 .map(|n| {
                     let n = cddlc_codegen::cpp_ident(n);
                     format!("{n} == o.{n}")
@@ -5094,7 +5109,8 @@ fn emit_cpp_json_impl(
                     }
                 }
             }
-            if let Some(r) = &s.rest {
+            // Each computed member's entries in turn (dgtlrift/cddlc#136).
+            for r in s.rest.iter().chain(&s.more_rests) {
                 let named: Vec<String> = s
                     .fields
                     .iter()
@@ -5181,13 +5197,58 @@ fn emit_cpp_json_impl(
                 if !named.is_empty() {
                     w.line(&format!("if ({}) continue;", named.join(" || ")));
                 }
-                w.line(&format!(
-                    "out.{}.emplace(key, {});",
-                    cddlc_codegen::cpp_ident(&r.name),
-                    cpp_json_from_val(&r.val_ty, "value", opts, module)
-                ));
+                if s.more_rests.is_empty() {
+                    w.line(&format!(
+                        "out.{}.emplace(key, {});",
+                        cddlc_codegen::cpp_ident(&r.name),
+                        cpp_json_from_val(&r.val_ty, "value", opts, module)
+                    ));
+                } else {
+                    // Several computed members: the first, in schema order,
+                    // whose key's `.regexp` and `.size` the key meets and
+                    // that has room takes the entry (dgtlrift/cddlc#136). An
+                    // object's keys come in key order here.
+                    for r in s.rest.iter().chain(&s.more_rests) {
+                        let rname = cddlc_codegen::cpp_ident(&r.name);
+                        let mut conds: Vec<String> = Vec::new();
+                        if let Some(max) = cddlc_ir::member_bounds(&r.occurrence).1 {
+                            conds.push(format!("out.{rname}.size() < {max}"));
+                        }
+                        conds.extend(r.key_constraints.iter().filter_map(|c| {
+                            cpp_constraint_check(c, "key", &Primitive::Tstr)
+                                .map(|c| format!("({c})"))
+                        }));
+                        let cond = if conds.is_empty() {
+                            "true".to_owned()
+                        } else {
+                            conds.join(" && ")
+                        };
+                        w.line(&format!("if ({cond}) {{"));
+                        w.indent();
+                        w.line(&format!(
+                            "out.{rname}.emplace(key, {});",
+                            cpp_json_from_val(&r.val_ty, "value", opts, module)
+                        ));
+                        w.line("continue;");
+                        w.dedent();
+                        w.line("}");
+                    }
+                    w.line(&format!(
+                        "throw std::invalid_argument(\"{ctype}: no other members take \" + key);"
+                    ));
+                }
                 w.dedent();
                 w.line("}");
+                for r in s.rest.iter().chain(&s.more_rests) {
+                    let min = cddlc_ir::member_bounds(&r.occurrence).0;
+                    if min > 0 && !s.more_rests.is_empty() {
+                        w.line(&format!(
+                            "if (out.{}.size() < {min}) throw std::invalid_argument(\"{ctype}: at least {min} entries for '{}'\");",
+                            cddlc_codegen::cpp_ident(&r.name),
+                            r.name
+                        ));
+                    }
+                }
             }
             w.line("return out;");
             w.dedent();
@@ -5369,11 +5430,27 @@ fn emit_tests_json_cpp(module: &IrModule, opts: &CodegenOptions) -> String {
                 w.line(&format!("void test_{ctype}() {{"));
                 w.indent();
                 w.line(&format!("{ctype} original{{}};"));
-                if let Some(r) = &s.rest {
-                    w.line(&format!(
-                        "original.{}[\"other-key\"] = {{}};",
-                        cddlc_codegen::cpp_ident(&r.name)
-                    ));
+                // The first computed member gets an entry, and each other one
+                // the entries it needs, with keys it takes back
+                // (dgtlrift/cddlc#136).
+                for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+                    let count = if n == 0 {
+                        1
+                    } else {
+                        cddlc_ir::member_bounds(&r.occurrence).0 as usize
+                    };
+                    for j in 0..count {
+                        let key = if s.more_rests.is_empty() {
+                            "other-key".to_owned()
+                        } else {
+                            cddlc_codegen::rest_text_key(s, n, j)
+                        };
+                        w.line(&format!(
+                            "original.{}[{}] = {{}};",
+                            cddlc_codegen::cpp_ident(&r.name),
+                            q_lit(&key)
+                        ));
+                    }
                 }
                 // A required boxed member holds a value (dgtlrift/cddlc#156).
                 for f in s

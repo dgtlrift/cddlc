@@ -862,10 +862,15 @@ starts passing fails the test.
   Integer keys there are CBOR only (#136, #181).
 - **Several members with computed keys** (RFC 9581's
   `{ uint => any, * (nint/text) => any, * uint => any }`): an entry no named member takes
-  goes to the first of them, in schema order, whose key type it matches and that still has
-  room for it; each must then have its fewest entries. `cddlc validate`, `cddlc sample`,
-  JSON Schema and zod handle them, and so do the Rust, Python, Go, Java, Node.js, C, C++,
-  Swift, Lua, Dart, PHP and C# backends (CBOR). JSON output refuses them, naming #136.
+  goes to the first of them, in schema order, whose key type it matches, whose key's
+  `.regexp` and `.size` it meets (`* (tstr .regexp "x-[a-z]+") => tstr`), and that still
+  has room for it; each must then have its fewest entries. `cddlc validate`,
+  `cddlc sample`, JSON Schema and zod handle them, and so do the Rust, Python, Go, Java,
+  Node.js, C, C++, Swift, Lua, Dart, PHP and C# backends, in CBOR and JSON. In JSON every
+  key is text, so the members' keys must all be text there: a choice of text literals as
+  a key (`* ("a" / "b") => any`) beside another computed member is refused, naming #136.
+  C++ and C# read a JSON object's entries in their own order (C++ by key), and keep no
+  wire order there.
   In Rust and Python, such a map's `others()` walks its other entries in the order they
   were decoded, each with the member it went to: in Rust as
   `EtimeFrameworkOther::Extra3(&5, &v)`, in Python as `(member, key, value)`. The order is

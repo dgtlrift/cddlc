@@ -1,0 +1,12 @@
+; A map with several text-keyed members with computed keys
+; (dgtlrift/cddlc#136): an entry goes to the first whose key's `.regexp` and
+; `.size` it meets, in CBOR and in JSON.
+
+extension-key = tstr .regexp "x-[a-z]+"
+
+headers = {
+  version: uint
+  * extension-key => tstr
+  + (tstr .size 3) => bool
+  + tstr => int
+}

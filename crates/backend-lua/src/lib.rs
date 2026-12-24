@@ -43,7 +43,7 @@ impl Backend for LuaBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Lua", true)?;
-        cddlc_codegen::check_several_rests(module, "Lua (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "Lua", opts)?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let modname = lua_module_name(name, opts.namespace.as_deref());
@@ -1308,7 +1308,15 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
             "local ok, k = pcall(function() return {} end)",
             from_raw(&r.key_ty, "p[1]", &format!("{t} key"))
         ));
-        w.line("if ok then");
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| lua_check(c, &Primitive::Tstr, "k"))
+            .map(|c| format!(" and {c}"))
+            .collect();
+        w.line(&format!("if ok{key_ok} then"));
         w.indent();
         w.line(&format!("{field} = {field} or {{}}"));
         w.line(&format!(
@@ -2599,6 +2607,9 @@ fn lua_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                 .filter_map(|j| {
                     let base = 1000 + 100 * n + j;
                     let k = match &r.key_ty {
+                        TypeRef::Primitive(Primitive::Tstr) => {
+                            lua_str(&cddlc_codegen::rest_text_key(s, n, j))
+                        }
                         _ if rest_text(cx, r) => lua_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
