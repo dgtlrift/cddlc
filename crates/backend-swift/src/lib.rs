@@ -1649,6 +1649,14 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
 
 /// Whether a map's other entries have text keys, rather than integers or a
 /// choice.
+/// Whether an inline choice takes any text: a computed key of it is then text
+/// no member has (RFC 9581's `* (int/tstr) => any`, whose `-1` is a member's
+/// key, dgtlrift/cddlc#435).
+fn choice_takes_text(cs: &[TypeRef]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr)))
+}
+
 fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
     cddlc_codegen::rest_keys_are_text(r, cx.module)
 }
@@ -3406,6 +3414,9 @@ fn swift_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> S
                         _ if rest_text(cx, r) => swift_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        TypeRef::Choice(cs) if choice_takes_text(cs) => {
+                            format!("Cddl.text({})", swift_str(&format!("other-key-{n}-{j}")))
+                        }
                         _ if n == 0 && j == 0 => swift_value(
                             cx,
                             &r.key_ty,
@@ -3443,6 +3454,8 @@ fn swift_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> S
             );
             let k = if rest_text(cx, r) {
                 swift_str("other-key")
+            } else if matches!(&r.key_ty, TypeRef::Choice(cs) if choice_takes_text(cs)) {
+                format!("Cddl.text({})", swift_str("other-key"))
             } else {
                 swift_value(
                     cx,

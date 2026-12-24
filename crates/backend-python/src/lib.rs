@@ -3226,6 +3226,22 @@ fn py_struct_value(
             let key = match &r.key_ty {
                 TypeRef::Primitive(Primitive::Tstr) => "\"other-key\"".to_owned(),
                 TypeRef::Primitive(Primitive::Int | Primitive::Uint) => "1000".to_owned(),
+                // A choice of those, the same way (RFC 9581's `* (int/tstr) =>
+                // any`, whose `-1` is a member's key, dgtlrift/cddlc#435).
+                TypeRef::Choice(cs)
+                    if cs
+                        .iter()
+                        .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr))) =>
+                {
+                    "\"other-key\"".to_owned()
+                }
+                TypeRef::Choice(cs)
+                    if cs.iter().any(|c| {
+                        matches!(c, TypeRef::Primitive(Primitive::Int | Primitive::Uint))
+                    }) =>
+                {
+                    "1000".to_owned()
+                }
                 TypeRef::Named(n) => match module.get(n) {
                     Some(TypeDef::Enum(e)) => match e.variants.iter().find(|v| {
                         matches!(v.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint))

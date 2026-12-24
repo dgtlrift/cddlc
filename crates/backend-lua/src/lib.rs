@@ -816,6 +816,14 @@ fn struct_fields<'a>(s: &'a StructDef, cx: &Cx) -> Vec<&'a FieldDef> {
 
 /// Whether a map's other entries have text keys, rather than integers or a
 /// choice (dgtlrift/cddlc#181).
+/// Whether an inline choice takes any text: a computed key of it is then text
+/// no member has (RFC 9581's `* (int/tstr) => any`, whose `-1` is a member's
+/// key, dgtlrift/cddlc#435).
+fn choice_takes_text(cs: &[TypeRef]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr)))
+}
+
 fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
     cddlc_codegen::rest_keys_are_text(r, cx.module)
 }
@@ -2594,6 +2602,9 @@ fn lua_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                         _ if rest_text(cx, r) => lua_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        TypeRef::Choice(cs) if choice_takes_text(cs) => {
+                            lua_str(&format!("other-key-{n}-{j}"))
+                        }
                         _ if n == 0 && j == 0 => lua_value(
                             cx,
                             &r.key_ty,
@@ -2640,14 +2651,17 @@ fn lua_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                 ));
             } else {
                 // A { key, value } pair, the key of its own type (dgtlrift/cddlc#181).
-                let k = lua_value(
-                    cx,
-                    &r.key_ty,
-                    &Occurrence::Required,
-                    &[],
-                    explicit,
-                    depth + 1,
-                );
+                let k = match &r.key_ty {
+                    TypeRef::Choice(cs) if choice_takes_text(cs) => lua_str("other-key"),
+                    _ => lua_value(
+                        cx,
+                        &r.key_ty,
+                        &Occurrence::Required,
+                        &[],
+                        explicit,
+                        depth + 1,
+                    ),
+                };
                 members.push(format!(
                     "{} = {{ {{ {k}, {v} }} }}",
                     lua_member_name(&r.name)

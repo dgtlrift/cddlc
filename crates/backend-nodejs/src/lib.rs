@@ -4441,7 +4441,11 @@ fn ts_rest_test_key(
     explicit: bool,
     depth: usize,
 ) -> String {
-    if rest_text(r) {
+    // A choice of text and integers takes text no member has too (RFC 9581's
+    // `* (int/tstr) => any`, whose `-1` is a member's key, dgtlrift/cddlc#435).
+    let choice_text = matches!(&r.key_ty, TypeRef::Choice(cs)
+        if cs.iter().any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr))));
+    if rest_text(r) || choice_text {
         return if n == 0 {
             "'other-key'".to_owned()
         } else {

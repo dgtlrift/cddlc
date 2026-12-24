@@ -1400,6 +1400,14 @@ fn emit_wire_order(w: &mut IndentWriter, s: &StructDef) {
 /// The member keys of a map, as a PHP list of their texts.
 /// Whether a map's other entries have text keys, rather than integers or a
 /// choice (dgtlrift/cddlc#181).
+/// Whether an inline choice takes any text: a computed key of it is then text
+/// no member has (RFC 9581's `* (int/tstr) => any`, whose `-1` is a member's
+/// key, dgtlrift/cddlc#435).
+fn choice_takes_text(cs: &[TypeRef]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr)))
+}
+
 fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
     cddlc_codegen::rest_keys_are_text(r, cx.module)
 }
@@ -3162,6 +3170,9 @@ fn php_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                         _ if rest_text(cx, r) => php_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        TypeRef::Choice(cs) if choice_takes_text(cs) => {
+                            php_str(&format!("other-key-{n}-{j}"))
+                        }
                         _ if n == 0 && j == 0 => php_value(
                             cx,
                             &r.key_ty,
@@ -3201,14 +3212,17 @@ fn php_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                 args.push(format!("{}: ['other-key' => {v}]", php_prop(&r.name)));
             } else {
                 // A [key, value] pair, the key of its own type (dgtlrift/cddlc#181).
-                let k = php_value(
-                    cx,
-                    &r.key_ty,
-                    &Occurrence::Required,
-                    &[],
-                    explicit,
-                    depth + 1,
-                );
+                let k = match &r.key_ty {
+                    TypeRef::Choice(cs) if choice_takes_text(cs) => php_str("other-key"),
+                    _ => php_value(
+                        cx,
+                        &r.key_ty,
+                        &Occurrence::Required,
+                        &[],
+                        explicit,
+                        depth + 1,
+                    ),
+                };
                 args.push(format!("{}: [[{k}, {v}]]", php_prop(&r.name)));
             }
         }

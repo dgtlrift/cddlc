@@ -918,7 +918,13 @@ fn rest_test_key(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptions
             "\"k\".to_string()".into()
         }
     };
-    match &r.key_ty {
+    // An inline choice is typed as its first alternative (`rest_key_rust`):
+    // RFC 9581's `* (int/tstr) => any` is `i64` (dgtlrift/cddlc#435).
+    let key_ty = match &r.key_ty {
+        TypeRef::Choice(cs) => cs.first().unwrap_or(&r.key_ty),
+        t => t,
+    };
+    match key_ty {
         TypeRef::Primitive(Primitive::Uint) => "1000u64".into(),
         TypeRef::Primitive(Primitive::Int) => "1000i64".into(),
         TypeRef::Named(n) => match module.get(n) {

@@ -4710,6 +4710,22 @@ fn go_rest_test_key(
         TypeRef::Primitive(Primitive::Tstr) => text,
         TypeRef::Primitive(Primitive::Int) => format!("int64({})", int(&[])),
         TypeRef::Primitive(Primitive::Uint) => format!("uint64({})", int(&[])),
+        // A choice (`any`) of those, the same way (RFC 9581's `* (int/tstr)
+        // => any`, whose `-1` is a member's key, dgtlrift/cddlc#435).
+        TypeRef::Choice(cs)
+            if cs
+                .iter()
+                .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr))) =>
+        {
+            text
+        }
+        TypeRef::Choice(cs)
+            if cs
+                .iter()
+                .any(|c| matches!(c, TypeRef::Primitive(Primitive::Int))) =>
+        {
+            format!("int64({})", int(&[]))
+        }
         TypeRef::Named(name) => match module.get(name) {
             Some(TypeDef::Enum(e)) => match e.variants.iter().find(|v| {
                 matches!(v.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint))

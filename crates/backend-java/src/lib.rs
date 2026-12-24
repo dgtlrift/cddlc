@@ -3432,6 +3432,20 @@ fn java_rest_test_key(
     }
     match &r.key_ty {
         TypeRef::Primitive(Primitive::Uint | Primitive::Int) if n > 0 => format!("{}L", 1000 + n),
+        // A choice (`Object`) of text and integers takes text no member has
+        // (RFC 9581's `* (int/tstr) => any`, whose `-1` is a member's key,
+        // dgtlrift/cddlc#435).
+        TypeRef::Choice(cs)
+            if cs
+                .iter()
+                .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr))) =>
+        {
+            if n == 0 {
+                "\"other-key\"".to_owned()
+            } else {
+                format!("\"other-key-{n}\"")
+            }
+        }
         TypeRef::Named(name) if n > 0 => match cx.module.get(name) {
             Some(TypeDef::Alias(a))
                 if matches!(a.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint)) =>

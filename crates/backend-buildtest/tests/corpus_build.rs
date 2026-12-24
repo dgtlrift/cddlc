@@ -34,20 +34,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
     // Swift rejects an other entry with a named member's key; Node.js's
     // TypeScript doesn't narrow `unknown` for `~time/~duration`. (Its
     // `Etime`/`etime` names no longer clash, #437.)
-    (
-        "rfc9581",
-        435,
-        &[
-            "rust cbor",
-            "nodejs cbor",
-            "python cbor",
-            "go cbor",
-            "java cbor",
-            "lua cbor",
-            "php cbor",
-            "swift cbor",
-        ],
-    ),
     // C's and C++'s (CBOR) arrays are inline at a fixed capacity, and RFC
     // 8727's nesting makes `Iodef` about 2 TB: C's test doesn't link, and
     // C++'s overflows the stack. Fixing it needs arrays held by reference.
