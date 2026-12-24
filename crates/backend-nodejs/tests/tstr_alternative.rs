@@ -51,3 +51,17 @@ fn cbor_writes_the_held_text() {
     let g = generate("label = \"none\" / tstr", Format::Cbor);
     assert!(g.contains("enc.text((val as any).value); break;"), "{g}");
 }
+
+/// Text that isn't one of a choice's literals may be a named alternative's,
+/// so it isn't refused in the switch (RFC 9115's `extendedKeyUsageType /=
+/// oid`, dgtlrift/cddlc#451).
+#[test]
+fn other_text_tries_a_named_alternative() {
+    let src = "k = \"serverAuth\" / oid\noid = text .regexp \"[0-2](\\\\.[0-9]+)*\"\n";
+    for format in [Format::Cbor, Format::Json] {
+        let out = generate(src, format);
+        let i = out.find("case \"serverAuth\"").expect("the literal's case");
+        let switch = &out[i..i + out[i..].find('}').expect("the switch's end")];
+        assert!(!switch.contains("default:"), "{switch}");
+    }
+}

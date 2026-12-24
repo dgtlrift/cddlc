@@ -2910,6 +2910,9 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
                 to_pascal_case(&v.name)
             )),
             None if any => {}
+            // Other text may be a named alternative's (RFC 9115's `oid`, a
+            // `.regexp` text): those are tried after the switch.
+            None if e.variants.iter().any(|v| matches!(v.ty, TypeRef::Named(_))) => {}
             None if opts.is_json() => w.line(&format!(
                 "default: throw new Error(`Unknown {type_name} variant: ${{inner}}`);"
             )),
