@@ -281,7 +281,22 @@ function R.from_lua(x)
   if type(x) == "string" then return R.text(x) end
   if type(x) == "boolean" then return R.bool(x) end
   if x == NULL then return R.null() end
+  -- A value of a named type encodes as its type does (RFC 8727's choice of maps).
+  local mt = type(x) == "table" and getmetatable(x)
+  if mt and mt.to_raw then return mt.to_raw(x) end
   fail("value", "cannot encode " .. lua_kind(x))
+end
+
+--- The first of `alts` (functions from an item to a value) that reads `item`:
+--- a choice of named types. Raises the last one's error if none does.
+function R.first_of(item, alts)
+  local err
+  for _, f in ipairs(alts) do
+    local ok, v = pcall(f, item)
+    if ok then return v end
+    err = v
+  end
+  error(err, 0)
 end
 
 function R.to_lua(item)

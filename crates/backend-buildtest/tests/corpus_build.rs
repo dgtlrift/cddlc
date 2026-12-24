@@ -48,6 +48,9 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "swift cbor",
         ],
     ),
+    // C's and C++'s (CBOR) arrays are inline at a fixed capacity, and RFC
+    // 8727's nesting makes `Iodef` about 2 TB: C's test doesn't link, and
+    // C++'s overflows the stack. Fixing it needs arrays held by reference.
     (
         "rfc8727",
         437,
@@ -59,11 +62,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "csharp json",
             "python cbor",
             "python json",
-            "java cbor",
-            "java json",
-            "lua cbor",
-            "lua json",
-            "swift json",
         ],
     ),
     (
@@ -331,14 +329,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
     (
         "rfc9594-error-handling",
         446,
-        &[
-            "nodejs cbor",
-            "python json",
-            "java json",
-            "lua cbor",
-            "lua json",
-            "swift json",
-        ],
+        &["nodejs cbor", "python json"],
     ),
     (
         "rfc9597",
@@ -355,13 +346,9 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
     (
         "rfc9594-sign_info-parameter",
         448,
-        &["rust json", "c cbor", "c json", "java cbor", "java json"],
+        &["rust json", "c cbor", "c json"],
     ),
-    (
-        "rfc9594-sign_info_entry-with-a-gene",
-        448,
-        &["c cbor", "java cbor", "java json"],
-    ),
+    ("rfc9594-sign_info_entry-with-a-gene", 448, &["c cbor"]),
     (
         "rfc9594-example-extended-scope-aif",
         449,
@@ -370,12 +357,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
     (
         "rfc9594-example-extended-scope-text",
         449,
-        &["rust json", "c cbor", "java cbor", "java json"],
-    ),
-    (
-        "rfc9594-example-scope-text",
-        449,
-        &["java cbor", "java json"],
+        &["rust json", "c cbor"],
     ),
     (
         "rfc9360",
@@ -393,8 +375,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         451,
         &["c cbor", "c json", "nodejs cbor", "nodejs json"],
     ),
-    ("rfc9594-get_creds", 452, &["java cbor", "java json"]),
-    ("rfc9526", 453, &["java cbor", "java json"]),
     ("rfc9165", 454, &["c cbor"]),
     ("rfc9321", 455, &["c json", "go cbor", "go json"]),
     ("rfc9164", 456, &["c cbor", "c json", "nodejs json"]),

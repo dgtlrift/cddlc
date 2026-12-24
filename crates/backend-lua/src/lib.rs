@@ -453,6 +453,19 @@ fn from_raw(ty: &TypeRef, item: &str, at: &str) -> String {
             "(function(x) if x.k == \"null\" then return M.null end return {} end)({item})",
             from_raw(or_null(cs).unwrap(), "x", at)
         ),
+        // A choice with a named or tagged type: the first alternative that
+        // reads the item (RFC 8727).
+        TypeRef::Choice(cs)
+            if cs
+                .iter()
+                .any(|c| matches!(c, TypeRef::Named(_) | TypeRef::Tagged(..))) =>
+        {
+            let alts: Vec<String> = cs
+                .iter()
+                .map(|c| format!("function(x) return {} end", from_raw(c, "x", at)))
+                .collect();
+            format!("R.first_of({item}, {{ {} }})", alts.join(", "))
+        }
         TypeRef::Choice(_) => format!("R.to_lua({item})"),
     }
 }
@@ -2108,8 +2121,16 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     w.line("for k in pairs(v) do keys[#keys + 1] = k end");
     w.line("table.sort(keys)");
     w.line("local entries = {}");
+    // A key is text or an item: an integer key is an integer item, or its
+    // decimal text in JSON (RFC 8727).
+    let int_key = cddlc_codegen::key_is_integer(&m.key_ty, cx.module);
+    let key = match int_key {
+        true if cx.json() => "string.format(\"%d\", k)".to_string(),
+        true => "R.int(k)".to_string(),
+        false => "k".to_string(),
+    };
     w.line(&format!(
-        "for i, k in ipairs(keys) do entries[i] = {{ k, {} }} end",
+        "for i, k in ipairs(keys) do entries[i] = {{ {key}, {} }} end",
         to_raw(&m.val_ty, "v[k]")
     ));
     match m.tagged {
@@ -2133,10 +2154,18 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     };
     w.line(&format!("local v = setmetatable({{}}, M.{t})"));
     w.line(&format!(
-        "for k, x in pairs(R.as_map({raw}, {})) do v[k] = {} end",
+        "for k, x in pairs(R.as_map({raw}, {})) do v[{}] = {} end",
         lua_str(&t),
+        if int_key {
+            "math.tointeger(tonumber(k)) or k"
+        } else {
+            "k"
+        },
         from_raw(&m.val_ty, "x", &format!("{t} value"))
     ));
+    // Its keys checked too, so a choice of one-entry maps takes the right
+    // one (RFC 8727).
+    w.line(&format!("M.{t}.validate(v)"));
     w.line("return v");
     w.dedent();
     w.line("end");
@@ -2689,7 +2718,10 @@ fn lua_value(
                     .find(|v| !matches!(v.ty, TypeRef::Named(_)))
                     .map(|v| lua_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "nil".into()),
-                _ if depth > MAX_FIXTURE_DEPTH => "nil".into(),
+                // An alias doesn't nest by itself, and a struct goes a few
+                // levels further, so a required one is there: its members
+                // stop the nesting (RFC 8727's `PostalAddress`).
+                Some(TypeDef::Struct(_)) if depth > MAX_FIXTURE_DEPTH + 3 => "nil".into(),
                 Some(TypeDef::Struct(s)) => lua_struct_value(cx, s, explicit, depth),
                 Some(TypeDef::Alias(a)) => lua_value(
                     cx,
@@ -2699,6 +2731,7 @@ fn lua_value(
                     explicit,
                     depth + 1,
                 ),
+                _ if depth > MAX_FIXTURE_DEPTH => "nil".into(),
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .first()

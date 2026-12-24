@@ -239,6 +239,12 @@ public final class Cddl {
         return e;
     }
 
+    /** A JSON table key that is an integer in decimal, as one; else the text. */
+    public static Object intKey(String k) {
+        if (!k.matches("-?[0-9]+")) return k;
+        try { return Long.parseLong(k); } catch (NumberFormatException e) { return new BigInteger(k); }
+    }
+
     /** A map member's key as a step: {@code .name}, {@code ["a b"]}, or {@code [1]}. */
     public static String seg(Object key) {
         if (key instanceof String s) {

@@ -750,6 +750,26 @@ pub fn dcbor_key_order(a: &cddlc_ir::FieldDef, b: &cddlc_ir::FieldDef) -> std::c
     key_bytes(&a.key).cmp(&key_bytes(&b.key))
 }
 
+/// Whether a map key is an integer (`uint`, `int`, or a choice of them),
+/// through aliases and tags. A JSON object writes one in decimal, and its
+/// decoder reads it back as an integer.
+pub fn key_is_integer(ty: &cddlc_ir::TypeRef, module: &cddlc_ir::IrModule) -> bool {
+    fn go(ty: &cddlc_ir::TypeRef, module: &cddlc_ir::IrModule, depth: usize) -> bool {
+        use cddlc_ir::{Primitive, TypeDef, TypeRef};
+        match ty {
+            TypeRef::Primitive(p) => matches!(p, Primitive::Uint | Primitive::Int),
+            TypeRef::Named(n) if depth < 32 => match module.get(n) {
+                Some(TypeDef::Alias(a)) => go(&a.ty, module, depth + 1),
+                _ => false,
+            },
+            TypeRef::Tagged(_, inner) => go(inner, module, depth),
+            TypeRef::Choice(cs) => !cs.is_empty() && cs.iter().all(|c| go(c, module, depth)),
+            _ => false,
+        }
+    }
+    go(ty, module, 0)
+}
+
 /// Whether a map's other entries (`* tstr => V`) have text keys, through
 /// aliases. Their keys may also be integers or a choice of them (COSE's
 /// `* label => values`, dgtlrift/cddlc#136).

@@ -3303,7 +3303,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
         let key = ts_json_decode_expr(&m.key_ty, "key", &format!("{type_name} key"), opts);
         let val = ts_json_decode_expr(&m.val_ty, "value", &format!("{type_name} value"), opts);
         // A JSON object's keys are text: an integer key is its digits.
-        let entries = if key_is_integer(&m.key_ty, module) {
+        let entries = if cddlc_codegen::key_is_integer(&m.key_ty, module) {
             "Object.entries(obj as Record<string, unknown>).map(([k, value]) => [/^-?[0-9]+$/.test(k) ? Number(k) : k, value] as [unknown, unknown])"
         } else {
             "Object.entries(obj as Record<string, unknown>)"
@@ -4975,17 +4975,4 @@ fn ts_invalid_constrained_value(
         }
     }
     "null as any".into()
-}
-
-/// Whether a map's keys are integers, through aliases.
-fn key_is_integer(ty: &TypeRef, module: &IrModule) -> bool {
-    match ty {
-        TypeRef::Primitive(p) => matches!(p, Primitive::Uint | Primitive::Int),
-        TypeRef::Named(n) => match module.get(n) {
-            Some(TypeDef::Alias(a)) => key_is_integer(&a.ty, module),
-            _ => false,
-        },
-        TypeRef::Tagged(_, inner) => key_is_integer(inner, module),
-        TypeRef::Choice(cs) => !cs.is_empty() && cs.iter().all(|c| key_is_integer(c, module)),
-    }
 }

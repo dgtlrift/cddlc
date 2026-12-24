@@ -863,6 +863,10 @@ fn emit_alias_hpp(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
             }
             // An `any` is the `null` item by default (an empty one isn't one).
             (TypeRef::Primitive(Primitive::Any), _) => format!("value{CPP_NULL_ITEM}"),
+            // So is a tagged `any` (`BYTE = #6.22(any)`, RFC 8727).
+            (TypeRef::Tagged(_, t), _) if matches!(**t, TypeRef::Primitive(Primitive::Any)) => {
+                format!("value{CPP_NULL_ITEM}")
+            }
             // A sized byte string: that many zero bytes, from a string
             // literal, which outlives the view (`bytes .size 16`, RFC 9164).
             (TypeRef::Primitive(Primitive::Bstr), Some(n)) => {
