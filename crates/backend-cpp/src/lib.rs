@@ -3608,6 +3608,7 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line(&format!("#include \"{name}.hpp\""));
     w.line("#include <cassert>");
     w.line("#include <cstdio>");
+    w.line("#include <memory>");
     w.blank();
 
     w.line(&format!("using namespace {ns};"));
@@ -3676,6 +3677,13 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
     w.finish()
 }
 
+/// A test's value of a type, default-built on the heap: its fixed-capacity
+/// arrays can make it larger than a stack (RFC 8727's `Incident.iodef:
+/// Discovery` is 23 MB, dgtlrift/cddlc#437).
+fn heap_local(type_name: &str, var: &str) -> String {
+    format!("auto {var}_p = std::make_unique<{type_name}>(); {type_name} &{var} = *{var}_p;")
+}
+
 fn emit_cpp_type_test(
     w: &mut IndentWriter,
     def: &TypeDef,
@@ -3718,7 +3726,7 @@ fn emit_cpp_type_test(
                         ));
                         w.line(&format!("{type_name} original{{ std::string_view(reinterpret_cast<const char*>(_bytes), {n}) }};"));
                     }
-                    _ => w.line(&format!("{type_name} original{{}};")),
+                    _ => w.line(&heap_local(&type_name, "original")),
                 }
             } else {
                 // A value pinned to a literal, or with a lower bound (`40 .plus 2`,
@@ -3747,7 +3755,7 @@ fn emit_cpp_type_test(
                 });
                 match value {
                     Some(v) => w.line(&format!("{type_name} original{{ {v} }};")),
-                    None => w.line(&format!("{type_name} original{{}};")),
+                    None => w.line(&heap_local(&type_name, "original")),
                 }
             }
         }
@@ -3809,7 +3817,7 @@ fn emit_cpp_type_test(
             enum_loop = true;
         }
         TypeDef::Struct(s) => {
-            w.line(&format!("{type_name} original{{}};"));
+            w.line(&heap_local(&type_name, "original"));
             // A required boxed member holds a value (dgtlrift/cddlc#156).
             for f in s
                 .fields
@@ -4038,10 +4046,10 @@ fn emit_cpp_type_test(
             if matches!(m.key_ty, TypeRef::Primitive(Primitive::Tstr))
                 && cddlc_codegen::is_indirect(&m.name, &m.val_ty, module) =>
         {
-            w.line(&format!("{type_name} original{{}};"));
+            w.line(&heap_local(&type_name, "original"));
         }
         TypeDef::Map(m) if matches!(m.key_ty, TypeRef::Primitive(Primitive::Tstr)) => {
-            w.line(&format!("{type_name} original{{}};"));
+            w.line(&heap_local(&type_name, "original"));
             // An `any` value is an item: `null`, as an empty one writes nothing.
             let val = match &m.val_ty {
                 TypeRef::Primitive(Primitive::Any) => "std::string_view(\"\\xf6\", 1)".to_owned(),
@@ -4062,7 +4070,7 @@ fn emit_cpp_type_test(
             }
         }
         _ => {
-            w.line(&format!("{type_name} original{{}};"));
+            w.line(&heap_local(&type_name, "original"));
         }
     }
 
@@ -4071,7 +4079,7 @@ fn emit_cpp_type_test(
     w.line("assert(encode(&enc, original) == 0);");
     w.line("std::size_t enc_len = nanocbor_encoded_len(&enc);");
     w.blank();
-    w.line(&format!("{type_name} decoded{{}};"));
+    w.line(&heap_local(&type_name, "decoded"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line("assert(decode(&dec, decoded, test_cb) == 0);");

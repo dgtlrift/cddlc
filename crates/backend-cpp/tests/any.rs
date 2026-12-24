@@ -86,3 +86,18 @@ fn an_any_first_choice_tests_with_an_item() {
         "{g}"
     );
 }
+
+/// A struct test's values are on the heap: fixed-capacity arrays can make a
+/// type larger than a stack (RFC 8727's `Incident.iodef: Discovery` is 23 MB,
+/// dgtlrift/cddlc#437).
+#[test]
+fn a_struct_test_value_is_on_the_heap() {
+    let g = generate("r = { a: [* int] }", &CodegenOptions::default());
+    for line in [
+        "auto original_p = std::make_unique<R>(); R &original = *original_p;",
+        "auto decoded_p = std::make_unique<R>(); R &decoded = *decoded_p;",
+        "#include <memory>",
+    ] {
+        assert!(g.contains(line), "no {line:?} in:\n{g}");
+    }
+}

@@ -29,30 +29,25 @@ use cases::{Case, Expect, CASES, INT_KEYED_OTHERS};
 /// it fails in. A listed one that starts building fails the test, so the list
 /// stays current.
 const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
-    // Generates since `~` unwraps a tag (#435). Rust's test value for
-    // `etime-detailed`'s `nint / text`-keyed other entries has a text key;
-    // Swift rejects an other entry with a named member's key; Node.js's
-    // TypeScript doesn't narrow `unknown` for `~time/~duration`. (Its
-    // `Etime`/`etime` names no longer clash, #437.)
-    // C's and C++'s (CBOR) arrays are inline at a fixed capacity, and RFC
-    // 8727's nesting makes `Iodef` about 2 TB: C's test doesn't link, and
-    // C++'s overflows the stack. Fixing it needs arrays held by reference.
-    (
-        "rfc8727",
-        437,
-        &[
-            "c cbor",
-            "c json",
-            "cpp cbor",
-            "csharp cbor",
-            "csharp json",
-            "python cbor",
-            "python json",
-        ],
-    ),
+    ("rfc8727", 437, &["csharp cbor", "csharp json"]),
     ("rfc8990", 438, &["csharp cbor", "csharp json"]),
     ("rfc8990-cleaned", 438, &["csharp cbor", "csharp json"]),
 ];
+
+/// Cases built with a smaller `--max-array` in some languages, and the issue
+/// that would let them build at the default. C's and C++'s static arrays are
+/// inline at a fixed capacity, and RFC 8727's nesting makes `Incident` about
+/// 127 GB at 16 (525 KB at 2): C's test doesn't link, and C++'s overflows its
+/// stack (dgtlrift/cddlc#437, #478).
+const MAX_ARRAY: &[(&str, &[&str], usize, u32)] = &[("rfc8727", &["c", "cpp"], 2, 478)];
+
+/// The `--max-array` to build `schema` with in `lang`.
+fn max_array(schema: &str, lang: &str) -> Option<usize> {
+    MAX_ARRAY
+        .iter()
+        .find(|(n, langs, _, _)| *n == schema && langs.contains(&lang))
+        .map(|(_, _, max, _)| *max)
+}
 
 /// The issue tracking `schema`'s failure in `lang` and `format`, if it's known.
 fn known_failure(schema: &str, lang: &str, format: &str) -> Option<u32> {
@@ -120,8 +115,16 @@ where
             continue;
         }
         let files: Vec<PathBuf> = case.files.iter().map(|f| corpus_dir().join(f)).collect();
-        let generated = cddlc::load(&files, &[])
+        let opts = &CodegenOptions {
+            max_array: max_array(&name, lang).unwrap_or(opts.max_array),
+            ..opts.clone()
+        };
+        // As `cddlc generate --max-array` loads it.
+        let generated = cddlc::load_rules(&files, &cddlc::LoadOptions::default())
             .map_err(|e| e.to_string())
+            .and_then(|(rules, _, _)| {
+                cddlc_ir::lower(&rules, opts.max_array, opts.max_str).map_err(|e| e.to_string())
+            })
             .and_then(|l| {
                 backend
                     .generate(&l.module, opts)

@@ -1245,6 +1245,35 @@ fn emit_c_fill_value(
         return;
     }
     let TypeRef::Named(n) = ty else { return };
+    // Through aliases a step at a time: a tagged or constrained one wraps its
+    // type's value in `value` (`emit_alias_decl`; RFC 9052's
+    // `COSE_Sign_Tagged = #6.98(COSE_Sign)`), a plain one is a typedef.
+    if let Some(TypeDef::Alias(a)) = module.get(n) {
+        if let TypeRef::Named(_) = &a.ty {
+            if a.tagged.is_none() && a.constraints.is_empty() {
+                emit_c_fill_value(w, var, &a.ty, module, depth);
+                return;
+            }
+            if c_alias_pinned(a).is_none() {
+                emit_c_fill_value(w, &format!("{var}.value"), &a.ty, module, depth);
+                return;
+            }
+        }
+    }
+    // An alias of `any` holds the null item too, in `value` when tagged or
+    // constrained (RFC 8727's `BYTE = eb64legacy`, `#6.22(any)`,
+    // dgtlrift/cddlc#437).
+    if let Some(TypeDef::Alias(a)) = module.get(resolve_named(n, module)) {
+        if matches!(effective_primitive(&a.ty), Some(Primitive::Any)) {
+            let held = if a.tagged.is_some() || !a.constraints.is_empty() {
+                format!("{var}.value")
+            } else {
+                var.to_owned()
+            };
+            emit_c_fill_value(w, &held, &TypeRef::Primitive(Primitive::Any), module, depth);
+            return;
+        }
+    }
     // An alias pinned to a literal holds it (RFC 9115's
     // `mandatory-wildcard = "**"`, in `wildcard`).
     if let Some(TypeDef::Alias(a)) = module.get(resolve_named(n, module)) {
@@ -1326,10 +1355,15 @@ fn emit_c_fill_value(
         return;
     }
     if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth < 4) {
-        let Some(v) = e.variants.first() else { return };
-        if indirect(&e.name, &v.ty, module) {
+        // The first alternative that holds its value in place: a pointer one
+        // has nothing to point at here.
+        let Some(v) = e
+            .variants
+            .iter()
+            .find(|v| !indirect(&e.name, &v.ty, module))
+        else {
             return;
-        }
+        };
         w.line(&format!(
             "{var}.tag = {}_{};",
             to_screaming_snake(&e.name),
@@ -1378,6 +1412,12 @@ fn emit_c_fill_target(
             }
         }
         Some(TypeDef::Struct(s)) if depth < 4 => {
+            // Its other required members hold their values too (RFC 8727's
+            // `Indicator`, whose `IndicatorID` is a `.regexp` text,
+            // dgtlrift/cddlc#437). CBOR's text only: JSON's is a `char[]`.
+            if !json {
+                emit_c_fill_value(w, var, ty, module, depth);
+            }
             for f in s.fields.iter().filter(|f| f.occurrence.is_required()) {
                 if !indirect(&s.name, &f.ty, module) || named_or_null(&f.ty).is_some() {
                     continue;
@@ -3552,8 +3592,13 @@ fn emit_c_struct_test(
                 w.line(&format!("original.{fname}.value.len = {};", t.len()));
                 continue;
             }
-            // A member of an alias pinned to a literal holds it.
+            // A member of an alias pinned to a literal holds it; of an alias
+            // of `any`, the null item.
             if let Some(TypeDef::Alias(a)) = module.get(resolve_named(n, module)) {
+                if matches!(effective_primitive(&a.ty), Some(Primitive::Any)) {
+                    emit_c_fill_value(w, &format!("original.{fname}"), &f.ty, module, 0);
+                    continue;
+                }
                 if let Some(set) = c_alias_pinned(a) {
                     w.line(&format!("original.{fname}.value = {set};"));
                     continue;
@@ -3807,7 +3852,11 @@ fn emit_c_alias_test(
     // A plain alias of a record is that record (a typedef): its literal and
     // ranged members hold their values (RFC 9171's `payload-block =
     // payload-block-structure .within ...`, dgtlrift/cddlc#440).
-    if matches!(plain_alias_target(a, module), Some(TypeDef::Struct(_))) {
+    // So is a plain alias of any other named type, a `.regexp` text say
+    // (RFC 8727's `IDREFType = IDtype`, dgtlrift/cddlc#437).
+    if matches!(plain_alias_target(a, module), Some(TypeDef::Struct(_)))
+        || (a.constraints.is_empty() && a.tagged.is_none() && matches!(a.ty, TypeRef::Named(_)))
+    {
         emit_c_fill_value(w, "original", &a.ty, module, 0);
     } else if a.tagged.is_some() && a.constraints.is_empty() && matches!(a.ty, TypeRef::Named(_)) {
         // A tagged alias wraps its type's value, filled as that type's is
@@ -4208,7 +4257,8 @@ fn effective_primitive(ty: &TypeRef) -> Option<&Primitive> {
 /// If `type_name` resolves to a `bytes .size N` alias (N > 0), return
 /// `Some(N)` (RFC 9164's `ipv6-address = bytes .size 16`).
 fn bstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize> {
-    match module.types.get(type_name)? {
+    // Through plain aliases (RFC 8727's `IDREFType = IDtype`, dgtlrift/cddlc#437).
+    match module.types.get(resolve_named(type_name, module))? {
         TypeDef::Alias(a) if matches!(effective_primitive(&a.ty), Some(Primitive::Bstr)) => a
             .constraints
             .iter()
@@ -4224,7 +4274,8 @@ fn bstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize>
 
 /// If `type_name` resolves to a `tstr .size N` alias, return `Some(N)`.
 fn tstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize> {
-    match module.types.get(type_name)? {
+    // Through plain aliases (RFC 8727's `IDREFType = IDtype`, dgtlrift/cddlc#437).
+    match module.types.get(resolve_named(type_name, module))? {
         TypeDef::Alias(a) if matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)) => {
             a.constraints.iter().find_map(|c| match c {
                 Constraint::SizeExact(n) => Some(*n),
@@ -4239,7 +4290,8 @@ fn tstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize>
 /// Text a member of `type_name` takes, when that's a `tstr .regexp` alias
 /// (RFC 9290's `tag38-ltag`, dgtlrift/cddlc#439): empty text wouldn't match.
 fn tstr_regexp_sample_for(type_name: &str, module: &IrModule) -> Option<String> {
-    match module.types.get(type_name)? {
+    // Through plain aliases (RFC 8727's `IDREFType = IDtype`, dgtlrift/cddlc#437).
+    match module.types.get(resolve_named(type_name, module))? {
         TypeDef::Alias(a) if matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)) => {
             cddlc_codegen::regexp_text_sample(&a.constraints)
         }
