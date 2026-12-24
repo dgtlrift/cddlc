@@ -269,13 +269,12 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "swift cbor",
         ],
     ),
-    ("rfc9393-sign1", 444, &["c cbor", "lua cbor"]),
+    ("rfc9393-sign1", 444, &["lua cbor"]),
     (
         "rfc9052",
         445,
         &[
             "rust cbor",
-            "c cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -289,7 +288,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         445,
         &[
             "rust cbor",
-            "c cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -302,7 +300,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         445,
         &[
             "rust cbor",
-            "c cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -315,7 +312,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         445,
         &[
             "rust cbor",
-            "c cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -334,29 +330,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "java json",
             "lua cbor",
             "lua json",
-        ],
-    ),
-    ("rfc9594-sign_info-parameter", 448, &["rust json", "c cbor"]),
-    ("rfc9594-sign_info_entry-with-a-gene", 448, &["c cbor"]),
-    (
-        "rfc9594-example-extended-scope-aif",
-        449,
-        &["rust json", "c cbor"],
-    ),
-    (
-        "rfc9594-example-extended-scope-text",
-        449,
-        &["rust json", "c cbor"],
-    ),
-    (
-        "rfc9360",
-        450,
-        &[
-            "c cbor",
-            "c json",
-            "nodejs cbor",
-            "nodejs json",
-            "python json",
         ],
     ),
 ];

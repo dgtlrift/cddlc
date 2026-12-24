@@ -2006,6 +2006,10 @@ fn emit_encode_fn(
                         w.line(&format!("nanocbor_fmt_bool(enc, val->value.{vname});")),
                     TypeRef::Primitive(Primitive::Null) =>
                         w.line("nanocbor_fmt_null(enc);"),
+                    // A byte string alternative (RFC 9360's `COSE_X509`).
+                    TypeRef::Primitive(Primitive::Bstr) => w.line(&format!(
+                        "nanocbor_put_bstr(enc, val->value.{vname}.ptr, val->value.{vname}.len);"
+                    )),
                     // The encoded item, written back unchanged (dgtlrift/cddlc#178).
                     TypeRef::Primitive(Primitive::Any) => w.line(&format!(
                         "if (cddlc_put_item(enc, val->value.{vname}.ptr, val->value.{vname}.len) < 0) return -1;"
@@ -2148,7 +2152,15 @@ fn emit_c_encode_field(
                 w.line("default: return -1;");
                 w.line("}");
             }
-            None => w.line("/* choice encode */"),
+            // Held as its first alternative (`typeref_to_c`): written as it
+            // (RFC 9594's `id: gname / [+ gname]`, RFC 9321's `aud: text /
+            // [* text]`), as JSON does.
+            None => match cs.first() {
+                Some(c @ (TypeRef::Named(_) | TypeRef::Primitive(_))) if c_held_choice_alt(c) => {
+                    emit_c_encode_field(w, c, expr, occ, mod_name, opts)
+                }
+                _ => w.line("/* choice encode */"),
+            },
         },
     }
 }
@@ -2722,6 +2734,9 @@ fn emit_decode_fn(
                     TypeRef::Primitive(Primitive::Bool) => {
                         format!("nanocbor_get_bool(&probe, &out->value.{vname})")
                     }
+                    TypeRef::Primitive(Primitive::Bstr) => format!(
+                        "nanocbor_get_bstr(&probe, &out->value.{vname}.ptr, &out->value.{vname}.len)"
+                    ),
                     TypeRef::Primitive(Primitive::Uint) => {
                         format!("nanocbor_get_uint64(&probe, &out->value.{vname})")
                     }
@@ -2986,6 +3001,19 @@ fn emit_decode_fn(
     w.line("}");
 }
 
+/// Whether a choice member's first alternative, which holds it, is one its
+/// encoder and decoder write and read as it: a named type, or a primitive
+/// with a value (not `null` or `any`).
+fn c_held_choice_alt(c: &TypeRef) -> bool {
+    match c {
+        TypeRef::Named(_) => true,
+        TypeRef::Primitive(p) => {
+            !matches!(p, Primitive::Null | Primitive::Undefined | Primitive::Any)
+        }
+        _ => false,
+    }
+}
+
 fn emit_c_decode_field(
     w: &mut IndentWriter,
     ty: &TypeRef,
@@ -3067,7 +3095,35 @@ fn emit_c_decode_field(
                 w.dedent();
                 w.line("}");
             }
-            None => w.line(&format!("nanocbor_skip({dec_expr}); /* choice — skip */")),
+            // Read as its first alternative, which holds it; another
+            // alternative's item is skipped, as before.
+            None => match cs.first() {
+                Some(TypeRef::Primitive(p)) if c_held_choice_alt(&cs[0]) => {
+                    w.line("{");
+                    w.indent();
+                    w.line(&format!("nanocbor_value_t _probe = *({dec_expr});"));
+                    w.line(&format!(
+                        "if ({} >= 0) *({dec_expr}) = _probe;",
+                        c_decode_call_expr(p, dest, "&_probe")
+                    ));
+                    w.line(&format!("else nanocbor_skip({dec_expr});"));
+                    w.dedent();
+                    w.line("}");
+                }
+                Some(TypeRef::Named(n)) => {
+                    let tn = to_snake_case(n);
+                    w.line("{");
+                    w.indent();
+                    w.line(&format!("nanocbor_value_t _probe = *({dec_expr});"));
+                    w.line(&format!(
+                        "if ({pfx}_{tn}_decode(&_probe, &{dest}, NULL, NULL) == 0) *({dec_expr}) = _probe;"
+                    ));
+                    w.line(&format!("else nanocbor_skip({dec_expr});"));
+                    w.dedent();
+                    w.line("}");
+                }
+                _ => w.line(&format!("nanocbor_skip({dec_expr}); /* choice — skip */")),
+            },
         },
     }
 }
@@ -3641,6 +3697,20 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
             .then(|| cddlc_codegen::regexp_text_sample(&a.constraints))
             .flatten()
     });
+    // An `any` is the CBOR null item, as a member of it is: an empty one is
+    // no item (RFC 9594's `extended_scope = #6.<TAG>(scope)`).
+    // A plain alias is the bytes themselves; a tagged or constrained one
+    // wraps them in `value` (`emit_alias_decl`).
+    if matches!(effective_primitive(&a.ty), Some(Primitive::Any)) {
+        let held = if a.tagged.is_some() || !a.constraints.is_empty() {
+            "original.value"
+        } else {
+            "original"
+        };
+        w.line("static const uint8_t _val_data[1] = {0xf6};");
+        w.line(&format!("{held}.ptr = _val_data;"));
+        w.line(&format!("{held}.len = 1;"));
+    }
     // A sized byte string: that many zero bytes (RFC 9164's
     // `ipv6-address = bytes .size 16`).
     let bstr_size = a
@@ -5299,6 +5369,10 @@ fn emit_json_enum_impl(
             TypeRef::Primitive(Primitive::Bool) => {
                 w.line(&format!("return cJSON_CreateBool(obj->value.{vsnake});"))
             }
+            // A byte string is base64url text (RFC 9360's `COSE_X509`).
+            TypeRef::Primitive(Primitive::Bstr) => w.line(&format!(
+                "{{ char* _b = cddlc_b64url_encode(obj->value.{vsnake}.data, obj->value.{vsnake}.len); cJSON* _j = _b ? cJSON_CreateString(_b) : NULL; free(_b); return _j; }}"
+            )),
             // The value an `any` holds as text (dgtlrift/cddlc#178).
             TypeRef::Primitive(Primitive::Any) => {
                 w.line(&format!("return cddlc_json_any_to(&obj->value.{vsnake});"))
@@ -5422,6 +5496,25 @@ fn emit_json_enum_impl(
         w.line(&format!(
             "strcpy(out->value.{vsnake}, s); out->tag = {vconst}; return true;"
         ));
+    }
+    // Without one, a byte string alternative takes base64url text.
+    if let (None, Some(v)) = (
+        tstr,
+        e.variants
+            .iter()
+            .find(|v| matches!(&v.ty, TypeRef::Primitive(Primitive::Bstr))),
+    ) {
+        let vconst = format!(
+            "{}_{}",
+            to_screaming_snake(&e.name),
+            to_screaming_snake(&v.name)
+        );
+        let vsnake = to_snake_case(&v.name);
+        w.line("size_t _bl; uint8_t* _bd = cddlc_b64url_decode(s, &_bl);");
+        w.line(&format!(
+            "if (_bd && _bl <= sizeof(out->value.{vsnake}.data)) {{ memcpy(out->value.{vsnake}.data, _bd, _bl); out->value.{vsnake}.len = _bl; free(_bd); out->tag = {vconst}; return true; }}"
+        ));
+        w.line("free(_bd);");
     }
     // An `any` alternative takes what the others don't (dgtlrift/cddlc#178).
     let any = e
