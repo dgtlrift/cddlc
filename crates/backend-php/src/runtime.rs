@@ -978,6 +978,20 @@ final class R
         };
     }
 
+    /** The first of `$alts` (each from an item to a value) that reads `$item`: a choice of named types. */
+    public static function firstOf(Item $item, array $alts): mixed
+    {
+        $err = null;
+        foreach ($alts as $f) {
+            try {
+                return $f($item);
+            } catch (CddlException $e) {
+                $err = $e;
+            }
+        }
+        throw $err;
+    }
+
     public static function toPhp(Item $item): mixed
     {
         // A uint above PHP_INT_MAX stays an Item: as an int it would be negative.

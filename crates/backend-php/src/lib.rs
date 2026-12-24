@@ -719,8 +719,28 @@ fn to_raw(ty: &TypeRef, x: &str, at: &str) -> String {
             "({x} === Rt\\Nil::Null ? R::null() : {})",
             to_raw(or_null(cs).unwrap(), x, at)
         ),
+        // A choice of named and primitive types: a named type's value by its
+        // class (webdriver-bidi's `(script.LocalValue / text)`).
+        TypeRef::Choice(cs) if is_named_choice(cs) => {
+            let mut out = format!("R::fromPhp({x}, {at_lit})");
+            for c in cs.iter().rev() {
+                if let TypeRef::Named(n) = c {
+                    let class = php_class(n);
+                    out = format!("({x} instanceof {class} ? {class}::toRaw({x}) : {out})");
+                }
+            }
+            out
+        }
         TypeRef::Choice(_) => format!("R::fromPhp({x}, {at_lit})"),
     }
+}
+
+/// A choice of named and primitive types, with a named one.
+fn is_named_choice(cs: &[TypeRef]) -> bool {
+    cs.iter().any(|c| matches!(c, TypeRef::Named(_)))
+        && cs
+            .iter()
+            .all(|c| matches!(c, TypeRef::Named(_) | TypeRef::Primitive(_)))
 }
 
 /// A PHP expression reading the item `item` as a value of `ty`, its kind
@@ -754,6 +774,14 @@ fn from_raw(ty: &TypeRef, item: &str, at: &str) -> String {
             "R::orNull({item}, static fn (Rt\\Item $x) => {})",
             from_raw(or_null(cs).unwrap(), "$x", at)
         ),
+        // The first alternative that reads the item.
+        TypeRef::Choice(cs) if is_named_choice(cs) => {
+            let alts: Vec<String> = cs
+                .iter()
+                .map(|c| format!("static fn (Rt\\Item $x) => {}", from_raw(c, "$x", at)))
+                .collect();
+            format!("R::firstOf({item}, [{}])", alts.join(", "))
+        }
         TypeRef::Choice(_) => format!("R::toPhp({item})"),
     }
 }
