@@ -648,6 +648,18 @@ fn is_bytes(ty: &TypeRef) -> bool {
     matches!(base_primitive(ty), Some(Primitive::Bstr))
 }
 
+/// Whether a Java value of this type may be a `byte[]`: a byte string, or a
+/// choice or `any` that may hold one (`payload: bstr / nil`, held as an
+/// `Object`), which compares by identity unless its record says otherwise
+/// (dgtlrift/cddlc#445).
+fn holds_bytes(ty: &TypeRef) -> bool {
+    match ty {
+        TypeRef::Choice(cs) => cs.iter().any(holds_bytes),
+        TypeRef::Primitive(Primitive::Any) => true,
+        _ => is_bytes(ty),
+    }
+}
+
 /// Whether a Java value of this type is a reference that must not be null.
 fn is_reference(ty: &TypeRef) -> bool {
     // A type-or-null choice may be null (dgtlrift/cddlc#224).
@@ -1554,7 +1566,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         )
         .collect();
     // The wire order takes no part in equality (dgtlrift/cddlc#136).
-    if s.fields.iter().any(|f| is_bytes(&f.ty)) || wire.is_some() {
+    if s.fields.iter().any(|f| holds_bytes(&f.ty)) || wire.is_some() {
         emit_content_equality(w, &class, &byte_members);
     }
     if let Some(n) = &wire {
@@ -2922,7 +2934,7 @@ fn emit_array(w: &mut IndentWriter, cx: &Cx, a: &ArrayDef) {
     w.dedent();
     w.line("}");
     emit_encode_decode(w, cx, &class, false);
-    if is_bytes(&a.element) {
+    if holds_bytes(&a.element) {
         emit_content_equality(w, &class, &["items".to_owned()]);
     }
     emit_jsonb_codec(w, cx, &class);
@@ -3215,11 +3227,7 @@ fn emit_tests(cx: &Cx) -> String {
                     // A map variant with the same members as an earlier one
                     // decodes as that one, to the same encoding
                     // (dgtlrift/cddlc#192).
-                    let ambiguous = e
-                        .variants
-                        .iter()
-                        .take_while(|x| x.name != v.name)
-                        .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, cx.module));
+                    let ambiguous = cddlc_codegen::decodes_as_earlier(e, v, cx.module);
                     let check = if ambiguous {
                         format!("assertArrayEquals(original.encode(), {class}.decode(original.encode()).encode());")
                     } else {
@@ -3579,12 +3587,22 @@ fn java_value(
                     .variants
                     .iter()
                     .find(|v| !matches!(v.ty, TypeRef::Named(_)))
+                    .or_else(|| {
+                        e.variants.iter().find(|v| {
+                            matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, cx.module))
+                        })
+                    })
                     .map(|v| java_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "null".into()),
                 // An alias doesn't nest by itself, and a struct goes a few
                 // levels further, so a required one is there: its members
                 // stop the nesting (RFC 8727's `IDREFType`, `PostalAddress`).
-                Some(TypeDef::Struct(_)) if depth > MAX_FIXTURE_DEPTH + 3 => "null".into(),
+                // One that doesn't hold itself is built in full (dgtlrift/cddlc#445).
+                Some(TypeDef::Struct(_))
+                    if depth > MAX_FIXTURE_DEPTH + 3 && cddlc_codegen::reaches_itself(n, cx.module) =>
+                {
+                    "null".into()
+                }
                 Some(TypeDef::Struct(s)) => java_struct_value(cx, s, explicit, depth),
                 Some(TypeDef::Alias(a)) => format!(
                     "new {class}({})",

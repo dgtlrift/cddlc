@@ -2391,11 +2391,7 @@ fn enum_specs(cx: &Cx, e: &EnumDef) -> Vec<(String, Vec<String>)> {
         let mut body = roundtrip(&t, &lua_variant_value(cx, e, v, 0));
         // A map variant with the same members as an earlier one decodes as
         // that one, to the same encoding (dgtlrift/cddlc#192).
-        if e.variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, cx.module))
-        {
+        if cddlc_codegen::decodes_as_earlier(e, v, cx.module) {
             if let Some(last) = body.last_mut() {
                 *last = format!("assert.equal(M.{t}.encode(original), M.{t}.encode(M.{t}.decode(M.{t}.encode(original))))");
             }
@@ -2774,12 +2770,22 @@ fn lua_value(
                     .variants
                     .iter()
                     .find(|v| !matches!(v.ty, TypeRef::Named(_)))
+                    .or_else(|| {
+                        e.variants.iter().find(|v| {
+                            matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, cx.module))
+                        })
+                    })
                     .map(|v| lua_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "nil".into()),
                 // An alias doesn't nest by itself, and a struct goes a few
                 // levels further, so a required one is there: its members
                 // stop the nesting (RFC 8727's `PostalAddress`).
-                Some(TypeDef::Struct(_)) if depth > MAX_FIXTURE_DEPTH + 3 => "nil".into(),
+                // One that doesn't hold itself is built in full (dgtlrift/cddlc#445).
+                Some(TypeDef::Struct(_))
+                    if depth > MAX_FIXTURE_DEPTH + 3 && cddlc_codegen::reaches_itself(n, cx.module) =>
+                {
+                    "nil".into()
+                }
                 Some(TypeDef::Struct(s)) => lua_struct_value(cx, s, explicit, depth),
                 Some(TypeDef::Alias(a)) => lua_value(
                     cx,

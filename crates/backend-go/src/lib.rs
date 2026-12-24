@@ -4322,11 +4322,7 @@ fn emit_enum_tests(w: &mut IndentWriter, e: &EnumDef, module: &IrModule, opts: &
         let value = go_variant_value(e, v, module, 0);
         // A map variant with the same members as an earlier one decodes as
         // that one, to the same encoding (dgtlrift/cddlc#192).
-        let check = if e
-            .variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module))
+        let check = if cddlc_codegen::decodes_as_earlier(e, v, module)
             || (has_payload(v) && type_holds_any_choice(&v.ty, module, &mut Default::default()))
         {
             "roundtripBytes"

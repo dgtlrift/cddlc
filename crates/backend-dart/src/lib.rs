@@ -1734,6 +1734,37 @@ fn via_alias(expr: String, class_name: &str, v: &cddlc_ir::EnumVariant) -> Strin
     }
 }
 
+/// `expr` with each type that a variant's constructor hides inside the class
+/// named through that variant's alias, wherever it appears: `start`'s
+/// `COSE_KeySet` variant decodes `COSE_Key`s, which its `COSE_Key` variant's
+/// constructor hides (dgtlrift/cddlc#445).
+fn via_aliases(expr: String, class_name: &str, e: &EnumDef) -> String {
+    let mut out = expr;
+    for x in &e.variants {
+        let TypeRef::Named(n) = &x.ty else {
+            continue;
+        };
+        let ctor = dart_variant(&x.name);
+        if ctor != to_pascal_case(n) {
+            continue;
+        }
+        let from = format!("{ctor}.");
+        let to = format!("_{class_name}{ctor}.");
+        let mut s = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(&from) {
+            let before = rest[..i].chars().next_back();
+            let bounded = !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+            s.push_str(&rest[..i]);
+            s.push_str(if bounded { &to } else { &from });
+            rest = &rest[i + from.len()..];
+        }
+        s.push_str(rest);
+        out = s;
+    }
+    out
+}
+
 fn emit_enum_json(
     w: &mut IndentWriter,
     module: &IrModule,
@@ -1896,7 +1927,11 @@ fn emit_enum_json(
         w.line(&format!(
             "try {{ return {class_name}._({:?}, {}); }} catch (_) {{ /* next variant */ }}",
             variant_kind_str(v),
-            via_alias(json_from_expr(&v.ty, "raw", module, opts), &class_name, v)
+            via_aliases(
+                via_alias(json_from_expr(&v.ty, "raw", module, opts), class_name, v),
+                class_name,
+                e
+            )
         ));
     }
     // An `any` variant takes what the others don't (dgtlrift/cddlc#178).
@@ -2109,7 +2144,11 @@ fn emit_enum_cbor(
         w.line(&format!(
             "try {{ return {class_name}._({:?}, {}); }} catch (_) {{ /* next variant */ }}",
             variant_kind_str(v),
-            via_alias(cbor_from_expr(&v.ty, "v", module, opts), &class_name, v)
+            via_aliases(
+                via_alias(cbor_from_expr(&v.ty, "v", module, opts), class_name, v),
+                class_name,
+                e
+            )
         ));
     }
     // An `any` variant takes what the others don't (dgtlrift/cddlc#178).
@@ -2456,11 +2495,7 @@ fn emit_enum_test(w: &mut IndentWriter, module: &IrModule, e: &EnumDef, opts: &C
         ));
         // A map variant with the same members as an earlier one decodes as
         // that one, to the same encoding (dgtlrift/cddlc#192).
-        if e.variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module))
-        {
+        if cddlc_codegen::decodes_as_earlier(e, v, module) {
             w.line("expect(decoded.encode(), equals(obj.encode()));");
         } else {
             w.line("expect(decoded.kind, equals(obj.kind));");

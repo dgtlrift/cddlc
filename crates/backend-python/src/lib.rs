@@ -2977,11 +2977,7 @@ fn emit_enum_tests(w: &mut IndentWriter, e: &EnumDef, module: &IrModule, opts: &
         w.line(&format!("decoded = {class_name}.decode(original.encode())"));
         // A map variant with the same members as an earlier one decodes as
         // that one, to the same encoding (dgtlrift/cddlc#192).
-        if e.variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module))
-        {
+        if cddlc_codegen::decodes_as_earlier(e, v, module) {
             w.line("assert decoded.encode() == original.encode()");
         } else {
             w.line("assert decoded == original");
@@ -3348,6 +3344,11 @@ fn py_value(
                 // An array or table is empty, not None: a required one must
                 // be there (dgtlrift/cddlc#245).
                 return match module.get(n) {
+                    // One that doesn't hold itself is built in full: a
+                    // required member can't be None (dgtlrift/cddlc#445).
+                    Some(TypeDef::Struct(s)) if !cddlc_codegen::reaches_itself(n, module) => {
+                        py_struct_value(s, module, opts, explicit, depth)
+                    }
                     Some(TypeDef::Array(_) | TypeDef::Map(_)) => format!("{}()", to_pascal_case(n)),
                     // An enum takes a variant that doesn't nest further, if it
                     // has one (`link = next / null`; dgtlrift/cddlc#224).
@@ -3355,6 +3356,11 @@ fn py_value(
                         .variants
                         .iter()
                         .find(|v| !matches!(v.ty, TypeRef::Named(_)))
+                        .or_else(|| {
+                            e.variants.iter().find(|v| {
+                                matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, module))
+                            })
+                        })
                         .map(|v| py_variant_value(e, v, module, opts, depth))
                         .unwrap_or_else(|| "None".into()),
                     _ => "None".into(),

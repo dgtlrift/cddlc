@@ -269,52 +269,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "swift cbor",
         ],
     ),
-    (
-        "rfc9052",
-        445,
-        &[
-            "nodejs cbor",
-            "python cbor",
-            "go cbor",
-            "java cbor",
-            "lua cbor",
-            "dart cbor",
-        ],
-    ),
-    (
-        "rfc9053",
-        445,
-        &[
-            "nodejs cbor",
-            "python cbor",
-            "go cbor",
-            "java cbor",
-            "lua cbor",
-        ],
-    ),
-    (
-        "rfc9338",
-        445,
-        &[
-            "nodejs cbor",
-            "python cbor",
-            "go cbor",
-            "java cbor",
-            "lua cbor",
-        ],
-    ),
-    (
-        "rfc9052+rfc9528",
-        445,
-        &[
-            "nodejs cbor",
-            "python cbor",
-            "go cbor",
-            "java cbor",
-            "lua cbor",
-            "dart cbor",
-        ],
-    ),
 ];
 
 /// The issue tracking `schema`'s failure in `lang` and `format`, if it's known.

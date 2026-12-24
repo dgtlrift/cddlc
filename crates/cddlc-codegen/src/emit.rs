@@ -906,6 +906,232 @@ pub fn same_map_shape(
         })
 }
 
+/// Whether an earlier alternative of `e` than `v` may take `v`'s value, so
+/// that `v`'s value decodes as that one: then a roundtrip test can only
+/// compare encodings (dgtlrift/cddlc#445). Two byte strings, only one of
+/// them `.size 0` (`bstr .cbor header_map / bstr .size 0`, where empty bytes
+/// would be the first's too if it didn't check `.cbor`), or COSE_Mac0 and
+/// COSE_Sign1, arrays of the same types. Says yes when unsure.
+pub fn decodes_as_earlier(
+    e: &cddlc_ir::EnumDef,
+    v: &cddlc_ir::EnumVariant,
+    module: &cddlc_ir::IrModule,
+) -> bool {
+    let literal = |x: &cddlc_ir::EnumVariant| {
+        x.constraints.iter().find_map(|c| match c {
+            cddlc_ir::Constraint::Eq(l) => Some(format!("{l:?}")),
+            _ => None,
+        })
+    };
+    e.variants
+        .iter()
+        .take_while(|x| x.name != v.name)
+        .any(|x| match (literal(x), literal(v)) {
+            (Some(a), Some(b)) => a == b && may_overlap(&x.ty, &v.ty, module, 0),
+            // A literal alternative takes only its value.
+            (Some(_), None) => false,
+            _ => same_map_shape(&x.ty, &v.ty, module) || may_overlap(&x.ty, &v.ty, module, 0),
+        })
+}
+
+/// Whether a value of type `b` may also be one of type `a` on the wire.
+fn may_overlap(
+    a: &cddlc_ir::TypeRef,
+    b: &cddlc_ir::TypeRef,
+    module: &cddlc_ir::IrModule,
+    depth: usize,
+) -> bool {
+    use cddlc_ir::{Primitive, StructEncoding, TypeDef, TypeRef};
+    if depth > 8 {
+        return true;
+    }
+    // A named type as what it is on the wire: an untagged alias is its type.
+    fn resolve<'a>(t: &'a TypeRef, module: &'a cddlc_ir::IrModule) -> Resolved<'a> {
+        let mut t = t;
+        for _ in 0..16 {
+            match t {
+                TypeRef::Named(n) => match module.get(n) {
+                    Some(TypeDef::Alias(al)) if al.tagged.is_none() => t = &al.ty,
+                    Some(def) => return Resolved::Def(def),
+                    None => return Resolved::Unknown,
+                },
+                other => return Resolved::Ref(other),
+            }
+        }
+        Resolved::Unknown
+    }
+    enum Resolved<'a> {
+        Ref(&'a TypeRef),
+        Def(&'a TypeDef),
+        Unknown,
+    }
+    let integer = |p: &Primitive| matches!(p, Primitive::Int | Primitive::Uint);
+    let next = depth + 1;
+    match (resolve(a, module), resolve(b, module)) {
+        (Resolved::Unknown, _) | (_, Resolved::Unknown) => true,
+        (Resolved::Ref(TypeRef::Primitive(Primitive::Any)), _)
+        | (_, Resolved::Ref(TypeRef::Primitive(Primitive::Any))) => true,
+        (Resolved::Ref(TypeRef::Choice(cs)), _) => {
+            cs.iter().any(|c| may_overlap(c, b, module, next))
+        }
+        (_, Resolved::Ref(TypeRef::Choice(cs))) => {
+            cs.iter().any(|c| may_overlap(a, c, module, next))
+        }
+        (Resolved::Def(TypeDef::Enum(x)), _) => {
+            x.tagged.is_none()
+                && x.variants
+                    .iter()
+                    .any(|v| may_overlap(&v.ty, b, module, next))
+        }
+        (_, Resolved::Def(TypeDef::Enum(y))) => {
+            y.tagged.is_none()
+                && y.variants
+                    .iter()
+                    .any(|v| may_overlap(a, &v.ty, module, next))
+        }
+        (Resolved::Ref(TypeRef::Primitive(p)), Resolved::Ref(TypeRef::Primitive(q))) => {
+            p == q || (integer(p) && integer(q))
+        }
+        (Resolved::Ref(TypeRef::Tagged(t, x)), Resolved::Ref(TypeRef::Tagged(u, y))) => {
+            t == u && may_overlap(x, y, module, next)
+        }
+        (Resolved::Def(TypeDef::Alias(x)), Resolved::Def(TypeDef::Alias(y))) => {
+            x.tagged == y.tagged && may_overlap(&x.ty, &y.ty, module, next)
+        }
+        (Resolved::Def(TypeDef::Struct(s)), Resolved::Def(TypeDef::Struct(t))) => {
+            if s.tagged != t.tagged || s.encoding != t.encoding {
+                return false;
+            }
+            let required = |s: &cddlc_ir::StructDef| {
+                s.fields
+                    .iter()
+                    .filter(|f| matches!(f.occurrence, cddlc_ir::Occurrence::Required))
+                    .count()
+            };
+            let open = |s: &cddlc_ir::StructDef| {
+                s.rest.is_some()
+                    || !s.more_rests.is_empty()
+                    || s.fields.iter().any(|f| {
+                        matches!(
+                            f.occurrence,
+                            cddlc_ir::Occurrence::ZeroOrMore { .. }
+                                | cddlc_ir::Occurrence::OneOrMore { .. }
+                                | cddlc_ir::Occurrence::Bounded { .. }
+                        )
+                    })
+            };
+            match s.encoding {
+                StructEncoding::Map => {
+                    // Each member `a` requires, `b` may have; and `a` takes
+                    // each of `b`'s, or takes others.
+                    let has = |s: &cddlc_ir::StructDef, k: &cddlc_ir::FieldKey| {
+                        s.fields.iter().any(|f| &f.key == k)
+                    };
+                    s.fields
+                        .iter()
+                        .filter(|f| matches!(f.occurrence, cddlc_ir::Occurrence::Required))
+                        .all(|f| has(t, &f.key) || open(t))
+                        && (open(s) || t.fields.iter().all(|g| has(s, &g.key)))
+                }
+                _ => {
+                    if open(s) || open(t) {
+                        return true;
+                    }
+                    let (lo, hi) = (required(s), s.fields.len());
+                    let (lo2, hi2) = (required(t), t.fields.len());
+                    lo <= hi2
+                        && lo2 <= hi
+                        && s.fields
+                            .iter()
+                            .zip(&t.fields)
+                            .take(lo.min(lo2))
+                            .all(|(f, g)| may_overlap(&f.ty, &g.ty, module, next))
+                }
+            }
+        }
+        (Resolved::Def(TypeDef::Array(x)), Resolved::Def(TypeDef::Array(y))) => {
+            x.tagged == y.tagged && may_overlap(&x.element, &y.element, module, next)
+        }
+        (Resolved::Def(TypeDef::Map(x)), Resolved::Def(TypeDef::Map(y))) => {
+            may_overlap(&x.key_ty, &y.key_ty, module, next)
+                && may_overlap(&x.val_ty, &y.val_ty, module, next)
+        }
+        // An untagged array type and an array-encoded struct.
+        (Resolved::Def(TypeDef::Array(x)), Resolved::Def(TypeDef::Struct(s)))
+        | (Resolved::Def(TypeDef::Struct(s)), Resolved::Def(TypeDef::Array(x))) => {
+            x.tagged.is_none() && s.tagged.is_none() && s.encoding != StructEncoding::Map
+        }
+        (Resolved::Def(TypeDef::Map(_)), Resolved::Def(TypeDef::Struct(s)))
+        | (Resolved::Def(TypeDef::Struct(s)), Resolved::Def(TypeDef::Map(_))) => {
+            s.tagged.is_none() && s.encoding == StructEncoding::Map
+        }
+        // A tagged named type and a tag of the same number.
+        (Resolved::Def(d), Resolved::Ref(TypeRef::Tagged(..)))
+        | (Resolved::Ref(TypeRef::Tagged(..)), Resolved::Def(d)) => def_tag(d).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether the named type `name` holds itself, directly or through others: a
+/// test value builder can't build one of those past a depth, but can any
+/// other type in full (COSE's `header_map`, deep in a tagged message,
+/// dgtlrift/cddlc#445).
+pub fn reaches_itself(name: &str, module: &cddlc_ir::IrModule) -> bool {
+    use cddlc_ir::{TypeDef, TypeRef};
+    fn refs<'a>(t: &'a TypeRef, out: &mut Vec<&'a str>) {
+        match t {
+            TypeRef::Named(n) => out.push(n.as_str()),
+            TypeRef::Tagged(_, inner) => refs(inner, out),
+            TypeRef::Choice(cs) => cs.iter().for_each(|c| refs(c, out)),
+            TypeRef::Primitive(_) => {}
+        }
+    }
+    let uses = |n: &str| -> Vec<&str> {
+        let mut out = Vec::new();
+        match module.get(n) {
+            Some(TypeDef::Struct(s)) => {
+                s.fields.iter().for_each(|f| refs(&f.ty, &mut out));
+                for r in s.rest.iter().chain(&s.more_rests) {
+                    refs(&r.key_ty, &mut out);
+                    refs(&r.val_ty, &mut out);
+                }
+            }
+            Some(TypeDef::Enum(e)) => e.variants.iter().for_each(|v| refs(&v.ty, &mut out)),
+            Some(TypeDef::Array(a)) => refs(&a.element, &mut out),
+            Some(TypeDef::Map(m)) => {
+                refs(&m.key_ty, &mut out);
+                refs(&m.val_ty, &mut out);
+            }
+            Some(TypeDef::Alias(a)) => refs(&a.ty, &mut out),
+            None => {}
+        }
+        out
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = uses(name);
+    while let Some(n) = todo.pop() {
+        if n == name {
+            return true;
+        }
+        if seen.insert(n) {
+            todo.extend(uses(n));
+        }
+    }
+    false
+}
+
+/// A named type's own tag, if it has one.
+fn def_tag(d: &cddlc_ir::TypeDef) -> Option<&cddlc_ir::CborTag> {
+    use cddlc_ir::TypeDef;
+    match d {
+        TypeDef::Struct(s) => s.tagged.as_ref(),
+        TypeDef::Array(a) => a.tagged.as_ref(),
+        TypeDef::Alias(a) => a.tagged.as_ref(),
+        TypeDef::Enum(e) => e.tagged.as_ref(),
+        TypeDef::Map(m) => m.tagged.as_ref(),
+    }
+}
+
 /// The module with types renamed (`from` → `to`), at their definitions and
 /// everywhere they're used: for a backend whose name for a rule would clash
 /// with one its target already has (C's `mode_t`, dgtlrift/cddlc#154).

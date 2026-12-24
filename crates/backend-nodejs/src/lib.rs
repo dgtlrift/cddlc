@@ -4466,11 +4466,7 @@ fn emit_enum_tests(w: &mut IndentWriter, e: &EnumDef, module: &IrModule, opts: &
         w.line(&format!("const decoded = {dname}({fname}(original));"));
         // A map variant with the same members as an earlier one decodes as
         // that one, to the same encoding (dgtlrift/cddlc#192).
-        if e.variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module))
-        {
+        if cddlc_codegen::decodes_as_earlier(e, v, module) {
             w.line(&format!(
                 "expect({fname}(decoded)).toEqual({fname}(original));"
             ));
@@ -4780,7 +4776,11 @@ fn ts_named_value(
             .map(|v| ts_enum_variant_value(e, v, module, opts, depth + 1))
     };
     // An alias goes on to what it names (`IDREFType = IDtype`): `{}` isn't text.
-    if depth >= MAX_FIXTURE_DEPTH && !matches!(module.get(name), Some(TypeDef::Alias(_))) {
+    // So does a type that doesn't hold itself (dgtlrift/cddlc#445).
+    if depth >= MAX_FIXTURE_DEPTH
+        && !matches!(module.get(name), Some(TypeDef::Alias(_)))
+        && cddlc_codegen::reaches_itself(name, module)
+    {
         // Where the nesting stops: an enum's variant that doesn't nest, an
         // empty array.
         return match module.get(name) {
