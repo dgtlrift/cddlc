@@ -336,18 +336,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "lua json",
         ],
     ),
-    ("rfc9594-sign_info-parameter", 448, &["rust json", "c cbor"]),
-    ("rfc9594-sign_info_entry-with-a-gene", 448, &["c cbor"]),
-    (
-        "rfc9594-example-extended-scope-aif",
-        449,
-        &["rust json", "c cbor"],
-    ),
-    (
-        "rfc9594-example-extended-scope-text",
-        449,
-        &["rust json", "c cbor"],
-    ),
     (
         "rfc9360",
         450,

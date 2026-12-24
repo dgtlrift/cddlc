@@ -2148,7 +2148,12 @@ fn emit_c_encode_field(
                 w.line("default: return -1;");
                 w.line("}");
             }
-            None => w.line("/* choice encode */"),
+            // Held as its first named alternative (`named_of`): written as
+            // it (RFC 9594's `id: gname / [+ gname]`), as JSON does.
+            None => match cs.iter().find(|c| named_of(c).is_some()) {
+                Some(c) => emit_c_encode_field(w, c, expr, occ, mod_name, opts),
+                None => w.line("/* choice encode */"),
+            },
         },
     }
 }
@@ -3067,7 +3072,23 @@ fn emit_c_decode_field(
                 w.dedent();
                 w.line("}");
             }
-            None => w.line(&format!("nanocbor_skip({dec_expr}); /* choice — skip */")),
+            // Read as its first named alternative, which holds it; another
+            // alternative's item is skipped, as before.
+            None => match cs.iter().find(|c| named_of(c).is_some()) {
+                Some(TypeRef::Named(n)) => {
+                    let tn = to_snake_case(n);
+                    w.line("{");
+                    w.indent();
+                    w.line(&format!("nanocbor_value_t _probe = *({dec_expr});"));
+                    w.line(&format!(
+                        "if ({pfx}_{tn}_decode(&_probe, &{dest}, NULL, NULL) == 0) *({dec_expr}) = _probe;"
+                    ));
+                    w.line(&format!("else nanocbor_skip({dec_expr});"));
+                    w.dedent();
+                    w.line("}");
+                }
+                _ => w.line(&format!("nanocbor_skip({dec_expr}); /* choice — skip */")),
+            },
         },
     }
 }
@@ -3641,6 +3662,13 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
             .then(|| cddlc_codegen::regexp_text_sample(&a.constraints))
             .flatten()
     });
+    // An `any` is the CBOR null item, as a member of it is: an empty one is
+    // no item (RFC 9594's `extended_scope = #6.<TAG>(scope)`).
+    if matches!(effective_primitive(&a.ty), Some(Primitive::Any)) {
+        w.line("static const uint8_t _val_data[1] = {0xf6};");
+        w.line("original.value.ptr = _val_data;");
+        w.line("original.value.len = 1;");
+    }
     // A sized byte string: that many zero bytes (RFC 9164's
     // `ipv6-address = bytes .size 16`).
     let bstr_size = a

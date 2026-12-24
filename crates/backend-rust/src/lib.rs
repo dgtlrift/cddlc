@@ -3159,10 +3159,33 @@ fn is_bstr(ty: &TypeRef) -> bool {
     }
 }
 
+/// `ord_derives` in JSON, where an `any` is a `serde_json::Value`, which
+/// isn't ordered (RFC 9594's `extended_scope = #6.<TAG>(scope)`).
+fn ord_derives_json(e: &EnumDef) -> &'static str {
+    if e.variants
+        .iter()
+        .any(|v| matches!(v.ty, TypeRef::Primitive(Primitive::Any)))
+    {
+        ""
+    } else {
+        ord_derives(e)
+    }
+}
+
 // ── Alias ─────────────────────────────────────────────────────────────────────
 
 /// `, Eq, PartialOrd, Ord` for a newtype over an ordered primitive (not a
 /// float), so it can key a `BTreeMap` (dgtlrift/cddlc#140); empty otherwise.
+/// `newtype_ord` in JSON, where an `any` is a `serde_json::Value`, which
+/// isn't ordered.
+fn newtype_ord_json(ty: &TypeRef) -> &'static str {
+    match ty {
+        TypeRef::Primitive(Primitive::Any) => "",
+        TypeRef::Tagged(_, inner) => newtype_ord_json(inner),
+        _ => newtype_ord(ty),
+    }
+}
+
 fn newtype_ord(ty: &TypeRef) -> &'static str {
     match ty {
         TypeRef::Primitive(p) if !is_float(p) => ", Eq, PartialOrd, Ord",
@@ -5303,7 +5326,7 @@ fn emit_enum_json(w: &mut IndentWriter, e: &EnumDef, _opts: &CodegenOptions, mod
     if all_unit {
         w.line(&format!(
             "#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize{})]",
-            ord_derives(e)
+            ord_derives_json(e)
         ));
         w.line(&format!("pub enum {type_name} {{"));
         w.indent();
@@ -5321,7 +5344,7 @@ fn emit_enum_json(w: &mut IndentWriter, e: &EnumDef, _opts: &CodegenOptions, mod
         let mut markers = Vec::new();
         w.line(&format!(
             "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize{})]",
-            ord_derives(e)
+            ord_derives_json(e)
         ));
         w.line("#[serde(untagged)]");
         w.line(&format!("pub enum {type_name} {{"));
@@ -5345,7 +5368,20 @@ fn emit_enum_json(w: &mut IndentWriter, e: &EnumDef, _opts: &CodegenOptions, mod
                 )
             } else {
                 match &v.ty {
+                    // A named `null` too (`sign_info_req = null`, RFC 9594): a
+                    // unit variant takes the null a CBOR decoder reads as
+                    // none, which a `()` in an untagged enum doesn't.
                     TypeRef::Primitive(Primitive::Null) => {
+                        (format!("{vname},"), format!("{type_name}::{vname}"))
+                    }
+                    TypeRef::Named(n)
+                        if matches!(
+                            module.get(n),
+                            Some(TypeDef::Alias(a))
+                                if a.tagged.is_none()
+                                    && matches!(a.ty, TypeRef::Primitive(Primitive::Null))
+                        ) =>
+                    {
                         (format!("{vname},"), format!("{type_name}::{vname}"))
                     }
                     TypeRef::Primitive(p) => {
@@ -5645,7 +5681,7 @@ fn emit_alias_json(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
     } else {
         w.line(&format!(
             "#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize{})]",
-            newtype_ord(&a.ty)
+            newtype_ord_json(&a.ty)
         ));
         w.line(&format!("pub struct {type_name}(pub {inner_ty});"));
     }

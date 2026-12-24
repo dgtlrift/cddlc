@@ -96,3 +96,30 @@ fn a_choice_of_an_alias_and_a_choice_decodes_both() {
     assert!(src.contains("re_o_decode(&probe"), "{src}");
     assert!(test.contains(".value.len = 16;"), "{test}");
 }
+
+/// A member that's a choice of named types is written and read as its first
+/// named alternative, which holds it, not skipped (RFC 9594's `id: gname /
+/// [+ gname]`, dgtlrift/cddlc#448).
+#[test]
+fn a_choice_member_is_its_first_named_alternative() {
+    let parsed = parse_cddl(
+        "e = [id: g / [+ g], n: uint]\ng = tstr\n",
+        PathBuf::from("re.cddl"),
+    )
+    .expect("parse");
+    let m = lower(&parsed.value, 16, 64).expect("lower").module;
+    let src = CBackend
+        .generate(&m, &CodegenOptions::default())
+        .expect("generate")
+        .files
+        .into_iter()
+        .find(|f| f.path.ends_with("src/re.c"))
+        .expect("source")
+        .content;
+    assert!(!src.contains("/* choice encode */"), "{src}");
+    assert!(src.contains("re_g_encode(enc, &val->id)"), "{src}");
+    assert!(
+        src.contains("re_g_decode(&_probe, &out->id, NULL, NULL)"),
+        "{src}"
+    );
+}
