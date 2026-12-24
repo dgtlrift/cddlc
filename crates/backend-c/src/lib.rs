@@ -1235,6 +1235,30 @@ fn emit_c_fill_value(
     depth: usize,
 ) {
     let TypeRef::Named(n) = ty else { return };
+    // An alias pinned to a literal holds it (RFC 9115's
+    // `mandatory-wildcard = "**"`, in `wildcard`).
+    if let Some(TypeDef::Alias(a)) = module.get(resolve_named(n, module)) {
+        if let Some(set) = c_alias_pinned(a) {
+            w.line(&format!("{var}.value = {set};"));
+            return;
+        }
+        // Text its `.regexp` takes (RFC 9115's `regtext`).
+        if tstr_size_constraint_for(n, module).is_none()
+            && matches!(effective_primitive(&a.ty), Some(Primitive::Tstr))
+        {
+            if let Some(t) = cddlc_codegen::regexp_text_sample(&a.constraints) {
+                let data = format!("_{}_text", var.replace(['.', '>', '-'], "_"));
+                w.line(&format!(
+                    "static const char {data}[{}] = {};",
+                    t.len().max(1),
+                    q_lit(&t)
+                ));
+                w.line(&format!("{var}.value.ptr = {data};"));
+                w.line(&format!("{var}.value.len = {};", t.len()));
+                return;
+            }
+        }
+    }
     let data = format!("_{}_data", var.replace(['.', '>', '-'], "_"));
     if let Some(k) = tstr_size_constraint_for(n, module) {
         w.line(&format!(

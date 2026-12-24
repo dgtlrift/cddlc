@@ -729,6 +729,10 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
                 .any(|d| matches!(d, TypeDef::Struct(s) if cddlc_codegen::has_int_keys(s)))
             // Other entries keyed by integers (dgtlrift/cddlc#181).
             || cddlc_codegen::map_with_non_text_rest(module).is_some()
+            // A table keyed by integers (RFC 9594's `&(error-id: 0) => int`).
+            || module.types.values().any(|d| {
+                matches!(d, TypeDef::Map(m) if cddlc_codegen::key_is_integer(&m.key_ty, module))
+            })
             // Several members with computed keys take entries in wire order,
             // which only the decoded Maps keep (dgtlrift/cddlc#136).
             || module
@@ -2910,6 +2914,9 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
                 to_pascal_case(&v.name)
             )),
             None if any => {}
+            // Other text may be a named alternative's (RFC 9115's `oid`, a
+            // `.regexp` text): those are tried after the switch.
+            None if e.variants.iter().any(|v| matches!(v.ty, TypeRef::Named(_))) => {}
             None if opts.is_json() => w.line(&format!(
                 "default: throw new Error(`Unknown {type_name} variant: ${{inner}}`);"
             )),

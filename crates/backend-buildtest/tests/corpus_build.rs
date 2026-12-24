@@ -325,11 +325,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         ],
     ),
     (
-        "rfc9594-error-handling",
-        446,
-        &["nodejs cbor", "python json"],
-    ),
-    (
         "rfc9597",
         447,
         &[
@@ -364,7 +359,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "python json",
         ],
     ),
-    ("rfc9115", 451, &["c cbor", "nodejs cbor", "nodejs json"]),
 ];
 
 /// The issue tracking `schema`'s failure in `lang` and `format`, if it's known.
