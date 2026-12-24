@@ -690,8 +690,29 @@ fn to_raw(ty: &TypeRef, expr: &str) -> String {
         TypeRef::Choice(cs) if cs.iter().all(|c| matches!(c, TypeRef::Primitive(_))) => {
             format!("Cddl.choiceToRaw({expr})")
         }
+        // A choice of named and primitive types: a named type's value is
+        // its class's, the others as above (RFC 8727's choice of maps).
+        TypeRef::Choice(cs) if is_named_choice(cs) => {
+            let mut out = format!("Cddl.choiceToRaw({expr})");
+            for c in cs.iter().rev() {
+                if let TypeRef::Named(n) = c {
+                    let class = java_type_name(n);
+                    out =
+                        format!("({expr} instanceof {class} ? (({class}) {expr}).toRaw() : {out})");
+                }
+            }
+            out
+        }
         TypeRef::Choice(_) => expr.to_owned(),
     }
+}
+
+/// A choice of named and primitive types, with a named one.
+fn is_named_choice(cs: &[TypeRef]) -> bool {
+    cs.iter().any(|c| matches!(c, TypeRef::Named(_)))
+        && cs
+            .iter()
+            .all(|c| matches!(c, TypeRef::Named(_) | TypeRef::Primitive(_)))
 }
 
 /// A Java expression reading the raw `raw` as a value of `ty`, its type checked.
@@ -726,7 +747,9 @@ fn from_raw(ty: &TypeRef, raw: &str, at: &str, qual: Option<&str>) -> String {
             "({raw} == null ? null : {})",
             from_raw(or_null(cs).unwrap(), raw, at, qual)
         ),
-        TypeRef::Choice(cs) if cs.iter().all(|c| matches!(c, TypeRef::Primitive(_))) => {
+        TypeRef::Choice(cs)
+            if is_named_choice(cs) || cs.iter().all(|c| matches!(c, TypeRef::Primitive(_))) =>
+        {
             let alts: Vec<String> = cs
                 .iter()
                 .map(|c| match c {
@@ -2915,6 +2938,9 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     let class = java_type_name(&m.name);
     let key = java_type(&m.key_ty, true, None);
     let val = java_type(&m.val_ty, true, None);
+    // A JSON object's keys are text: an integer key is written in decimal
+    // and read back as an integer (RFC 8727).
+    let int_key = cx.opts.is_json() && cddlc_codegen::key_is_integer(&m.key_ty, cx.module);
     emit_javadoc(w, m.doc.as_deref(), &format!("The {} table.", m.name));
     if m.deprecated {
         w.line("@Deprecated");
@@ -2948,7 +2974,11 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     w.line("Map<Object, Object> m = new LinkedHashMap<>();");
     w.line(&format!(
         "for (Map.Entry<{key}, {val}> e : this.entries.entrySet()) m.put({}, {});",
-        to_raw(&m.key_ty, "e.getKey()"),
+        if int_key {
+            format!("String.valueOf({})", to_raw(&m.key_ty, "e.getKey()"))
+        } else {
+            to_raw(&m.key_ty, "e.getKey()")
+        },
         to_raw(&m.val_ty, "e.getValue()")
     ));
     let ret = match m.tagged {
@@ -2973,7 +3003,12 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
         w.line(&format!(
             "for (Map.Entry<String, Object> e : Cddl.asMap({raw}, {}).entrySet()) out.put({}, Cddl.step(Cddl.seg(e.getKey()), () -> {}));",
             java_str(&class),
-            from_raw(&m.key_ty, "e.getKey()", &format!("{class} key"), None),
+            from_raw(
+                &m.key_ty,
+                if int_key { "Cddl.intKey(e.getKey())" } else { "e.getKey()" },
+                &format!("{class} key"),
+                None
+            ),
             from_raw(&m.val_ty, "e.getValue()", &format!("{class} value"), None)
         ));
     } else {
@@ -3545,7 +3580,10 @@ fn java_value(
                     .find(|v| !matches!(v.ty, TypeRef::Named(_)))
                     .map(|v| java_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "null".into()),
-                _ if depth > MAX_FIXTURE_DEPTH => "null".into(),
+                // An alias doesn't nest by itself, and a struct goes a few
+                // levels further, so a required one is there: its members
+                // stop the nesting (RFC 8727's `IDREFType`, `PostalAddress`).
+                Some(TypeDef::Struct(_)) if depth > MAX_FIXTURE_DEPTH + 3 => "null".into(),
                 Some(TypeDef::Struct(s)) => java_struct_value(cx, s, explicit, depth),
                 Some(TypeDef::Alias(a)) => format!(
                     "new {class}({})",
@@ -3558,6 +3596,7 @@ fn java_value(
                         depth + 1
                     )
                 ),
+                _ if depth > MAX_FIXTURE_DEPTH => "null".into(),
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .first()

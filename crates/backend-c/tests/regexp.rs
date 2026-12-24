@@ -41,3 +41,58 @@ fn a_hook_is_called_instead() {
     let s = generated("; @regex-hook is_serial\nserial = tstr .regexp \"[A-Z]{3}-[0-9]+\"\nrec = { code: serial }");
     assert!(s.contains("is_serial("), "{s}");
 }
+
+/// A text alias's roundtrip test starts from text its pattern takes, tagged
+/// or not: an empty one would fail its own decode (RFC 9165's
+/// `#6.1004(text .abnf full-date)`, dgtlrift/cddlc#454).
+#[test]
+fn an_alias_test_value_matches_its_pattern() {
+    let parsed = parse_cddl(
+        "d = #6.1004(text .regexp \"[0-9]{4}\")\n",
+        PathBuf::from("re.cddl"),
+    )
+    .expect("parse");
+    let m = lower(&parsed.value, 16, 64).expect("lower").module;
+    let test = CBackend
+        .generate(&m, &CodegenOptions::default())
+        .expect("generate")
+        .files
+        .into_iter()
+        .find(|f| f.path.ends_with("test_roundtrip.c"))
+        .expect("test file")
+        .content;
+    assert!(test.contains("original.value.ptr = _val_data;"), "{test}");
+    assert!(test.contains("original.value.len = 4;"), "{test}");
+}
+
+/// A choice of a sized byte string and a choice of one decodes either
+/// (RFC 9164's `ip-address-or-prefix`, dgtlrift/cddlc#456): the decoder
+/// tries the alias and the choice, and the test fills the first one.
+#[test]
+fn a_choice_of_an_alias_and_a_choice_decodes_both() {
+    let parsed = parse_cddl(
+        "o = #6.54(a / [uint, a])\na = bytes .size 16\nw = o / uint\n",
+        PathBuf::from("re.cddl"),
+    )
+    .expect("parse");
+    let m = lower(&parsed.value, 16, 64).expect("lower").module;
+    let files = CBackend
+        .generate(&m, &CodegenOptions::default())
+        .expect("generate")
+        .files;
+    let src = files
+        .iter()
+        .find(|f| f.path.ends_with("src/re.c"))
+        .expect("source")
+        .content
+        .clone();
+    let test = files
+        .iter()
+        .find(|f| f.path.ends_with("test_roundtrip.c"))
+        .expect("test file")
+        .content
+        .clone();
+    assert!(src.contains("re_a_decode(&probe"), "{src}");
+    assert!(src.contains("re_o_decode(&probe"), "{src}");
+    assert!(test.contains(".value.len = 16;"), "{test}");
+}

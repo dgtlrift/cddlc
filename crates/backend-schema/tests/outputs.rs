@@ -142,3 +142,19 @@ fn zod_package() {
     let pkg: serde_json::Value = serde_json::from_str(&f[0].1).expect("package.json");
     assert!(pkg["dependencies"]["zod"].is_string());
 }
+
+/// An empty array (`[]`) has no `prefixItems`: JSON Schema wants that
+/// list non-empty. `items: false` keeps it empty (dgtlrift/cddlc#437).
+#[test]
+fn json_schema_empty_array() {
+    let parsed = parse_cddl("e = []\n", PathBuf::from("e.cddl")).expect("parse");
+    let m = lower(&parsed.value, 16, 64).expect("lower").module;
+    let out = JsonSchemaBackend
+        .generate(&m, &CodegenOptions::default())
+        .expect("generate");
+    let s: serde_json::Value = serde_json::from_str(&out.files[0].content).expect("valid JSON");
+    let e = &s["$defs"]["e"];
+    assert_eq!(e["type"], "array", "{e}");
+    assert!(e.get("prefixItems").is_none(), "{e}");
+    assert_eq!(e["items"], false, "{e}");
+}

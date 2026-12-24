@@ -943,9 +943,12 @@ fn key_from_item(cx: &Cx, ty: &TypeRef, item: &E, at: &str) -> E {
             E::t(format!("Cddl.asIntKey({}, {})", item.s, swift_str(at)))
         }
         _ if cx.json()
-            && (int_enum || matches!(cx.swift_type(ty).as_str(), "UInt64" | "Int64")) =>
+            && (int_enum
+                || matches!(cx.swift_type(ty).as_str(), "UInt64" | "Int64")
+                || cddlc_codegen::key_is_integer(ty, cx.module)) =>
         {
-            // JSON writes an integer key as text: read it back as the integer.
+            // JSON writes an integer key as text: read it back as the
+            // integer, an alias of one too (RFC 8727's `iodef-BusinessImpact`).
             from_item(cx, ty, &E::n(format!("Cddl.keyItem({})", item.s)), at)
         }
         _ => from_item(cx, ty, item, at),
@@ -1998,7 +2001,13 @@ fn emit_record_items(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str, prop
     ));
     w.indent();
     w.line(&format!("try {t}.validate(v)"));
-    w.line("var a: [CddlItem] = []");
+    // `[]` has no members to add: a `var` it never changes is a warning,
+    // which the build treats as an error.
+    w.line(if s.fields.is_empty() {
+        "let a: [CddlItem] = []"
+    } else {
+        "var a: [CddlItem] = []"
+    });
     let mut gap = false;
     let mut first_optional = true;
     for (f, p) in s.fields.iter().zip(props) {

@@ -1224,6 +1224,53 @@ fn ptr_type(ty: &TypeRef, module: &IrModule) -> String {
     format!("{}_t", to_snake_case(n))
 }
 
+/// Fills `var`, a test value of `ty` held in place: a sized text or byte
+/// string alias points at that many characters or zero bytes, and a choice
+/// takes its first alternative, filled the same way (RFC 9164).
+fn emit_c_fill_value(
+    w: &mut IndentWriter,
+    var: &str,
+    ty: &TypeRef,
+    module: &IrModule,
+    depth: usize,
+) {
+    let TypeRef::Named(n) = ty else { return };
+    let data = format!("_{}_data", var.replace(['.', '>', '-'], "_"));
+    if let Some(k) = tstr_size_constraint_for(n, module) {
+        w.line(&format!(
+            "static const char {data}[{k}] = {};",
+            q_lit(&"a".repeat(k))
+        ));
+    } else if let Some(k) = bstr_size_constraint_for(n, module) {
+        w.line(&format!("static const uint8_t {data}[{k}] = {{0}};"));
+    }
+    if let Some(k) =
+        tstr_size_constraint_for(n, module).or_else(|| bstr_size_constraint_for(n, module))
+    {
+        w.line(&format!("{var}.value.ptr = {data};"));
+        w.line(&format!("{var}.value.len = {k};"));
+        return;
+    }
+    if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth < 4) {
+        let Some(v) = e.variants.first() else { return };
+        if indirect(&e.name, &v.ty, module) {
+            return;
+        }
+        w.line(&format!(
+            "{var}.tag = {}_{};",
+            to_screaming_snake(&e.name),
+            to_screaming_snake(&v.name)
+        ));
+        emit_c_fill_value(
+            w,
+            &format!("{var}.value.{}", to_snake_case(&v.name)),
+            &v.ty,
+            module,
+            depth + 1,
+        );
+    }
+}
+
 /// Fills the test target `var`, a value of `ty`, that a pointer member points
 /// at (dgtlrift/cddlc#224): an enum takes a variant that doesn't nest, and a
 /// struct's required pointer members point at targets of their own, filled
@@ -2573,13 +2620,21 @@ fn emit_decode_fn(
                 w.line("}");
             }
 
-            // A variant of a map or array type: the first whose decoder reads
-            // the value, each tried on a copy of the decoder (dgtlrift/cddlc#102).
+            // A variant of a named type: the first whose decoder
+            // reads the value, each tried on a copy of the decoder
+            // (dgtlrift/cddlc#102; RFC 9164's `ipv6-address`, an alias, and
+            // `ipv6-address-or-prefix`, a choice).
             for v in &e.variants {
                 let TypeRef::Named(n) = &v.ty else { continue };
                 if !matches!(
                     module.get(n),
-                    Some(TypeDef::Struct(_) | TypeDef::Array(_) | TypeDef::Map(_))
+                    Some(
+                        TypeDef::Struct(_)
+                            | TypeDef::Array(_)
+                            | TypeDef::Map(_)
+                            | TypeDef::Alias(_)
+                            | TypeDef::Enum(_)
+                    )
                 ) {
                     continue;
                 }
@@ -3259,6 +3314,8 @@ fn emit_c_struct_test(
                     "static const char _{fname}_data[{n}] = {};",
                     q_lit(&s_lit)
                 ));
+            } else if let Some(n) = bstr_size_constraint_for(n, module) {
+                w.line(&format!("static const uint8_t _{fname}_data[{n}] = {{0}};"));
             }
         }
         match effective_primitive(&f.ty) {
@@ -3292,7 +3349,7 @@ fn emit_c_struct_test(
     }
 
     // Build a zeroed instance
-    w.line(&format!("{type_name}_t original = {{0}};"));
+    w.line(&format!("static {type_name}_t original = {{0}};"));
 
     // Fill in default values for each field
     for f in &s.fields {
@@ -3327,7 +3384,9 @@ fn emit_c_struct_test(
             to_snake_case(&f.name)
         };
         if let TypeRef::Named(n) = &f.ty {
-            if let Some(n) = tstr_size_constraint_for(n, module) {
+            if let Some(n) =
+                tstr_size_constraint_for(n, module).or_else(|| bstr_size_constraint_for(n, module))
+            {
                 w.line(&format!("original.{fname}.value.ptr = _{base}_data;"));
                 w.line(&format!("original.{fname}.value.len = {n};"));
                 continue;
@@ -3436,7 +3495,7 @@ fn emit_c_struct_test(
     w.blank();
 
     // Decode
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3537,7 +3596,7 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
         })
         .filter(|_| matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)));
 
-    w.line(&format!("{type_name}_t original = {{0}};"));
+    w.line(&format!("static {type_name}_t original = {{0}};"));
     if let Some(set) = c_alias_pinned(a) {
         w.line(&format!("original.value = {set};"));
     } else if let Some(max) = a.constraints.iter().find_map(|c| match c {
@@ -3551,11 +3610,35 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
     }) {
         w.line(&format!("original.value = {max};"));
     }
-    if let Some(n) = tstr_size {
-        let s_lit: String = "a".repeat(n);
+    // Or text its `.regexp` (an `.abnf` too) takes, tagged or not (RFC
+    // 9165's `#6.1004(text .abnf full-date)`).
+    let text = tstr_size.map(|n| "a".repeat(n)).or_else(|| {
+        matches!(effective_primitive(&a.ty), Some(Primitive::Tstr))
+            .then(|| cddlc_codegen::regexp_text_sample(&a.constraints))
+            .flatten()
+    });
+    // A sized byte string: that many zero bytes (RFC 9164's
+    // `ipv6-address = bytes .size 16`).
+    let bstr_size = a
+        .constraints
+        .iter()
+        .find_map(|c| match c {
+            Constraint::SizeExact(n) => Some(*n),
+            Constraint::SizeRange { min: Some(n), .. } => Some(*n),
+            _ => None,
+        })
+        .filter(|n| *n > 0 && matches!(effective_primitive(&a.ty), Some(Primitive::Bstr)));
+    if let Some(n) = bstr_size {
+        w.line(&format!("static const uint8_t _val_data[{n}] = {{0}};"));
+        w.line("original.value.ptr = _val_data;");
+        w.line(&format!("original.value.len = {n};"));
+    }
+    if let Some(t) = text {
+        let n = t.len();
         w.line(&format!(
-            "static const char _val_data[{n}] = {};",
-            q_lit(&s_lit)
+            "static const char _val_data[{}] = {};",
+            n.max(1),
+            q_lit(&t)
         ));
         w.line(&format!("original.value.ptr = _val_data;"));
         w.line(&format!("original.value.len = {n};"));
@@ -3566,7 +3649,7 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
         "assert({pfx}_{type_name}_encode(&enc, &original) == 0);"
     ));
     w.line("size_t enc_len = nanocbor_encoded_len(&enc);");
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3585,7 +3668,7 @@ fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &Code
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
     ));
     w.indent();
-    w.line(&format!("{type_name}_t original = {{0}};"));
+    w.line(&format!("static {type_name}_t original = {{0}};"));
     w.line("original.count = 0;");
     w.line("nanocbor_encoder_t enc;");
     w.line("nanocbor_encoder_init(&enc, buf, sizeof(buf));");
@@ -3593,7 +3676,7 @@ fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &Code
         "assert({pfx}_{type_name}_encode(&enc, &original) == 0);"
     ));
     w.line("size_t enc_len = nanocbor_encoded_len(&enc);");
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3613,7 +3696,7 @@ fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOp
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
     ));
     w.indent();
-    w.line(&format!("{type_name}_t original = {{0}};"));
+    w.line(&format!("static {type_name}_t original = {{0}};"));
     // One entry when the key is text and the value a scalar.
     let value = c_default_value(&m.val_ty, opts);
     let one = matches!(m.key_ty, TypeRef::Primitive(Primitive::Tstr)) && value.is_some();
@@ -3628,7 +3711,7 @@ fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOp
         "assert({pfx}_{type_name}_encode(&enc, &original) == 0);"
     ));
     w.line("size_t enc_len = nanocbor_encoded_len(&enc);");
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3679,6 +3762,18 @@ fn emit_c_enum_test(
                 to_snake_case(&v.name)
             ));
         }
+        // A sized text or byte string alternative holds that many characters
+        // or bytes, through a choice's first alternative too (RFC 9164's
+        // `ipv6-address = bytes .size 16`, in `ip-address-or-prefix`).
+        if !indirect(&e.name, &v.ty, module) {
+            emit_c_fill_value(
+                w,
+                &format!("original.value.{}", to_snake_case(&v.name)),
+                &v.ty,
+                module,
+                0,
+            );
+        }
         // A map variant's members pinned to a literal (`type: "start"`) hold it.
         if let (TypeRef::Named(n), false) = (&v.ty, indirect(&e.name, &v.ty, module)) {
             if let Some(TypeDef::Struct(st)) = module.get(n) {
@@ -3698,7 +3793,7 @@ fn emit_c_enum_test(
             }
         }
     } else {
-        w.line(&format!("{type_name}_t original = {{0}};"));
+        w.line(&format!("static {type_name}_t original = {{0}};"));
     }
     w.line("nanocbor_encoder_t enc;");
     w.line("nanocbor_encoder_init(&enc, buf, sizeof(buf));");
@@ -3706,7 +3801,7 @@ fn emit_c_enum_test(
         "assert({pfx}_{type_name}_encode(&enc, &original) == 0);"
     ));
     w.line("size_t enc_len = nanocbor_encoded_len(&enc);");
-    w.line(&format!("{type_name}_t decoded = {{0}};"));
+    w.line(&format!("static {type_name}_t decoded = {{0}};"));
     w.line("nanocbor_value_t dec;");
     w.line("nanocbor_decoder_init(&dec, buf, enc_len);");
     w.line(&format!(
@@ -3780,6 +3875,23 @@ fn effective_primitive(ty: &TypeRef) -> Option<&Primitive> {
         TypeRef::Primitive(p) => Some(p),
         TypeRef::Choice(cs) => cs.first().and_then(|c| effective_primitive(c)),
         TypeRef::Tagged(_, inner) => effective_primitive(inner),
+        _ => None,
+    }
+}
+
+/// If `type_name` resolves to a `bytes .size N` alias (N > 0), return
+/// `Some(N)` (RFC 9164's `ipv6-address = bytes .size 16`).
+fn bstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize> {
+    match module.types.get(type_name)? {
+        TypeDef::Alias(a) if matches!(effective_primitive(&a.ty), Some(Primitive::Bstr)) => a
+            .constraints
+            .iter()
+            .find_map(|c| match c {
+                Constraint::SizeExact(n) => Some(*n),
+                Constraint::SizeRange { min: Some(n), .. } => Some(*n),
+                _ => None,
+            })
+            .filter(|n| *n > 0),
         _ => None,
     }
 }
@@ -4357,7 +4469,14 @@ fn json_value_expr(ty: &TypeRef, expr: &str, mod_name: &str) -> String {
             format!("{mod_name}_{snake}_to_json(&{expr})")
         }
         TypeRef::Tagged(_, inner) => json_value_expr(inner, expr, mod_name),
-        TypeRef::Choice(_) => "cJSON_CreateNull()".into(),
+        // A choice is held as its first alternative (`typeref_to_c_json`), and
+        // decoded as it: write that alternative, not null.
+        TypeRef::Choice(cs) => match cs.first() {
+            Some(c @ (TypeRef::Named(_) | TypeRef::Tagged(..))) => {
+                json_value_expr(c, expr, mod_name)
+            }
+            _ => "cJSON_CreateNull()".into(),
+        },
     }
 }
 
@@ -5216,8 +5335,19 @@ fn emit_json_enum_impl(
             w.line("}");
             continue;
         }
+        // An alias or a choice may be any JSON value (RFC 9164's
+        // `ipv6-address`, a base64url string, in `ip-address-or-prefix`):
+        // its own decoder says whether it's this one.
+        let guard = if matches!(
+            module.get(resolve_named(&n, module)),
+            Some(TypeDef::Alias(_) | TypeDef::Enum(_))
+        ) {
+            ""
+        } else {
+            "(cJSON_IsObject(j) || cJSON_IsArray(j)) && "
+        };
         w.line(&format!(
-            "if ((cJSON_IsObject(j) || cJSON_IsArray(j)) && {mod_name}_{}_from_json(j, &out->value.{vsnake})) {{ out->tag = {vconst}; return true; }}",
+            "if ({guard}{mod_name}_{}_from_json(j, &out->value.{vsnake})) {{ out->tag = {vconst}; return true; }}",
             to_snake_case(&n)
         ));
     }
@@ -5634,7 +5764,7 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             // A required pointer member points at a zero value of its type
             // (dgtlrift/cddlc#156).
             for f in s
@@ -5663,7 +5793,7 @@ fn emit_json_type_test(
             }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             w.line("free(encoded);");
             if needs_release(&s.name, module) {
@@ -5679,7 +5809,7 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             // A first alternative that's a pointer points at a zero value of
             // its type (dgtlrift/cddlc#156).
             if let Some(v) = e
@@ -5696,7 +5826,7 @@ fn emit_json_type_test(
             }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             w.line("free(encoded);");
             if needs_release(&e.name, module) {
@@ -5712,10 +5842,10 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             w.line("free(encoded);");
             w.dedent();
@@ -5728,10 +5858,10 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             w.line("free(encoded);");
             w.dedent();
@@ -5744,7 +5874,7 @@ fn emit_json_type_test(
             let pfx = format!("{mod_name}_{snake}");
             w.line(&format!("static void test_{pfx}(void) {{"));
             w.indent();
-            w.line(&format!("{ctype} original = {{0}};"));
+            w.line(&format!("static {ctype} original = {{0}};"));
             // A value that holds a pointer has no valid zero value: the
             // table stays empty (dgtlrift/cddlc#156).
             let one = named_of(&m.val_ty).is_none_or(|n| !needs_release(n, module));
@@ -5754,7 +5884,7 @@ fn emit_json_type_test(
             }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
-            w.line(&format!("{ctype} decoded = {{0}};"));
+            w.line(&format!("static {ctype} decoded = {{0}};"));
             w.line(&format!("assert({pfx}_decode(encoded, &decoded));"));
             if one {
                 w.line("assert(decoded.count == 1 && strcmp(decoded.entries[0].key, \"k\") == 0);");

@@ -2888,10 +2888,54 @@ impl<'m> LowerCtx<'m> {
                 let t = paren_type_of(&g.node).expect("checked").clone();
                 self.lower_type_single(&t, rule_name)
             }
-            Type2::Map(_) | Type2::Array(_) | Type2::Group(_) => {
-                // Inline complex type — generate a synthetic named type
-                Ok(TypeRef::Primitive(Primitive::Any))
+            // An inline map or array where a type goes (an array's items,
+            // an alternative: RFC 8727's `[+ {iodef-SystemImpact =>
+            // SystemImpact} / ...]`) is a type of its own, `<rule>-map` or
+            // `<rule>-array`, as a member's is (dgtlrift/cddlc#437).
+            Type2::Map(group) | Type2::Array(group) => {
+                let is_array = matches!(t2, Type2::Array(_));
+                // Once for each place it's written: a type may be lowered more
+                // than once (its span tells the places apart).
+                let key: SmolStr = format!("{rule_name}|{group:?}").into();
+                if let Some(done) = self.inline_groups.get(&(is_array, key.clone())) {
+                    return Ok(TypeRef::Named(done.clone()));
+                }
+                let base = format!("{rule_name}-{}", if is_array { "array" } else { "map" });
+                let mut name: SmolStr = base.clone().into();
+                let mut i = 2;
+                while self.output.contains_key(&name) || self.known_rules.contains(&name) {
+                    name = format!("{base}-{i}").into();
+                    i += 1;
+                }
+                self.known_rules.insert(name.clone());
+                let meta = PragmaMeta::default();
+                let before = self.output.len();
+                let def = if is_array {
+                    self.lower_array_type(&name, &group.node.choices, &meta)
+                } else {
+                    self.lower_map_as_struct(&name, &group.node.choices, &meta)
+                };
+                // One it can't lower, or whose other entries' keys aren't
+                // text or integers (RFC 9290's `* (uint/~uri) => {...}`), is
+                // `any`, as every inline map or array here was before.
+                let def = def.ok().filter(|d| match d {
+                    TypeDef::Struct(st) => st
+                        .rest
+                        .iter()
+                        .chain(&st.more_rests)
+                        .all(|r| self.is_scalar_key(&r.key_ty, 0)),
+                    _ => true,
+                });
+                let Some(def) = def else {
+                    self.known_rules.remove(&name);
+                    self.output.truncate(before);
+                    return Ok(TypeRef::Primitive(Primitive::Any));
+                };
+                self.output.insert(name.clone(), def);
+                self.inline_groups.insert((is_array, key), name.clone());
+                Ok(TypeRef::Named(name))
             }
+            Type2::Group(_) => Ok(TypeRef::Primitive(Primitive::Any)),
             // An enumeration (`&colors`): a type of its own, the choice of the
             // group's member values (dgtlrift/cddlc#85).
             Type2::EnumTypename { .. } | Type2::EnumGroup(_) => {
