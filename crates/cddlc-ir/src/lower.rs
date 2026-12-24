@@ -2642,6 +2642,18 @@ impl<'m> LowerCtx<'m> {
         if let Some(inner) = paren_type(ty) {
             return self.lower_field_type(inner, rule_name, field_name);
         }
+        // So is one with a `.default` (webdriver-bidi's `("none" / "open" /
+        // "all") .default "none"`), whose literals stay an enum; the default
+        // isn't kept, as it wasn't when `( ... )` lowered as `any`.
+        if let [only] = ty.choices.as_slice() {
+            if let Type2::Group(g) = &only.node.base.node {
+                if !only.node.ops.is_empty() && only.node.ops.iter().all(is_default_op) {
+                    if let Some(inner) = paren_type_of(&g.node) {
+                        return self.lower_field_type(inner, rule_name, field_name);
+                    }
+                }
+            }
+        }
         // An inline array or map (`names: [* tstr]`, `pos: { x: int, y: int }`) becomes a
         // synthesized named type (`<rule>-<field>`), lowered as a rule of that shape would
         // be. Lowered through `lower_type_to_ref` it would be `Primitive::Any`, which the
@@ -3090,6 +3102,11 @@ fn single_type2(ty: &Type) -> Option<&Type2> {
         [t1] if t1.node.ops.is_empty() => Some(&t1.node.base.node),
         _ => None,
     }
+}
+
+/// `.default`, which says what an absent member means and nothing of its type.
+fn is_default_op(op: &cddlc_parser::TypeOp) -> bool {
+    matches!(op, cddlc_parser::TypeOp::Control { op, .. } if op.node == cddlc_parser::CtlOp::Default)
 }
 
 /// The type inside parentheses, `( type )`: a group of one entry that is a

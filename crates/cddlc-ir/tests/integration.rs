@@ -159,6 +159,24 @@ fn unwrapping_a_tag_gives_its_content() {
     );
 }
 
+/// `( literals ) .default x` is an enum of the literals (webdriver-bidi's
+/// `includeShadowTree`): the parentheses hold a type (dgtlrift/cddlc#435).
+#[test]
+fn parenthesized_literals_with_a_default_are_an_enum() {
+    let m = compile("r = { ? a: (\"x\" / \"y\") .default \"x\" }");
+    let Some(TypeDef::Struct(r)) = m.get("r") else {
+        panic!("{:?}", m.get("r"))
+    };
+    let TypeRef::Named(n) = &r.fields[0].ty else {
+        panic!("{:?}", r.fields[0].ty)
+    };
+    let Some(TypeDef::Enum(e)) = m.get(n) else {
+        panic!("{:?}", m.get(n))
+    };
+    let names: Vec<_> = e.variants.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["X", "Y"]);
+}
+
 #[test]
 fn test_uint_range() {
     let m = compile("port = uint .ge 1 .le 65535");
