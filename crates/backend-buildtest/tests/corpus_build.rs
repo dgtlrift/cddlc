@@ -273,7 +273,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         "rfc9052",
         445,
         &[
-            "rust cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -286,7 +285,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         "rfc9053",
         445,
         &[
-            "rust cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -298,7 +296,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         "rfc9338",
         445,
         &[
-            "rust cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
@@ -310,7 +307,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         "rfc9052+rfc9528",
         445,
         &[
-            "rust cbor",
             "nodejs cbor",
             "python cbor",
             "go cbor",
