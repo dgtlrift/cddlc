@@ -71,3 +71,18 @@ fn json_holds_any_json_value() {
     );
     assert!(g.contains("std::optional<nlohmann::json> extra{};"), "{g}");
 }
+
+/// A choice whose first alternative is `any`, inside another choice: its test
+/// value is the CBOR null item, not an empty one, which no decoder takes
+/// (RFC 9393's `signed-coswid1`, dgtlrift/cddlc#444).
+#[test]
+fn an_any_first_choice_tests_with_an_item() {
+    let g = generate(
+        "outer = inner / #6.100(inner)\ninner = any / int\n",
+        &CodegenOptions::default(),
+    );
+    assert!(
+        g.contains(r#"Outer::make_Inner(Inner::make_Any({"\xf6", 1}))"#),
+        "{g}"
+    );
+}

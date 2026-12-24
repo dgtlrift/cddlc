@@ -2330,9 +2330,47 @@ fn emit_class_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     // JSON writes bytes as base64url text: read them from text, unless a tstr
     // variant takes any text (the two can't be told apart).
     let json_bytes = any_bytes.filter(|_| cx.json() && tstr.is_none());
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| has_payload(v) && matches!(&v.ty, TypeRef::Named(_)))
+        {
+            w.line("try {");
+            w.line(&format!(
+                "    return {};",
+                ctor(v, Some(&from_raw(&v.ty, "$item", &t)))
+            ));
+            w.line("} catch (Rt\\CddlException) {");
+            w.line("}");
+        }
+    };
+    let prim = |v: &EnumVariant, f: &dyn Fn(&Primitive) -> bool| {
+        has_payload(v) && matches!(&v.ty, TypeRef::Primitive(p) if f(p))
+    };
+    let takes_text = |v: &EnumVariant| {
+        is_text_literal(v)
+            || prim(v, &|p| matches!(p, Primitive::Tstr))
+            || (cx.json() && prim(v, &|p| matches!(p, Primitive::Bstr)))
+    };
+    let takes_uint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n >= 0)
+            || prim(v, &|p| matches!(p, Primitive::Uint) || is_float(p))
+            || (prim(v, &|p| matches!(p, Primitive::Int)) && !negative_only(&v.constraints))
+    };
+    let takes_nint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n < 0)
+            || prim(v, &|p| matches!(p, Primitive::Int) || is_float(p))
+    };
     if !text_lits.is_empty() || tstr.is_some() || json_bytes.is_some() {
         w.line("if ($item->k === 'text') {");
         w.indent();
+        probe_before(w, &takes_text);
         for v in &text_lits {
             w.line(&format!(
                 "if ($item->v === {}) {{ return {}; }}",
@@ -2369,6 +2407,7 @@ fn emit_class_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !pos_lits.is_empty() || uint.is_some() || int.is_some() || float.is_some() {
         w.line("if ($item->k === 'uint') {");
         w.indent();
+        probe_before(w, &takes_uint);
         for (v, n) in &pos_lits {
             w.line(&format!(
                 "if ($item->v === {}) {{ return {}; }}",
@@ -2396,6 +2435,7 @@ fn emit_class_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !neg_lits.is_empty() || int.is_some() || float.is_some() {
         w.line("if ($item->k === 'nint') {");
         w.indent();
+        probe_before(w, &takes_nint);
         for (v, n) in &neg_lits {
             w.line(&format!(
                 "if ($item->v === {}) {{ return {}; }}",

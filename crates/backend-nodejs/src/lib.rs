@@ -2903,10 +2903,36 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         )
     };
     let has_int = e.variants.iter().any(|v| is_int(&v));
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let json = opts.is_json();
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e.variants.iter().take_while(|v| !takes(v)) {
+            let TypeRef::Named(n) = &v.ty else { continue };
+            let value = if json {
+                format!(
+                    "{}(new TextEncoder().encode(JSON.stringify(inner)))",
+                    decode_fn_name(n)
+                )
+            } else {
+                format!("{}(inner, at)", from_cbor_fn_name(n))
+            };
+            w.line(&format!(
+                "try {{ return {{ kind: {:?}, value: {value} }}; }} catch {{ /* a later alternative */ }}",
+                to_pascal_case(&v.name)
+            ));
+        }
+    };
+    let takes_text = |v: &EnumVariant| matches!(&v.ty, TypeRef::Primitive(Primitive::Tstr));
+    let takes_int = |v: &EnumVariant| int_literal(v).is_some() || is_int(&v);
+    let takes_number = |v: &EnumVariant| takes_int(v) || is_float(&v);
 
     if has_str {
         w.line("if (typeof inner === 'string') {");
         w.indent();
+        probe_before(w, &takes_text);
         w.line("switch (inner) {");
         w.indent();
         for v in &e.variants {
@@ -2957,6 +2983,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         if int_v.is_some() || float_v.is_some() || !int_lits.is_empty() {
             w.line("if (typeof inner === 'number') {");
             w.indent();
+            probe_before(w, &takes_number);
             if !int_lits.is_empty() {
                 w.line("switch (inner) {");
                 w.indent();
@@ -2987,6 +3014,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         // cborg decodes small integers as `number` and large ones as `bigint`.
         w.line("if (typeof inner === 'bigint' || (typeof inner === 'number' && Number.isInteger(inner))) {");
         w.indent();
+        probe_before(w, &takes_int);
         w.line("const n = BigInt(inner);");
         if !int_lits.is_empty() {
             w.line("switch (n) {");

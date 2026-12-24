@@ -1235,6 +1235,15 @@ fn emit_c_fill_value(
     module: &IrModule,
     depth: usize,
 ) {
+    // An `any` holds the CBOR null item: an empty one is no item (RFC 9393's
+    // `signed-coswid1`, two `any`s without the COSE rules, dgtlrift/cddlc#444).
+    if matches!(ty, TypeRef::Primitive(Primitive::Any)) {
+        let data = format!("_{}_cbor", var.replace(['.', '>', '-', '[', ']'], "_"));
+        w.line(&format!("static const uint8_t {data}[1] = {{0xf6}};"));
+        w.line(&format!("{var}.ptr = {data};"));
+        w.line(&format!("{var}.len = 1;"));
+        return;
+    }
     let TypeRef::Named(n) = ty else { return };
     // An alias pinned to a literal holds it (RFC 9115's
     // `mandatory-wildcard = "**"`, in `wildcard`).
@@ -3800,6 +3809,10 @@ fn emit_c_alias_test(
     // payload-block-structure .within ...`, dgtlrift/cddlc#440).
     if matches!(plain_alias_target(a, module), Some(TypeDef::Struct(_))) {
         emit_c_fill_value(w, "original", &a.ty, module, 0);
+    } else if a.tagged.is_some() && a.constraints.is_empty() && matches!(a.ty, TypeRef::Named(_)) {
+        // A tagged alias wraps its type's value, filled as that type's is
+        // (RFC 9393's `tagged-coswid<signed-coswid1>`, dgtlrift/cddlc#444).
+        emit_c_fill_value(w, "original.value", &a.ty, module, 0);
     } else if let Some(set) = c_alias_pinned(a) {
         w.line(&format!("original.value = {set};"));
     } else if let Some(max) = a.constraints.iter().find_map(|c| match c {

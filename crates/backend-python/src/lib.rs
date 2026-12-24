@@ -1688,9 +1688,44 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         .filter(|v| !has_payload(v) && int_literal(v).is_none() && !is_nil(v))
         .collect();
     let tstr_payload = payload(&|p| matches!(p, Primitive::Tstr));
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| has_payload(v))
+        {
+            let TypeRef::Named(n) = &v.ty else { continue };
+            w.line("try:");
+            w.indent();
+            w.line(&format!(
+                "return cls(kind={}, value={}._from_raw(raw, at))",
+                q_lit(&to_pascal_case(&v.name)),
+                to_pascal_case(n)
+            ));
+            w.dedent();
+            w.line("except (ValueError, TypeError, KeyError):");
+            w.line("    pass");
+        }
+    };
+    let prim = |v: &EnumVariant, f: &dyn Fn(&Primitive) -> bool| {
+        has_payload(v) && matches!(&v.ty, TypeRef::Primitive(p) if f(p))
+    };
+    let takes_text = |v: &EnumVariant| {
+        (!has_payload(v) && int_literal(v).is_none() && !is_nil(v))
+            || prim(v, &|p| matches!(p, Primitive::Tstr))
+    };
+    let takes_int = |v: &EnumVariant| {
+        int_literal(v).is_some() || prim(v, &|p| matches!(p, Primitive::Uint | Primitive::Int))
+    };
     if !text_lits.is_empty() || tstr_payload.is_some() {
         w.line("if isinstance(raw, str):");
         w.indent();
+        probe_before(w, &takes_text);
         for v in &text_lits {
             let text = cddlc_codegen::enum_variant_text(v);
             w.line(&format!("if raw == {text_lit}:", text_lit = q_lit(&text)));
@@ -1720,6 +1755,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     if !int_lits.is_empty() || uint_payload.is_some() || int_payload.is_some() {
         w.line("if isinstance(raw, int) and not isinstance(raw, bool):");
         w.indent();
+        probe_before(w, &takes_int);
         for v in &int_lits {
             let n = int_literal(v).unwrap_or_default();
             w.line(&format!("if raw == {n}:"));

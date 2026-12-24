@@ -2700,9 +2700,52 @@ fn emit_sealed_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
         _ => format!("(double) {x}"),
     };
 
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| has_payload(v) && matches!(&v.ty, TypeRef::Named(_)))
+        {
+            w.line("try {");
+            w.line(&format!(
+                "    return new {}({});",
+                rec(v),
+                from_raw(&v.ty, "v", &class, qual)
+            ));
+            w.line("} catch (IllegalArgumentException e) {");
+            w.line("    // not this variant");
+            w.line("}");
+        }
+    };
+    let prim = |v: &EnumVariant, f: &dyn Fn(&Primitive) -> bool| {
+        has_payload(v) && matches!(&v.ty, TypeRef::Primitive(p) if f(p))
+    };
+    let json = cx.json();
+    let takes_text = |v: &EnumVariant| {
+        (!has_payload(v) && int_literal(v).is_none() && !is_nil(v))
+            || prim(v, &|p| matches!(p, Primitive::Tstr))
+            || (json && prim(v, &|p| matches!(p, Primitive::Bstr)))
+    };
+    let takes_uint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n >= 0)
+            || prim(v, &|p| {
+                matches!(p, Primitive::Uint | Primitive::Int) || is_float(p)
+            })
+    };
+    let takes_nint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n < 0)
+            || prim(v, &|p| matches!(p, Primitive::Int) || is_float(p))
+    };
+
     if !text_lits.is_empty() || tstr.is_some() || json_bytes.is_some() {
         w.line("if (v instanceof String s) {");
         w.indent();
+        probe_before(w, &takes_text);
         for v in &text_lits {
             w.line(&format!(
                 "if (s.equals({})) return new {}();",
@@ -2740,6 +2783,7 @@ fn emit_sealed_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !pos_lits.is_empty() || uint.is_some() || int.is_some() || float.is_some() {
         w.line("if (Cddl.isUint(v)) {");
         w.indent();
+        probe_before(w, &takes_uint);
         w.line(&format!("long u = Cddl.asUint(v, {at});"));
         for (v, n) in &pos_lits {
             w.line(&format!(
@@ -2762,6 +2806,7 @@ fn emit_sealed_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !neg_lits.is_empty() || int.is_some() || float.is_some() {
         w.line("if (v instanceof Long i && i < 0) {");
         w.indent();
+        probe_before(w, &takes_nint);
         for (v, n) in &neg_lits {
             w.line(&format!(
                 "if (i == {}) return new {}();",

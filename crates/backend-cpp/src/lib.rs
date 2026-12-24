@@ -1732,7 +1732,15 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
                 .iter()
                 .find(|v| matches!(v.ty, TypeRef::Primitive(_)))
             {
-                return format!("{t}::make_{}({{}})", to_pascal_case(&v.name));
+                // An `any` is the CBOR null item: an empty one is no item
+                // (RFC 9393's `signed-coswid1`, two `any`s without the COSE
+                // rules, dgtlrift/cddlc#444).
+                let arg = if matches!(v.ty, TypeRef::Primitive(Primitive::Any)) {
+                    CPP_NULL_ITEM
+                } else {
+                    "{}"
+                };
+                return format!("{t}::make_{}({arg})", to_pascal_case(&v.name));
             }
             // Every variant holds a named value: the first, filled, in its
             // `Box` when it's one (RFC 8927's mapping values).
@@ -2870,11 +2878,48 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
         w.line("const std::size_t _depth = detail::depth();");
         w.line("std::vector<std::string> _attempts;");
     }
+    // A named variant before the first one a case takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e.variants.iter().take_while(|v| !takes(v)) {
+            let (TypeRef::Named(_), Some(nt)) = (&v.ty, cpp_variant_payload_in(&e.name, v, opts))
+            else {
+                continue;
+            };
+            w.line("{");
+            w.indent();
+            w.line("nanocbor_value_t tmp = *dec;");
+            w.line(&format!("{nt} v{{}};"));
+            w.line("if (decode(&tmp, v, cb, ctx) == 0) { *dec = tmp; ");
+            w.indent();
+            w.line(&make(v, "v"));
+            w.dedent();
+            w.line("}");
+            w.dedent();
+            w.line("}");
+        }
+    };
+    let literal = |v: &EnumVariant| cpp_variant_payload(v, opts).is_none();
+    let takes_text = |v: &EnumVariant| {
+        (literal(v) && matches!(&v.ty, TypeRef::Primitive(Primitive::Tstr)))
+            || payload_is(v, &|p| matches!(p, Primitive::Tstr))
+    };
+    let takes_uint = |v: &EnumVariant| {
+        cpp_int_literal(v).is_some_and(|n| n >= 0)
+            || payload_is(v, &|p| matches!(p, Primitive::Uint))
+            || (payload_is(v, &|p| matches!(p, Primitive::Int)) && !negative_only(&v.constraints))
+    };
+    let takes_nint = |v: &EnumVariant| {
+        cpp_int_literal(v).is_some_and(|n| n < 0) || payload_is(v, &|p| matches!(p, Primitive::Int))
+    };
     w.line("switch (nanocbor_get_type(dec)) {");
 
     // Text: text literals, then a `tstr` payload variant.
     w.line("case NANOCBOR_TYPE_TSTR: {");
     w.indent();
+    probe_before(w, &takes_text);
     w.line("const uint8_t *s; size_t slen;");
     w.line("if (nanocbor_get_tstr(dec, &s, &slen) < 0) return -1;");
     w.line("std::string_view sv(reinterpret_cast<const char*>(s), slen);");
@@ -2905,6 +2950,7 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
     // Integers: integer literals, then a `uint` / `int` payload variant.
     w.line("case NANOCBOR_TYPE_UINT: {");
     w.indent();
+    probe_before(w, &takes_uint);
     w.line("uint64_t u; if (nanocbor_get_uint64(dec, &u) < 0) return -1;");
     for v in &e.variants {
         if let Some(n) = cpp_int_literal(v).filter(|n| *n >= 0) {
@@ -2936,6 +2982,7 @@ fn emit_cpp_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions
     w.line("}");
     w.line("case NANOCBOR_TYPE_NINT: {");
     w.indent();
+    probe_before(w, &takes_nint);
     w.line("int64_t n; if (nanocbor_get_int64(dec, &n) < 0) return -1;");
     for v in &e.variants {
         if let Some(n) = cpp_int_literal(v).filter(|n| *n < 0) {

@@ -2507,6 +2507,7 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
     if has_str {
         w.line("minicbor::data::Type::String => {");
         w.indent();
+        emit_earlier_named_probes(w, e, &|p| *p == Primitive::Tstr, module, opts);
         w.line("let s = d.str()?;");
         w.line("match s {");
         w.indent();
@@ -2553,6 +2554,7 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
         w.line("minicbor::data::Type::I8 | minicbor::data::Type::I16 |");
         w.line("minicbor::data::Type::I32 | minicbor::data::Type::I64 => {");
         w.indent();
+        emit_earlier_named_probes(w, e, &|p| is_integer(p), module, opts);
 
         // Collect integer variants and check if all are literal (named "VariantN")
         let int_vars: Vec<(&EnumVariant, i64)> = e
@@ -2738,33 +2740,7 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
                     }
                     continue;
                 }
-                w.line("{");
-                w.indent();
-                w.line("let mut probe = d.clone();");
-                if has_codec_fns(n, Some(module), opts) {
-                    w.line(&format!(
-                        "if let Ok(inner) = decode_{}(&mut probe, ctx) {{",
-                        to_snake_case(n)
-                    ));
-                } else {
-                    w.line(&format!(
-                        "if let Ok(inner) = <{} as Decode<'b, ()>>::decode(&mut probe, ctx) {{",
-                        to_pascal_case(n)
-                    ));
-                }
-                w.indent();
-                w.line("*d = probe;");
-                if is_boxed(&e.name, &v.ty, module) {
-                    w.line(&format!(
-                        "return Ok({enum_name}::{vname}(Box::new(inner)));"
-                    ));
-                } else {
-                    w.line(&format!("return Ok({enum_name}::{vname}(inner));"));
-                }
-                w.dedent();
-                w.line("}");
-                w.dedent();
-                w.line("}");
+                emit_named_probe(w, e, v, n, module, opts);
             }
         }
         match &any {
@@ -2787,6 +2763,69 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
     w.line("}");
     w.dedent();
     w.line("}");
+}
+
+/// Tries named variant `v` (of type `n`) of choice `e` on a probe decoder,
+/// returning it when it decodes.
+fn emit_named_probe(
+    w: &mut IndentWriter,
+    e: &EnumDef,
+    v: &EnumVariant,
+    n: &str,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
+    let enum_name = to_pascal_case(&e.name);
+    let vname = to_pascal_case(&v.name);
+    w.line("{");
+    w.indent();
+    w.line("let mut probe = d.clone();");
+    if has_codec_fns(n, Some(module), opts) {
+        w.line(&format!(
+            "if let Ok(inner) = decode_{}(&mut probe, ctx) {{",
+            to_snake_case(n)
+        ));
+    } else {
+        w.line(&format!(
+            "if let Ok(inner) = <{} as Decode<'b, ()>>::decode(&mut probe, ctx) {{",
+            to_pascal_case(n)
+        ));
+    }
+    w.indent();
+    w.line("*d = probe;");
+    if is_boxed(&e.name, &v.ty, module) {
+        w.line(&format!(
+            "return Ok({enum_name}::{vname}(Box::new(inner)));"
+        ));
+    } else {
+        w.line(&format!("return Ok({enum_name}::{vname}(inner));"));
+    }
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+}
+
+/// The named variants of `e` before its first variant that `takes`: an
+/// earlier one that takes the item is the one it decodes as (RFC 9393's
+/// `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+/// dgtlrift/cddlc#444).
+fn emit_earlier_named_probes(
+    w: &mut IndentWriter,
+    e: &EnumDef,
+    takes: &dyn Fn(&Primitive) -> bool,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
+    for v in e
+        .variants
+        .iter()
+        .take_while(|v| !matches!(&v.ty, TypeRef::Primitive(p) if takes(p)))
+    {
+        if let TypeRef::Named(n) = &v.ty {
+            emit_named_probe(w, e, v, n, module, opts);
+        }
+    }
 }
 
 // ── Array ─────────────────────────────────────────────────────────────────────
