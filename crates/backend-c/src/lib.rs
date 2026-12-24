@@ -1275,6 +1275,28 @@ fn emit_c_fill_value(
         w.line(&format!("{var}.value.len = {k};"));
         return;
     }
+    // A record's required members pinned to a literal hold it, and its
+    // choice and record members are filled the same way.
+    if let (Some(TypeDef::Struct(st)), true) = (module.get(resolve_named(n, module)), depth < 4) {
+        for f in st.fields.iter().filter(|f| f.occurrence.is_required()) {
+            if f.occurrence.is_repeated() {
+                continue;
+            }
+            let m = format!("{var}.{}", to_snake_case(&f.name));
+            if let Some(t) = text_literal_of(f) {
+                w.line(&format!(
+                    "{m} = (cbor_str_t){{ {}, {} }};",
+                    q_lit(t),
+                    t.len()
+                ));
+            } else if let Some(x) = scalar_literal_of(f) {
+                w.line(&format!("{m} = {x};"));
+            } else if matches!(f.ty, TypeRef::Named(_)) && !indirect(&st.name, &f.ty, module) {
+                emit_c_fill_value(w, &m, &f.ty, module, depth + 1);
+            }
+        }
+        return;
+    }
     if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth < 4) {
         let Some(v) = e.variants.first() else { return };
         if indirect(&e.name, &v.ty, module) {
@@ -3342,9 +3364,9 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
     for (_, def) in &module.types {
         match def {
             TypeDef::Struct(s) => emit_c_struct_test(&mut w, s, &pfx, module, opts),
-            TypeDef::Alias(a) => emit_c_alias_test(&mut w, a, &pfx, opts),
+            TypeDef::Alias(a) => emit_c_alias_test(&mut w, a, &pfx, module, opts),
             TypeDef::Array(a) => emit_c_array_test(&mut w, a, &pfx, opts),
-            TypeDef::Enum(e) => emit_c_enum_test(&mut w, e, &pfx, module, opts),
+            TypeDef::Enum(e) => emit_c_enum_test(&mut w, e, &e.name, &pfx, module, opts),
             TypeDef::Map(m) => emit_c_map_test(&mut w, m, &pfx, opts),
         }
         w.blank();
@@ -3487,6 +3509,18 @@ fn emit_c_struct_test(
                     w.line(&format!("original.{fname}.value = {set};"));
                     continue;
                 }
+            }
+            // A choice or record member holds a value of it whose members
+            // pinned to a literal hold it (RFC 9171's `destination: eid`,
+            // an `[uri-code: 1, ...]`; dgtlrift/cddlc#441).
+            if !indirect(&s.name, &f.ty, module)
+                && matches!(
+                    module.get(resolve_named(n, module)),
+                    Some(TypeDef::Enum(_) | TypeDef::Struct(_))
+                )
+            {
+                emit_c_fill_value(w, &format!("original.{fname}"), &f.ty, module, 0);
+                continue;
             }
         }
         match effective_primitive(&f.ty) {
@@ -3667,7 +3701,22 @@ fn emit_c_struct_test(
     w.line("}");
 }
 
-fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &CodegenOptions) {
+fn emit_c_alias_test(
+    w: &mut IndentWriter,
+    a: &AliasDef,
+    pfx: &str,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
+    // A plain alias of a choice is that choice's type, and tested as it is:
+    // its zero value isn't one when an alternative pins a member (RFC 9171's
+    // `eid = $eid .within eid-structure`, dgtlrift/cddlc#441).
+    if let (TypeRef::Named(n), true, None) = (&a.ty, a.constraints.is_empty(), a.tagged) {
+        if let Some(TypeDef::Enum(e)) = module.get(n) {
+            emit_c_enum_test(w, e, &a.name, pfx, module, opts);
+            return;
+        }
+    }
     let type_name = to_snake_case(&a.name);
     w.line(&format!(
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
@@ -3833,14 +3882,17 @@ fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOp
     w.line("}");
 }
 
+/// The roundtrip test of choice `e`, as the type `name` (its own, or an
+/// alias's).
 fn emit_c_enum_test(
     w: &mut IndentWriter,
     e: &EnumDef,
+    name: &str,
     pfx: &str,
     module: &IrModule,
     _opts: &CodegenOptions,
 ) {
-    let type_name = to_snake_case(&e.name);
+    let type_name = to_snake_case(name);
     w.line(&format!(
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
     ));

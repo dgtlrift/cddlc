@@ -123,7 +123,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "dart json",
         ],
     ),
-    ("rfc9173", 441, &["c cbor", "go cbor", "go json"]),
     (
         "rfc8927",
         442,

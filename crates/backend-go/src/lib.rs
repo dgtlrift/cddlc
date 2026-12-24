@@ -4886,7 +4886,11 @@ fn go_value(
             // An alias doesn't nest: it's its type's value even past the
             // limit, where `T{}` wouldn't compile (`IDtype` is a string,
             // RFC 8727's `iodef-SameDomainContact` 121; dgtlrift/cddlc#437).
-            if depth > MAX_FIXTURE_DEPTH && !matches!(module.get(n), Some(TypeDef::Alias(_))) {
+            // Nor does a type that doesn't hold itself (dgtlrift/cddlc#441).
+            if depth > MAX_FIXTURE_DEPTH
+                && !matches!(module.get(n), Some(TypeDef::Alias(_)))
+                && cddlc_codegen::reaches_itself(n, module)
+            {
                 // The nesting stops here, with a value that decodes back to
                 // itself (dgtlrift/cddlc#226).
                 return go_minimal(ty, &Occurrence::Required, module, &mut Vec::new())

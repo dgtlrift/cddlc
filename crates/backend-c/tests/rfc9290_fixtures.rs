@@ -51,3 +51,23 @@ fn a_json_boolean_decodes_as_the_bool_alternative() {
         "{s}"
     );
 }
+
+/// A plain alias of a choice is tested as the choice is, and a record's
+/// member of a choice holds a value whose literal members hold their literal
+/// (RFC 9171's `eid = $eid .within eid-structure`, dgtlrift/cddlc#441).
+#[test]
+fn a_choice_alias_and_a_choice_member_hold_their_literals() {
+    let t = generated(
+        "eid = $eid\n$eid /= [uri-code: 1, ssp: tstr]\n$eid /= [uri-code: 2, ssp: uint]\nblock = [destination: eid, n: uint]\n",
+        Format::Cbor,
+        "test",
+    );
+    assert!(
+        t.contains("eid_2_t original = { .tag = EID_VARIANT0 };"),
+        "{t}"
+    );
+    assert!(
+        t.contains("original.destination.value.Variant0.uri_code = 1U;"),
+        "{t}"
+    );
+}
