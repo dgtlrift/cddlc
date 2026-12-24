@@ -105,16 +105,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
         ],
     ),
     (
-        "rfc9290",
-        439,
-        &[
-            "rust cbor",
-            "rust json",
-            "c cbor",
-            "c json",
-        ],
-    ),
-    (
         "rfc9171",
         440,
         &[
@@ -133,24 +123,11 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "dart json",
         ],
     ),
-    (
-        "rfc9173",
-        441,
-        &[
-            "c cbor",
-            "go cbor",
-            "go json",
-        ],
-    ),
+    ("rfc9173", 441, &["c cbor", "go cbor", "go json"]),
     (
         "rfc8927",
         442,
-        &[
-            "c cbor",
-            "c json",
-            "nodejs cbor",
-            "nodejs json",
-        ],
+        &["c cbor", "c json", "nodejs cbor", "nodejs json"],
     ),
     (
         "webdriver-bidi",

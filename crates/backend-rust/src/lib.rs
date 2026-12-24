@@ -4044,11 +4044,7 @@ fn emit_enum_roundtrip(
         ));
         // A map variant with the same members as an earlier one decodes as
         // that one, to the same encoding (dgtlrift/cddlc#192).
-        if e.variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module))
-        {
+        if cddlc_codegen::decodes_as_earlier(e, v, module) {
             w.line("assert_eq!(minicbor::to_vec(&decoded).expect(\"encode\"), buf);");
         } else {
             w.line("assert_eq!(original, decoded);");
@@ -5900,11 +5896,7 @@ fn emit_enum_roundtrip_json(w: &mut IndentWriter, e: &EnumDef, module: &IrModule
         // apart from it on the wire (WebDriver BiDi's `PrintResult` and
         // `CaptureScreenshotResult`, both `{ data: text }`): it decodes as the
         // earlier one, to the same encoding (dgtlrift/cddlc#157).
-        let ambiguous = e
-            .variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module));
+        let ambiguous = cddlc_codegen::decodes_as_earlier(e, v, module);
         if ambiguous {
             w.line("assert_eq!(decoded.encode(), buf);");
         } else {

@@ -3396,6 +3396,11 @@ fn emit_c_struct_test(
                 ));
             } else if let Some(n) = bstr_size_constraint_for(n, module) {
                 w.line(&format!("static const uint8_t _{fname}_data[{n}] = {{0}};"));
+            } else if let Some(t) = tstr_regexp_sample_for(n, module) {
+                w.line(&format!(
+                    "static const char _{fname}_data[] = {};",
+                    q_lit(&t)
+                ));
             }
         }
         match effective_primitive(&f.ty) {
@@ -3469,6 +3474,11 @@ fn emit_c_struct_test(
             {
                 w.line(&format!("original.{fname}.value.ptr = _{base}_data;"));
                 w.line(&format!("original.{fname}.value.len = {n};"));
+                continue;
+            }
+            if let Some(t) = tstr_regexp_sample_for(n, module) {
+                w.line(&format!("original.{fname}.value.ptr = _{base}_data;"));
+                w.line(&format!("original.{fname}.value.len = {};", t.len()));
                 continue;
             }
             // A member of an alias pinned to a literal holds it.
@@ -3999,6 +4009,17 @@ fn tstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize>
                 Constraint::SizeRange { min: Some(n), .. } => Some(*n),
                 _ => None,
             })
+        }
+        _ => None,
+    }
+}
+
+/// Text a member of `type_name` takes, when that's a `tstr .regexp` alias
+/// (RFC 9290's `tag38-ltag`, dgtlrift/cddlc#439): empty text wouldn't match.
+fn tstr_regexp_sample_for(type_name: &str, module: &IrModule) -> Option<String> {
+    match module.types.get(type_name)? {
+        TypeDef::Alias(a) if matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)) => {
+            cddlc_codegen::regexp_text_sample(&a.constraints)
         }
         _ => None,
     }
@@ -5460,6 +5481,23 @@ fn emit_json_enum_impl(
                 "if (cJSON_IsNull(j)) {{ out->tag = {vconst}; return true; }}"
             ));
         }
+    }
+    // A boolean is the first `bool` alternative's (RFC 9290's
+    // `tag38-direction`, dgtlrift/cddlc#439).
+    if let Some(v) = e
+        .variants
+        .iter()
+        .find(|v| matches!(&v.ty, TypeRef::Primitive(Primitive::Bool)))
+    {
+        let vconst = format!(
+            "{}_{}",
+            to_screaming_snake(&e.name),
+            to_screaming_snake(&v.name)
+        );
+        let vsnake = to_snake_case(&v.name);
+        w.line(&format!(
+            "if (cJSON_IsBool(j)) {{ out->tag = {vconst}; out->value.{vsnake} = cJSON_IsTrue(j); return true; }}"
+        ));
     }
     w.line("if (cJSON_IsString(j)) {");
     w.indent();
