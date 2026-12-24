@@ -668,9 +668,23 @@ fn has_checks(constraints: &[Constraint]) -> bool {
         .any(|c| py_constraint_check(c, "v").is_some())
 }
 
-fn emit_constraint_checks(w: &mut IndentWriter, constraints: &[Constraint], expr: &str, at: &str) {
+/// Checks `constraints` on `expr`, a value of `ty`. A named type is an
+/// alias's class, whose `value` they constrain (`? maxNodeCount: (js-uint
+/// .ge 1)`, dgtlrift/cddlc#443).
+fn emit_constraint_checks(
+    w: &mut IndentWriter,
+    constraints: &[Constraint],
+    ty: &TypeRef,
+    expr: &str,
+    at: &str,
+) {
+    let checked = if matches!(ty, TypeRef::Named(_)) {
+        format!("{expr}.value")
+    } else {
+        expr.to_string()
+    };
     for c in constraints {
-        if let Some(check) = py_constraint_check(c, expr) {
+        if let Some(check) = py_constraint_check(c, &checked) {
             let desc = py_constraint_description(c);
             w.line(&format!("if not ({check}):"));
             w.indent();
@@ -879,7 +893,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
                 if has_checks(&f.constraints) {
                     w.line(&format!("if {local} is not None:"));
                     w.indent();
-                    emit_constraint_checks(w, &f.constraints, &local, &at);
+                    emit_constraint_checks(w, &f.constraints, &f.ty, &local, &at);
                     w.dedent();
                 }
             }
@@ -901,7 +915,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
                 w.dedent();
                 let conv = py_from_raw(&f.ty, &format!("raw[{key}]"), &at, opts);
                 w.line(&format!("{local} = {conv}"));
-                emit_constraint_checks(w, &f.constraints, &local, &at);
+                emit_constraint_checks(w, &f.constraints, &f.ty, &local, &at);
             }
         }
         args.push(format!("{fname}={local}"));
@@ -1185,7 +1199,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
         };
         if f.occurrence.is_required() {
             w.line(&format!("{local} = {conv}"));
-            emit_constraint_checks(w, &f.constraints, &local, &at);
+            emit_constraint_checks(w, &f.constraints, &f.ty, &local, &at);
         } else if py_optional_nil(&f.ty, &f.occurrence) {
             w.line(&format!("{local} = {present} and {conv} is None"));
         } else {
@@ -1193,7 +1207,7 @@ fn emit_record_raw(w: &mut IndentWriter, s: &StructDef, class_name: &str, opts: 
             if has_checks(&f.constraints) {
                 w.line(&format!("if {local} is not None:"));
                 w.indent();
-                emit_constraint_checks(w, &f.constraints, &local, &at);
+                emit_constraint_checks(w, &f.constraints, &f.ty, &local, &at);
                 w.dedent();
             }
         }
@@ -1332,7 +1346,7 @@ fn emit_record_raw_repeated(
             if has_checks(&f.constraints) {
                 w.line(&format!("for _j, item in enumerate({local}):"));
                 w.indent();
-                emit_constraint_checks(w, &f.constraints, "item", &at);
+                emit_constraint_checks(w, &f.constraints, &f.ty, "item", &at);
                 w.dedent();
             }
         } else {
@@ -1346,7 +1360,7 @@ fn emit_record_raw_repeated(
                 "{local} = {}",
                 py_from_raw(&f.ty, &format!("raw[{index}]"), &at, opts)
             ));
-            emit_constraint_checks(w, &f.constraints, &local, &at);
+            emit_constraint_checks(w, &f.constraints, &f.ty, &local, &at);
         }
         args.push(format!("{fname}={local}"));
     }
@@ -1421,7 +1435,7 @@ fn emit_record_raw_matched(
         w.indent();
         let at = py_index_at("at", "i");
         w.line(&format!("v = {}", py_from_raw(&f.ty, "item", &at, opts)));
-        emit_constraint_checks(w, &f.constraints, "v", &at);
+        emit_constraint_checks(w, &f.constraints, &f.ty, "v", &at);
         w.dedent();
     }
     w.dedent();
@@ -1471,13 +1485,13 @@ fn emit_record_raw_matched(
             w.line(&format!("for _ in range(counts[{k}]):"));
             w.indent();
             w.line(&format!("v = {conv}"));
-            emit_constraint_checks(w, &f.constraints, "v", &at);
+            emit_constraint_checks(w, &f.constraints, &f.ty, "v", &at);
             w.line(&format!("{local}.append(v)"));
             w.line("i += 1");
             w.dedent();
         } else if f.occurrence.is_required() {
             w.line(&format!("{local} = {conv}"));
-            emit_constraint_checks(w, &f.constraints, &local, &at);
+            emit_constraint_checks(w, &f.constraints, &f.ty, &local, &at);
             w.line("i += 1");
         } else {
             let nil = py_optional_nil(&f.ty, &f.occurrence);
@@ -1488,7 +1502,7 @@ fn emit_record_raw_matched(
                 w.line(&format!("{local} = {conv} is None"));
             } else {
                 w.line(&format!("{local} = {conv}"));
-                emit_constraint_checks(w, &f.constraints, &local, &at);
+                emit_constraint_checks(w, &f.constraints, &f.ty, &local, &at);
             }
             w.line("i += 1");
             w.dedent();
@@ -2044,7 +2058,7 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
         w.indent();
         // Made directly: the value is the root. Decoding checks first, with
         // the item's path.
-        emit_constraint_checks(w, &a.constraints, "self.value", "\"$\"");
+        emit_constraint_checks(w, &a.constraints, &a.ty, "self.value", "\"$\"");
         w.dedent();
         w.blank();
     }
@@ -2065,7 +2079,7 @@ fn emit_alias(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
         "value = {}",
         py_from_raw(&a.ty, "raw", "at", opts)
     ));
-    emit_constraint_checks(w, &a.constraints, "value", "at");
+    emit_constraint_checks(w, &a.constraints, &a.ty, "value", "at");
     w.line("return cls(value=value)");
     w.dedent();
     w.blank();
@@ -3260,6 +3274,24 @@ fn py_value(
             );
         }
         _ => {}
+    }
+    // A member of an alias with its own constraints (`? maxNodeCount:
+    // (js-uint .ge 1)`) holds the alias's class, its value meeting both the
+    // member's and the alias's constraints (dgtlrift/cddlc#443).
+    if let (TypeRef::Named(n), false) = (ty, constraints.is_empty()) {
+        if let Some(TypeDef::Alias(a)) = module.get(n) {
+            let both: Vec<Constraint> = constraints.iter().chain(&a.constraints).cloned().collect();
+            let inner = py_value(
+                &a.ty,
+                &Occurrence::Required,
+                &both,
+                module,
+                opts,
+                explicit,
+                depth + 1,
+            );
+            return format!("{}(value={inner})", to_pascal_case(n));
+        }
     }
     if let Some(lit) = constraints.iter().find_map(|c| match c {
         Constraint::Eq(v) => Some(py_literal(v)),

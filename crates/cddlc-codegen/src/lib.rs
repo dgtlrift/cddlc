@@ -40,7 +40,7 @@ pub use emit::{
     cpp_ident, cpp_reserved_renames, csharp_reserved_renames, csharp_variant_name,
     dart_reserved_renames, dcbor_key_order, decodes_as_earlier, default_is_encodable,
     emit_doc_lines, enum_variant_text, field_key_json, float_cmp, has_int_keys, inline_decl_order,
-    is_indirect, key_is_integer, key_may_be_integer, literal_to_c, literal_to_rust,
+    is_indirect, is_map_valued, key_is_integer, key_may_be_integer, literal_to_c, literal_to_rust,
     map_with_non_text_rest, map_with_several_rests, module_uses_any, module_uses_bits,
     primitive_to_c, primitive_to_rust, python_field_ident, reaches_itself, record_backtracks,
     record_member_bounds, record_optionals_before, record_repeated, rename_types, repeat_bounds,

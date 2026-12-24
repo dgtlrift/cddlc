@@ -3228,7 +3228,12 @@ fn emit_tests(cx: &Cx) -> String {
                     // decodes as that one, to the same encoding
                     // (dgtlrift/cddlc#192).
                     let ambiguous = cddlc_codegen::decodes_as_earlier(e, v, cx.module);
-                    let check = if ambiguous {
+                    let check = if ambiguous && cddlc_codegen::is_map_valued(&v.ty, cx.module) {
+                        // A map the earlier alternative writes in its own
+                        // member order: the decoded value keeps its encoding
+                        // (dgtlrift/cddlc#443).
+                        format!("{class} once = {class}.decode(original.encode()); assertArrayEquals(once.encode(), {class}.decode(once.encode()).encode());")
+                    } else if ambiguous {
                         format!("assertArrayEquals(original.encode(), {class}.decode(original.encode()).encode());")
                     } else {
                         format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);")
@@ -3648,7 +3653,7 @@ fn java_table_value(cx: &Cx, m: &MapDef, explicit: bool, depth: usize) -> String
         explicit,
         depth + 1,
     );
-    let val = java_value(
+    let mut val = java_value(
         cx,
         &m.val_ty,
         &Occurrence::Required,
@@ -3656,6 +3661,12 @@ fn java_table_value(cx: &Cx, m: &MapDef, explicit: bool, depth: usize) -> String
         explicit,
         depth + 1,
     );
+    // An entry's value can't be null (an `any`'s default), as `Map.of`
+    // refuses it (webdriver-bidi's `EmptyParams = { Extensible }`,
+    // dgtlrift/cddlc#443).
+    if val == "null" {
+        val = java_value(cx, &m.val_ty, &Occurrence::Required, &[], true, depth + 1);
+    }
     format!("new {}(Map.of({key}, {val}))", java_type_name(&m.name))
 }
 

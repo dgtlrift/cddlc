@@ -4534,7 +4534,25 @@ fn go_minimal(
                         .fields
                         .iter()
                         .filter_map(|f| {
-                            let v = go_minimal(&f.ty, &f.occurrence, module, seen)?;
+                            // A required member with a literal, range or
+                            // `.regexp` holds a value it allows, which
+                            // doesn't nest (webdriver-bidi's `type: "node"`,
+                            // dgtlrift/cddlc#443).
+                            let constrained = matches!(f.ty, TypeRef::Primitive(_))
+                                && !f.constraints.is_empty()
+                                && matches!(f.occurrence, Occurrence::Required);
+                            let v = if constrained {
+                                go_value(
+                                    &f.ty,
+                                    &f.occurrence,
+                                    &f.constraints,
+                                    module,
+                                    false,
+                                    MAX_FIXTURE_DEPTH,
+                                )
+                            } else {
+                                go_minimal(&f.ty, &f.occurrence, module, seen)?
+                            };
                             // A required pointer member points at it (dgtlrift/cddlc#221).
                             let v = if is_ptr(&s.name, &f.name) {
                                 format!("ptr({v})")

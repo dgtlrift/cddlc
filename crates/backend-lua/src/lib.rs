@@ -2393,7 +2393,14 @@ fn enum_specs(cx: &Cx, e: &EnumDef) -> Vec<(String, Vec<String>)> {
         // that one, to the same encoding (dgtlrift/cddlc#192).
         if cddlc_codegen::decodes_as_earlier(e, v, cx.module) {
             if let Some(last) = body.last_mut() {
-                *last = format!("assert.equal(M.{t}.encode(original), M.{t}.encode(M.{t}.decode(M.{t}.encode(original))))");
+                *last = if cddlc_codegen::is_map_valued(&v.ty, cx.module) {
+                    // A map the earlier alternative writes in its own member
+                    // order: the decoded value keeps its encoding
+                    // (dgtlrift/cddlc#443).
+                    format!("local once = M.{t}.decode(M.{t}.encode(original)); assert.equal(M.{t}.encode(once), M.{t}.encode(M.{t}.decode(M.{t}.encode(once))))")
+                } else {
+                    format!("assert.equal(M.{t}.encode(original), M.{t}.encode(M.{t}.decode(M.{t}.encode(original))))")
+                };
             }
         }
         body.push(format!(

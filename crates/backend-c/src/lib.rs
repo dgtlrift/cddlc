@@ -1346,6 +1346,7 @@ fn emit_c_fill_target(
     ty: &TypeRef,
     module: &IrModule,
     depth: usize,
+    json: bool,
 ) {
     let Some(n) = named_of(ty).map(|n| resolve_named(n, module)) else {
         return;
@@ -1359,6 +1360,12 @@ fn emit_c_fill_target(
                     to_screaming_snake(&v.name)
                 );
                 w.line(&format!("{var}.tag = {vconst};"));
+            } else if !json {
+                // Every variant a named type: the first, with its literals
+                // (webdriver-bidi's `script.LocalValue` is a `ChannelValue`,
+                // `type: "channel"`, dgtlrift/cddlc#443). CBOR's text only:
+                // JSON's is a `char[]`.
+                emit_c_fill_value(w, var, ty, module, depth);
             }
         }
         Some(TypeDef::Struct(s)) if depth < 4 => {
@@ -1372,7 +1379,7 @@ fn emit_c_fill_target(
                     to_snake_case(&f.name)
                 );
                 w.line(&format!("static {} {target};", ptr_type(&f.ty, module)));
-                emit_c_fill_target(w, &target, &f.ty, module, depth + 1);
+                emit_c_fill_target(w, &target, &f.ty, module, depth + 1, json);
                 w.line(&format!("{var}.{} = &{target};", to_snake_case(&f.name)));
             }
         }
@@ -3494,7 +3501,7 @@ fn emit_c_struct_test(
                 "static {} _{fname}_target;",
                 ptr_type(&f.ty, module)
             ));
-            emit_c_fill_target(w, &format!("_{fname}_target"), &f.ty, module, 0);
+            emit_c_fill_target(w, &format!("_{fname}_target"), &f.ty, module, 0, false);
             w.line(&format!("original.{fname} = &_{fname}_target;"));
             continue;
         }
@@ -3969,7 +3976,7 @@ fn emit_c_enum_test(
         // (dgtlrift/cddlc#156).
         if indirect(&e.name, &v.ty, module) {
             w.line(&format!("static {} _target;", ptr_type(&v.ty, module)));
-            emit_c_fill_target(w, "_target", &v.ty, module, 0);
+            emit_c_fill_target(w, "_target", &v.ty, module, 0, false);
             w.line(&format!(
                 "original.value.{} = &_target;",
                 to_snake_case(&v.name)
@@ -6147,7 +6154,7 @@ fn emit_json_type_test(
                     "static {} _{fname}_target;",
                     ptr_type(&f.ty, module)
                 ));
-                emit_c_fill_target(w, &format!("_{fname}_target"), &f.ty, module, 0);
+                emit_c_fill_target(w, &format!("_{fname}_target"), &f.ty, module, 0, true);
                 w.line(&format!("original.{fname} = &_{fname}_target;"));
             }
             // A repeated member gets as many (zeroed) items as it needs
@@ -6181,7 +6188,7 @@ fn emit_json_type_test(
                 .filter(|v| indirect(&e.name, &v.ty, module))
             {
                 w.line(&format!("static {} _target;", ptr_type(&v.ty, module)));
-                emit_c_fill_target(w, "_target", &v.ty, module, 0);
+                emit_c_fill_target(w, "_target", &v.ty, module, 0, true);
                 w.line(&format!(
                     "original.value.{} = &_target;",
                     to_snake_case(&v.name)
