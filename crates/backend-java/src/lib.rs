@@ -58,6 +58,10 @@ impl Backend for JavaBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Java", true)?;
         cddlc_codegen::check_several_rests(module, "Java (JSON)", !opts.is_json())?;
         let name = module.name.as_str();

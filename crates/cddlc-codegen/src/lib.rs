@@ -44,7 +44,8 @@ pub use emit::{
     module_uses_bits, primitive_to_c, primitive_to_rust, python_field_ident, record_backtracks,
     record_member_bounds, record_optionals_before, record_repeated, rename_types, repeat_bounds,
     reserved_renames, rest_keys_are_text, rust_field_ident, rust_reserved_renames, same_map_shape,
-    to_pascal_case, to_screaming_snake, to_snake_case, with_source_docs, DocStyle, IndentWriter,
+    to_pascal_case, to_screaming_snake, to_snake_case, unclash_type_names, with_source_docs,
+    DocStyle, IndentWriter,
 };
 pub use regexp::{constrained_sample, regexp_sample, regexp_text_sample, SampleValue};
 pub use strings::{java_comment_safe, string_literal, StringSyntax};

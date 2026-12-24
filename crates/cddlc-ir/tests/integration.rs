@@ -177,6 +177,25 @@ fn parenthesized_literals_with_a_default_are_an_enum() {
     assert_eq!(names, ["X", "Y"]);
 }
 
+/// A `.default` on one of a choice's literals (RFC 8727's `"site-uri" /
+/// "ext-value" .default "ipv6-addr"`) leaves them literals: an enum, not a
+/// choice of `tstr`s that lost them (dgtlrift/cddlc#437).
+#[test]
+fn a_default_on_a_literal_keeps_the_choice_an_enum() {
+    let m = compile("r = { a: \"x\" / \"y\" .default \"y\" }");
+    let Some(TypeDef::Struct(r)) = m.get("r") else {
+        panic!("{:?}", m.get("r"))
+    };
+    let TypeRef::Named(n) = &r.fields[0].ty else {
+        panic!("{:?}", r.fields[0].ty)
+    };
+    let Some(TypeDef::Enum(e)) = m.get(n) else {
+        panic!("{:?}", m.get(n))
+    };
+    let names: Vec<_> = e.variants.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["X", "Y"]);
+}
+
 #[test]
 fn test_uint_range() {
     let m = compile("port = uint .ge 1 .le 65535");

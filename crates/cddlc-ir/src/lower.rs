@@ -2721,9 +2721,13 @@ impl<'m> LowerCtx<'m> {
             self.output.insert(name.clone(), def);
             return Ok((TypeRef::Named(name), vec![]));
         }
+        // A `.default` on an alternative (RFC 8727's `"site-uri" / "ext-value"
+        // .default "ipv6-addr"`, which binds to the last) leaves it a literal:
+        // the default isn't kept, as it wasn't when the choice lowered as
+        // `tstr`s, which lost the literals too (dgtlrift/cddlc#437).
         let all_literals = ty.choices.len() > 1
             && ty.choices.iter().all(|c| {
-                c.node.ops.is_empty()
+                c.node.ops.iter().all(is_default_op)
                     && matches!(
                         c.node.base.node,
                         Type2::Value(Value::Text(_) | Value::Uint(_) | Value::Int(_))

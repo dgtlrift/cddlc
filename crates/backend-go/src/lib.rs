@@ -39,6 +39,10 @@ impl Backend for GoBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Go", true)?;
         cddlc_codegen::check_several_rests(module, "Go (JSON)", !opts.is_json())?;
         // Members and variants held through a pointer (dgtlrift/cddlc#221).

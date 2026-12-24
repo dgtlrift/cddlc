@@ -945,6 +945,33 @@ pub fn rename_types(
     out
 }
 
+/// The module with each type whose name would be another's in a language,
+/// whatever its case, renamed `<name>-2` (`-3`, ...): RFC 8727's `iodef-Name`
+/// and `iodef-name` are both `IodefName`, and `iodef-format-id` and
+/// `iodef-formatid` are `IodefFormatId` and `IodefFormatid`, one file on a
+/// file system that ignores case; RFC 9581 has `Etime` and `etime`
+/// (dgtlrift/cddlc#437). The first keeps its name. Every backend that makes
+/// identifiers of rule names generates from this, so they all agree on the
+/// names; JSON Schema, whose `$defs` keys are the rule names as written,
+/// doesn't.
+pub fn unclash_type_names(module: &cddlc_ir::IrModule) -> cddlc_ir::IrModule {
+    let key = |n: &str| to_pascal_case(n).to_lowercase();
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut renames = std::collections::HashMap::new();
+    for name in module.types.keys() {
+        if taken.insert(key(name)) {
+            continue;
+        }
+        let new = (2..)
+            .map(|i| smol_str::SmolStr::from(format!("{name}-{i}")))
+            .find(|n| !module.types.contains_key(n) && !taken.contains(&key(n)))
+            .expect("a free name");
+        taken.insert(key(&new));
+        renames.insert(name.clone(), new);
+    }
+    rename_types(module, &renames)
+}
+
 /// The C library's and the runtime's `<name>_t` types, which a rule's type
 /// can't be named after: POSIX (`<sys/types.h>`, `<time.h>`, `<signal.h>`,
 /// `<pthread.h>`), ISO C (`<stddef.h>`, `<stdint.h>`, `<stdio.h>`, `<wchar.h>`)

@@ -74,6 +74,10 @@ pub fn generate(
     langs: &InteropLangs,
     opts: &CodegenOptions,
 ) -> Vec<GeneratedFile> {
+    // A type whose name would be another's, whatever its case, is
+    // `<name>-2` (dgtlrift/cddlc#437).
+    let unclashed = cddlc_codegen::unclash_type_names(module);
+    let module = &unclashed;
     let name = module.name.as_str();
     let dir = format!("{name}-interop");
     let vectors = collect_vectors(module, opts);

@@ -36,6 +36,10 @@ impl Backend for ZodBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         let json_opts = CodegenOptions {
             format: cddlc_codegen::Format::Json,
             ..opts.clone()

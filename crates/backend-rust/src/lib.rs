@@ -423,6 +423,10 @@ impl Backend for RustBackend {
         module: &IrModule,
         opts: &CodegenOptions,
     ) -> Result<CodegenOutput, CodegenError> {
+        // A type whose name would be another's, whatever its case, is
+        // `<name>-2` (dgtlrift/cddlc#437).
+        let unclashed = cddlc_codegen::unclash_type_names(module);
+        let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Rust", true)?;
         // In CBOR (dgtlrift/cddlc#136); JSON's text keys would all go to the
         // first member.
@@ -3173,6 +3177,13 @@ fn newtype_ord(ty: &TypeRef) -> &'static str {
 fn alias_default(a: &AliasDef, opts: &CodegenOptions) -> Option<String> {
     if let Some(v) = float_value(&a.ty, &a.constraints, 0.0) {
         return Some(v);
+    }
+    // Text its `.regexp` matches, as decoding checks it (RFC 8727's
+    // `IDtype`, dgtlrift/cddlc#437): `""` doesn't match most.
+    if a.ty == TypeRef::Primitive(Primitive::Tstr) {
+        if let Some(t) = cddlc_codegen::regexp_text_sample(&a.constraints) {
+            return Some(literal_value_expr(&LiteralValue::Text(t), opts.no_std));
+        }
     }
     a.constraints.iter().find_map(|c| match c {
         Constraint::SizeExact(n) | Constraint::SizeRange { min: Some(n), .. } => {
