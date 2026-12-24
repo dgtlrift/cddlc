@@ -2082,6 +2082,27 @@ fn emit_array(w: &mut IndentWriter, cx: &Cx, a: &ArrayDef) {
 
 // ── Table ─────────────────────────────────────────────────────────────────────
 
+/// A table key that's a choice of plain integers and text (RFC 9597's
+/// `Claim-Label = int / text`): whether it takes an integer, and text. Such
+/// a table is keyed by the plain value, which Lua compares by value, not by
+/// a choice table, which it compares by identity.
+fn scalar_choice_key(ty: &TypeRef, module: &IrModule) -> Option<(bool, bool)> {
+    let TypeRef::Named(n) = ty else { return None };
+    let Some(TypeDef::Enum(e)) = module.get(n) else {
+        return None;
+    };
+    let (mut int, mut text) = (false, false);
+    for v in &e.variants {
+        match &v.ty {
+            _ if !v.constraints.is_empty() => return None,
+            TypeRef::Primitive(Primitive::Uint | Primitive::Int) => int = true,
+            TypeRef::Primitive(Primitive::Tstr) => text = true,
+            _ => return None,
+        }
+    }
+    (int || text).then_some((int, text))
+}
+
 /// A table (`{ * tstr => uint }`): a Lua table from key to value, written in
 /// key order (dgtlrift/cddlc#82). Its keys are text, as the runtime's map
 /// items have text keys.
@@ -2104,9 +2125,31 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     w.line("--- Checks every entry's types; raises an error if one doesn't fit.");
     w.line(&format!("function M.{t}.validate(v)"));
     w.line(&format!("  R.want_table(v, {})", lua_str(&t)));
+    let scalar = scalar_choice_key(&m.key_ty, cx.module);
+    let want_key = match scalar {
+        Some((int, text)) => {
+            let mut ok = Vec::new();
+            if int {
+                ok.push("math.type(k) == \"integer\"");
+            }
+            if text {
+                ok.push("type(k) == \"string\"");
+            }
+            format!(
+                "if not ({}) then R.fail({}, \"expected {}\") end",
+                ok.join(" or "),
+                lua_str(&format!("{t} key")),
+                match (int, text) {
+                    (true, true) => "an integer or text",
+                    (true, false) => "an integer",
+                    _ => "text",
+                }
+            )
+        }
+        None => want(&m.key_ty, "k", &format!("{t} key")),
+    };
     w.line(&format!(
-        "  for k, x in pairs(v) do {}; {} end",
-        want(&m.key_ty, "k", &format!("{t} key")),
+        "  for k, x in pairs(v) do {want_key}; {} end",
         want(&m.val_ty, "x", &format!("{t} value"))
     ));
     w.line("end");
@@ -2119,15 +2162,25 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     w.line(&format!("M.{t}.validate(v)"));
     w.line("local keys = {}");
     w.line("for k in pairs(v) do keys[#keys + 1] = k end");
-    w.line("table.sort(keys)");
+    // Integer keys before text ones, as CBOR's key order has them; Lua
+    // can't compare the two.
+    w.line(match scalar {
+        Some((true, true)) => "table.sort(keys, function(a, b) if type(a) ~= type(b) then return type(a) == \"number\" end return a < b end)",
+        _ => "table.sort(keys)",
+    });
     w.line("local entries = {}");
     // A key is text or an item: an integer key is an integer item, or its
     // decimal text in JSON (RFC 8727).
-    let int_key = cddlc_codegen::key_is_integer(&m.key_ty, cx.module);
-    let key = match int_key {
-        true if cx.json() => "string.format(\"%d\", k)".to_string(),
-        true => "R.int(k)".to_string(),
-        false => "k".to_string(),
+    let int_key =
+        cddlc_codegen::key_is_integer(&m.key_ty, cx.module) || matches!(scalar, Some((true, _)));
+    let key = match (int_key, scalar) {
+        (true, Some((_, true))) if cx.json() => {
+            "(math.type(k) == \"integer\" and string.format(\"%d\", k) or k)".to_string()
+        }
+        (true, Some((_, true))) => "(math.type(k) == \"integer\" and R.int(k) or k)".to_string(),
+        (true, _) if cx.json() => "string.format(\"%d\", k)".to_string(),
+        (true, _) => "R.int(k)".to_string(),
+        (false, _) => "k".to_string(),
     };
     w.line(&format!(
         "for i, k in ipairs(keys) do entries[i] = {{ {key}, {} }} end",
@@ -2157,7 +2210,7 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
         "for k, x in pairs(R.as_map({raw}, {})) do v[{}] = {} end",
         lua_str(&t),
         if int_key {
-            "math.tointeger(tonumber(k)) or k"
+            "(k:match(\"^-?%d+$\") and math.tointeger(tonumber(k))) or k"
         } else {
             "k"
         },
@@ -2436,14 +2489,19 @@ fn lua_table_value(cx: &Cx, m: &MapDef, explicit: bool, depth: usize) -> String 
     if depth >= MAX_FIXTURE_DEPTH {
         return format!("M.{}.new({{}})", lua_type_name(&m.name));
     }
-    let key = lua_value(
-        cx,
-        &m.key_ty,
-        &Occurrence::Required,
-        &[],
-        explicit,
-        depth + 1,
-    );
+    let key = match scalar_choice_key(&m.key_ty, cx.module) {
+        // Keyed by the plain value (`scalar_choice_key`).
+        Some((true, _)) => "1".to_owned(),
+        Some(_) => "\"a\"".to_owned(),
+        None => lua_value(
+            cx,
+            &m.key_ty,
+            &Occurrence::Required,
+            &[],
+            explicit,
+            depth + 1,
+        ),
+    };
     let val = lua_value(
         cx,
         &m.val_ty,

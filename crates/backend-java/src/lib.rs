@@ -2939,8 +2939,9 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     let key = java_type(&m.key_ty, true, None);
     let val = java_type(&m.val_ty, true, None);
     // A JSON object's keys are text: an integer key is written in decimal
-    // and read back as an integer (RFC 8727).
-    let int_key = cx.opts.is_json() && cddlc_codegen::key_is_integer(&m.key_ty, cx.module);
+    // and integer text read back as an integer (RFC 8727; RFC 9597's
+    // `int / text`, whose other text stays text).
+    let int_key = cx.opts.is_json() && cddlc_codegen::key_may_be_integer(&m.key_ty, cx.module);
     emit_javadoc(w, m.doc.as_deref(), &format!("The {} table.", m.name));
     if m.deprecated {
         w.line("@Deprecated");
