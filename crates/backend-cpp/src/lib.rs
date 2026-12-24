@@ -1700,21 +1700,21 @@ private:
 /// A test value of `name`: its default, with each required boxed member
 /// holding a default value, which an empty `Box` doesn't encode as
 /// (dgtlrift/cddlc#156).
-fn cpp_filled(name: &str, module: &IrModule) -> String {
-    cpp_filled_at(name, module, 0, false)
+fn cpp_filled(name: &str, module: &IrModule, heap: bool) -> String {
+    cpp_filled_at(name, module, 0, false, heap)
 }
 
 /// [`cpp_filled`] for JSON, where an enum holds an `nlohmann::json` and its
 /// default is fine.
 fn cpp_filled_json(name: &str, module: &IrModule) -> String {
-    cpp_filled_at(name, module, 0, true)
+    cpp_filled_at(name, module, 0, true, true)
 }
 
 /// [`cpp_filled`] at `depth` levels in. An enum takes a variant with no
 /// payload, if it has one, as its default may be a variant whose `Box` is
 /// empty (`link = next / null` is `Link::make_Null()`; dgtlrift/cddlc#224);
 /// a struct fills its required boxed members the same way, to a few levels.
-fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool) -> String {
+fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: bool) -> String {
     let t = to_pascal_case(name);
     match module.get(name) {
         Some(TypeDef::Enum(e)) if !json => {
@@ -1741,7 +1741,7 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool) -> Str
                     TypeRef::Named(n) => Some((v, n)),
                     _ => None,
                 }) {
-                    let inner = cpp_filled_at(n, module, depth + 1, json);
+                    let inner = cpp_filled_at(n, module, depth + 1, json, heap);
                     let arg = if is_boxed(&e.name, &v.name) {
                         format!("Box<{}>({inner})", to_pascal_case(n))
                     } else {
@@ -1758,7 +1758,7 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool) -> Str
     let Some(TypeDef::Struct(s)) = module.get(name) else {
         return format!("{t}{{}}");
     };
-    let sets: Vec<String> = s
+    let mut sets: Vec<String> = s
         .fields
         .iter()
         .filter(|f| f.occurrence.is_required() && is_boxed(&s.name, &f.name))
@@ -1774,15 +1774,54 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool) -> Str
             Some(format!(
                 "v.{} = {};",
                 cddlc_codegen::cpp_ident(&f.name),
-                cpp_filled_at(n, module, depth + 1, json)
+                cpp_filled_at(n, module, depth + 1, json, heap)
             ))
         })
         .collect();
+    // A repeated member has the fewest items it needs, and a required record
+    // member that needs items is filled the same way (RFC 8990's
+    // `divert-option` in `response-message`, dgtlrift/cddlc#438).
+    for f in &s.fields {
+        let m = cddlc_codegen::cpp_ident(&f.name);
+        if f.occurrence.is_repeated() {
+            let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+            if min > 0 {
+                sets.push(if heap {
+                    format!("v.{m}.resize({min});")
+                } else {
+                    format!("v.{m}_count = {min};")
+                });
+            }
+        } else if f.occurrence.is_required() && !is_boxed(&s.name, &f.name) {
+            if let TypeRef::Named(n) = &f.ty {
+                if matches!(module.get(n), Some(TypeDef::Struct(_))) && needs_items(n, module, 0) {
+                    sets.push(format!(
+                        "v.{m} = {};",
+                        cpp_filled_at(n, module, depth + 1, json, heap)
+                    ));
+                }
+            }
+        }
+    }
     if sets.is_empty() {
         format!("{t}{{}}")
     } else {
         format!("[] {{ {t} v{{}}; {} return v; }}()", sets.join(" "))
     }
+}
+
+/// Whether a default `name` lacks items it needs: a repeated member of it, or
+/// of a required record member, that needs some.
+fn needs_items(name: &str, module: &IrModule, depth: usize) -> bool {
+    let Some(TypeDef::Struct(s)) = module.get(name) else {
+        return false;
+    };
+    depth < 4
+        && s.fields.iter().any(|f| {
+            cddlc_codegen::repeat_bounds(&f.occurrence).0 > 0
+                || (f.occurrence.is_required()
+                    && matches!(&f.ty, TypeRef::Named(n) if needs_items(n, module, depth + 1)))
+        })
 }
 
 /// The type a JSON member's `Box` holds. An array or table is an alias in
@@ -3702,8 +3741,12 @@ fn emit_cpp_type_test(
                         // A map variant: its pinned members hold their value by
                         // default (`cpp_pinned_init`), and its required boxed
                         // members are filled (dgtlrift/cddlc#156).
+                        // A choice variant: its own filled value
+                        // (dgtlrift/cddlc#438).
                         (TypeRef::Named(n), Some(t)) => match module.get(n) {
-                            Some(TypeDef::Struct(_)) => cpp_filled(n, module),
+                            Some(TypeDef::Struct(_) | TypeDef::Enum(_)) => {
+                                cpp_filled(n, module, is_heap(_opts))
+                            }
                             _ => format!("{t}{{}}"),
                         },
                         (_, Some(t)) => format!("{t}{{}}"),
@@ -3730,8 +3773,27 @@ fn emit_cpp_type_test(
                     w.line(&format!(
                         "original.{} = {};",
                         cddlc_codegen::cpp_ident(&f.name),
-                        cpp_filled(n, module)
+                        cpp_filled(n, module, is_heap(_opts))
                     ));
+                }
+            }
+            // A required record member that needs items has them
+            // (dgtlrift/cddlc#438).
+            for f in s
+                .fields
+                .iter()
+                .filter(|f| f.occurrence.is_required() && !is_boxed(&s.name, &f.name))
+            {
+                if let TypeRef::Named(n) = &f.ty {
+                    if matches!(module.get(n), Some(TypeDef::Struct(_)))
+                        && needs_items(n, module, 0)
+                    {
+                        w.line(&format!(
+                            "original.{} = {};",
+                            cddlc_codegen::cpp_ident(&f.name),
+                            cpp_filled(n, module, is_heap(_opts))
+                        ));
+                    }
                 }
             }
             // A repeated member gets as many (default) items as it needs
@@ -3938,7 +4000,7 @@ fn emit_cpp_type_test(
                 TypeRef::Primitive(Primitive::Any) => "std::string_view(\"\\xf6\", 1)".to_owned(),
                 // A named value fills its required boxed members
                 // (dgtlrift/cddlc#156; RFC 8927's `mapping`).
-                TypeRef::Named(n) => cpp_filled(n, module),
+                TypeRef::Named(n) => cpp_filled(n, module, is_heap(_opts)),
                 _ => "{}".to_owned(),
             };
             if is_heap(_opts) {
@@ -5270,6 +5332,25 @@ fn emit_tests_json_cpp(module: &IrModule, opts: &CodegenOptions) -> String {
                             cddlc_codegen::cpp_ident(&f.name),
                             cpp_filled_json(n, module)
                         ));
+                    }
+                }
+                // A required record member that needs items has them
+                // (dgtlrift/cddlc#438).
+                for f in s
+                    .fields
+                    .iter()
+                    .filter(|f| f.occurrence.is_required() && !is_boxed(&s.name, &f.name))
+                {
+                    if let TypeRef::Named(n) = &f.ty {
+                        if matches!(module.get(n), Some(TypeDef::Struct(_)))
+                            && needs_items(n, module, 0)
+                        {
+                            w.line(&format!(
+                                "original.{} = {};",
+                                cddlc_codegen::cpp_ident(&f.name),
+                                cpp_filled_json(n, module)
+                            ));
+                        }
                     }
                 }
                 // A required member with a range, `.size` or `.regexp` holds a

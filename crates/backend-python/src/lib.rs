@@ -3340,7 +3340,9 @@ fn py_value(
             .map(|c| py_value(c, &Occurrence::Required, &[], module, opts, explicit, depth))
             .unwrap_or_else(|| "None".into()),
         TypeRef::Named(n) => {
-            if depth > MAX_FIXTURE_DEPTH {
+            // An alias doesn't nest: it's its type's value even past the
+            // limit (RFC 8990's `IPPROTO_TCP = 6`, dgtlrift/cddlc#438).
+            if depth > MAX_FIXTURE_DEPTH && !matches!(module.get(n), Some(TypeDef::Alias(_))) {
                 // An array or table is empty, not None: a required one must
                 // be there (dgtlrift/cddlc#245).
                 return match module.get(n) {

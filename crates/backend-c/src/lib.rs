@@ -1248,7 +1248,7 @@ fn emit_c_fill_value(
             && matches!(effective_primitive(&a.ty), Some(Primitive::Tstr))
         {
             if let Some(t) = cddlc_codegen::regexp_text_sample(&a.constraints) {
-                let data = format!("_{}_text", var.replace(['.', '>', '-'], "_"));
+                let data = format!("_{}_text", var.replace(['.', '>', '-', '[', ']'], "_"));
                 w.line(&format!(
                     "static const char {data}[{}] = {};",
                     t.len().max(1),
@@ -1260,7 +1260,7 @@ fn emit_c_fill_value(
             }
         }
     }
-    let data = format!("_{}_data", var.replace(['.', '>', '-'], "_"));
+    let data = format!("_{}_data", var.replace(['.', '>', '-', '[', ']'], "_"));
     if let Some(k) = tstr_size_constraint_for(n, module) {
         w.line(&format!(
             "static const char {data}[{k}] = {};",
@@ -1279,8 +1279,26 @@ fn emit_c_fill_value(
     // A record's required members pinned to a literal hold it, and its
     // choice and record members are filled the same way.
     if let (Some(TypeDef::Struct(st)), true) = (module.get(resolve_named(n, module)), depth < 4) {
-        for f in st.fields.iter().filter(|f| f.occurrence.is_required()) {
+        for f in st.fields.iter() {
+            // A repeated member that needs items has its fewest, each like
+            // the first (RFC 8990's `divert-option = [O_DIVERT,
+            // +locator-option]`, dgtlrift/cddlc#438).
             if f.occurrence.is_repeated() {
+                let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+                if min == 0 || indirect(&st.name, &f.ty, module) {
+                    continue;
+                }
+                let m = format!("{var}.{}", to_snake_case(&f.name));
+                if matches!(f.ty, TypeRef::Named(_)) {
+                    emit_c_fill_value(w, &format!("{m}[0]"), &f.ty, module, depth + 1);
+                }
+                w.line(&format!(
+                    "for (size_t i = 1; i < {min}; i++) {m}[i] = {m}[0];"
+                ));
+                w.line(&format!("{m}_count = {min};"));
+                continue;
+            }
+            if !f.occurrence.is_required() {
                 continue;
             }
             let m = format!("{var}.{}", to_snake_case(&f.name));
@@ -1350,7 +1368,7 @@ fn emit_c_fill_target(
                 }
                 let target = format!(
                     "{}_{}",
-                    var.replace(['.', '>', '-'], "_"),
+                    var.replace(['.', '>', '-', '[', ']'], "_"),
                     to_snake_case(&f.name)
                 );
                 w.line(&format!("static {} {target};", ptr_type(&f.ty, module)));
@@ -3491,6 +3509,20 @@ fn emit_c_struct_test(
         } else {
             to_snake_case(&f.name)
         };
+        // A `T / null` member of a choice or record holds a `T` (RFC 8990's
+        // `transport-proto / null`, whose alternatives are 6 and 17;
+        // dgtlrift/cddlc#438).
+        if let Some(t @ TypeRef::Named(n)) = named_or_null(&f.ty) {
+            if !indirect(&s.name, &f.ty, module)
+                && matches!(
+                    module.get(resolve_named(n, module)),
+                    Some(TypeDef::Enum(_) | TypeDef::Struct(_))
+                )
+            {
+                emit_c_fill_value(w, &format!("original.{fname}"), t, module, 0);
+                continue;
+            }
+        }
         if let TypeRef::Named(n) = &f.ty {
             if let Some(n) =
                 tstr_size_constraint_for(n, module).or_else(|| bstr_size_constraint_for(n, module))
@@ -3975,6 +4007,33 @@ fn emit_c_enum_test(
     ));
     w.dedent();
     w.line("}");
+}
+
+/// Sets each repeated member of record `var` to the fewest items it needs,
+/// and the same in its required record members, to a few levels: RFC 8990's
+/// `divert-option` in `response-message` needs a `locator-option`.
+fn emit_c_json_counts(
+    w: &mut IndentWriter,
+    var: &str,
+    s: &StructDef,
+    module: &IrModule,
+    depth: usize,
+) {
+    for f in &s.fields {
+        let m = format!("{var}.{}", to_snake_case(&f.name));
+        if f.occurrence.is_repeated() {
+            let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+            if min > 0 {
+                w.line(&format!("{m}_count = {min};"));
+            }
+        } else if f.occurrence.is_required() && depth < 4 && !indirect(&s.name, &f.ty, module) {
+            if let TypeRef::Named(n) = &f.ty {
+                if let Some(TypeDef::Struct(inner)) = module.get(resolve_named(n, module)) {
+                    emit_c_json_counts(w, &m, inner, module, depth + 1);
+                }
+            }
+        }
+    }
 }
 
 /// C's keywords, which a member can't be named.
@@ -6055,16 +6114,9 @@ fn emit_json_type_test(
                 w.line(&format!("original.{fname} = &_{fname}_target;"));
             }
             // A repeated member gets as many (zeroed) items as it needs
-            // (dgtlrift/cddlc#134).
-            for f in s.fields.iter().filter(|f| f.occurrence.is_repeated()) {
-                let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
-                if min > 0 {
-                    w.line(&format!(
-                        "original.{}_count = {min};",
-                        to_snake_case(&f.name)
-                    ));
-                }
-            }
+            // (dgtlrift/cddlc#134), a required record member's too
+            // (dgtlrift/cddlc#438).
+            emit_c_json_counts(w, "original", s, module, 0);
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
             w.line(&format!("static {ctype} decoded = {{0}};"));
@@ -6097,6 +6149,20 @@ fn emit_json_type_test(
                     "original.value.{} = &_target;",
                     to_snake_case(&v.name)
                 ));
+            }
+            // A first alternative that's a record has the items its repeated
+            // members need (RFC 8990's `response-message`, dgtlrift/cddlc#438).
+            if let Some(v) = e
+                .variants
+                .first()
+                .filter(|v| !indirect(&e.name, &v.ty, module))
+            {
+                if let TypeRef::Named(n) = &v.ty {
+                    if let Some(TypeDef::Struct(inner)) = module.get(resolve_named(n, module)) {
+                        let var = format!("original.value.{}", to_snake_case(&v.name));
+                        emit_c_json_counts(w, &var, inner, module, 0);
+                    }
+                }
             }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");

@@ -1023,6 +1023,14 @@ fn rest_test_value(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptio
 /// A required member's default when an empty or zero one doesn't decode: its
 /// literal, or text its `.regexp` takes (dgtlrift/cddlc#351).
 fn required_default(f: &FieldDef, opts: &CodegenOptions) -> Option<String> {
+    // A repeated member that needs items has its fewest, each its type's
+    // default, so a default value encodes, nested too (RFC 8990's
+    // `divert-option = [O_DIVERT, +locator-option]`, dgtlrift/cddlc#438).
+    if f.occurrence.is_repeated() {
+        let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+        return (min > 0)
+            .then(|| format!("core::iter::repeat_with(Default::default).take({min}).collect()"));
+    }
     if let Some(lit) = field_literal(f) {
         return Some(literal_value_expr(lit, opts.no_std));
     }
@@ -1069,10 +1077,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
         w.line("#[deprecated]");
     }
 
-    let has_required_literal = s
-        .fields
-        .iter()
-        .any(|f| f.occurrence.is_required() && required_default(f, opts).is_some());
+    let has_required_literal = s.fields.iter().any(|f| {
+        !matches!(f.occurrence, Occurrence::Optional) && required_default(f, opts).is_some()
+    });
     if has_required_literal {
         w.line("#[derive(Debug, Clone, PartialEq)]");
     } else {
@@ -1129,7 +1136,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
         w.indent();
         for f in &s.fields {
             let val = match required_default(f, opts) {
-                Some(v) if f.occurrence.is_required() => v,
+                Some(v) if !matches!(f.occurrence, Occurrence::Optional) => v,
                 _ => "Default::default()".into(),
             };
             w.line(&format!("{}: {val},", field_ident(&f.name)));
@@ -4749,11 +4756,20 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
 
     let mut markers = Vec::new();
     let record = s.encoding == cddlc_ir::StructEncoding::Array;
+    // A repeated member that needs items defaults to its fewest, so a default
+    // value encodes (dgtlrift/cddlc#438): then `Default` is written out.
+    let needs_items = s
+        .fields
+        .iter()
+        .any(|f| cddlc_codegen::repeat_bounds(&f.occurrence).0 > 0);
+    let default = if needs_items { "" } else { ", Default" };
     if record {
         // A record is a JSON array: see `emit_record_json_impls`.
-        w.line("#[derive(Debug, Clone, PartialEq, Default)]");
+        w.line(&format!("#[derive(Debug, Clone, PartialEq{default})]"));
     } else {
-        w.line("#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]");
+        w.line(&format!(
+            "#[derive(Debug, Clone, PartialEq{default}, Serialize, Deserialize)]"
+        ));
         // A map has only the members its schema gives it (dgtlrift/cddlc#102).
         if s.rest.is_none() {
             w.line("#[serde(deny_unknown_fields)]");
@@ -4804,6 +4820,33 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
     w.dedent();
     w.line("}");
     w.blank();
+    if needs_items {
+        w.line(&format!("impl Default for {} {{", to_pascal_case(&s.name)));
+        w.indent();
+        w.line("fn default() -> Self {");
+        w.indent();
+        w.line("Self {");
+        w.indent();
+        for f in &s.fields {
+            let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+            let val = if min > 0 {
+                format!("core::iter::repeat_with(Default::default).take({min}).collect()")
+            } else {
+                "Default::default()".to_owned()
+            };
+            w.line(&format!("{}: {val},", field_ident(&f.name)));
+        }
+        if let Some(r) = &s.rest {
+            w.line(&format!("{}: Default::default(),", field_ident(&r.name)));
+        }
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+        w.blank();
+    }
     if record {
         emit_record_json_impls(w, s, &field_types, module);
         w.blank();
@@ -5754,11 +5797,93 @@ fn emit_roundtrip_tests_json(module: &IrModule, opts: &CodegenOptions) -> String
 }
 
 /// The CBOR half of a round trip: `original` through ciborium and back.
-fn emit_cbor_roundtrip(w: &mut IndentWriter, type_name: &str) {
+/// Not for a type `name` that reaches a record matched against its items
+/// holding a byte string: that record reads its items as JSON values first,
+/// which CBOR's byte strings aren't (RFC 8990's `response-message`,
+/// dgtlrift/cddlc#438).
+fn emit_cbor_roundtrip(
+    w: &mut IndentWriter,
+    type_name: &str,
+    name: &str,
+    module: Option<&IrModule>,
+) {
+    if module.is_some_and(|m| reaches_matched_bytes(name, m)) {
+        w.line("// Not through CBOR: a record here reads its items as JSON values.");
+        return;
+    }
     w.line("let mut cbor = Vec::new();");
     w.line("ciborium::into_writer(&original, &mut cbor).expect(\"encode cbor\");");
     w.line(&format!("let decoded: {type_name} = ciborium::from_reader(cbor.as_slice()).expect(\"decode cbor\");"));
     w.line("assert_eq!(original, decoded);");
+}
+
+/// Whether the type `name` reaches a record matched against its items
+/// (`record_backtracks`) that reaches a byte string.
+fn reaches_matched_bytes(name: &str, module: &IrModule) -> bool {
+    fn refs<'a>(t: &'a TypeRef, out: &mut Vec<&'a str>, bytes: &mut bool) {
+        match t {
+            TypeRef::Named(n) => out.push(n.as_str()),
+            TypeRef::Tagged(_, inner) => refs(inner, out, bytes),
+            TypeRef::Choice(cs) => cs.iter().for_each(|c| refs(c, out, bytes)),
+            TypeRef::Primitive(Primitive::Bstr) => *bytes = true,
+            TypeRef::Primitive(_) => {}
+        }
+    }
+    // The types `n` uses, and whether it holds a byte string itself.
+    let uses = |n: &str| -> (Vec<&str>, bool) {
+        let (mut out, mut bytes) = (Vec::new(), false);
+        match module.get(n) {
+            Some(TypeDef::Struct(s)) => {
+                s.fields
+                    .iter()
+                    .for_each(|f| refs(&f.ty, &mut out, &mut bytes));
+                for r in s.rest.iter().chain(&s.more_rests) {
+                    refs(&r.val_ty, &mut out, &mut bytes);
+                }
+            }
+            Some(TypeDef::Enum(e)) => e
+                .variants
+                .iter()
+                .for_each(|v| refs(&v.ty, &mut out, &mut bytes)),
+            Some(TypeDef::Array(a)) => refs(&a.element, &mut out, &mut bytes),
+            Some(TypeDef::Map(m)) => refs(&m.val_ty, &mut out, &mut bytes),
+            Some(TypeDef::Alias(a)) => refs(&a.ty, &mut out, &mut bytes),
+            None => {}
+        }
+        (out, bytes)
+    };
+    let reaches_bytes = |start: &str| {
+        let mut seen = HashSet::new();
+        let mut todo = vec![start];
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            let (next, bytes) = uses(n);
+            if bytes {
+                return true;
+            }
+            todo.extend(next);
+        }
+        false
+    };
+    let mut seen = HashSet::new();
+    let mut todo = vec![name];
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        if let Some(TypeDef::Struct(s)) = module.get(n) {
+            if s.encoding == cddlc_ir::StructEncoding::Array
+                && cddlc_codegen::record_backtracks(s)
+                && reaches_bytes(n)
+            {
+                return true;
+            }
+        }
+        todo.extend(uses(n).0);
+    }
+    false
 }
 
 fn emit_struct_roundtrip_json(
@@ -5780,7 +5905,7 @@ fn emit_struct_roundtrip_json(
             "let decoded = {type_name}::decode(&buf).expect(\"decode\");"
         ));
         w.line("assert_eq!(original, decoded);");
-        emit_cbor_roundtrip(w, &type_name);
+        emit_cbor_roundtrip(w, &type_name, &s.name, Some(module));
         w.dedent();
         w.line("}");
     }
@@ -5819,7 +5944,7 @@ fn emit_struct_roundtrip_json(
         "let decoded = {type_name}::decode(&buf).expect(\"decode\");"
     ));
     w.line("assert_eq!(original, decoded);");
-    emit_cbor_roundtrip(w, &type_name);
+    emit_cbor_roundtrip(w, &type_name, &s.name, Some(module));
     w.dedent();
     w.line("}");
 }
@@ -5838,7 +5963,7 @@ fn emit_enum_roundtrip_json(w: &mut IndentWriter, e: &EnumDef, module: &IrModule
         "let decoded = {type_name}::decode(&buf).expect(\"decode\");"
     ));
     w.line("assert_eq!(original, decoded);");
-    emit_cbor_roundtrip(w, &type_name);
+    emit_cbor_roundtrip(w, &type_name, &e.name, Some(module));
     w.dedent();
     w.line("}");
 
@@ -5924,7 +6049,7 @@ fn emit_alias_roundtrip_json(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenO
         "let decoded = {type_name}::decode(&buf).expect(\"decode\");"
     ));
     w.line("assert_eq!(original, decoded);");
-    emit_cbor_roundtrip(w, &type_name);
+    emit_cbor_roundtrip(w, &type_name, &a.name, None);
     w.dedent();
     w.line("}");
 

@@ -514,6 +514,15 @@ function $encodeItem(v: unknown): Uint8Array {
   return cborgEncode(v);
 }
 
+/** A value of a choice of named types, by the first alternative whose encoder
+ *  takes it and whose decoder takes what that wrote back; else as it is. */
+function $encodeChoice(v: unknown, alts: [(v: any) => Uint8Array, (b: Uint8Array) => unknown][]): Uint8Array {
+  for (const [enc, dec] of alts) {
+    try { const b = enc(v); dec(b); return b; } catch { /* next alternative */ }
+  }
+  return $encodeItem(v);
+}
+
 /** A float as the shortest CBOR float that holds it exactly. */
 function $encodeFloat(x: number): Uint8Array {
   const enc = new CborEncoder();
@@ -3528,6 +3537,25 @@ fn ts_json_encode_expr(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> Strin
             "({expr} === null ? null : {})",
             ts_json_encode_expr(or_null(cs).unwrap(), expr, opts)
         ),
+        // A choice of named types: the first alternative whose encoder takes
+        // the value and whose decoder takes what it wrote (RFC 8990's
+        // `locator-option / []`, dgtlrift/cddlc#438).
+        TypeRef::Choice(cs)
+            if !cs.is_empty() && cs.iter().all(|c| matches!(c, TypeRef::Named(_))) =>
+        {
+            let tries: String = cs
+                .iter()
+                .filter_map(|c| match c {
+                    TypeRef::Named(n) => Some(format!(
+                        "try {{ const b = {}(v); {}(b); return JSON.parse(new TextDecoder().decode(b)); }} catch {{ /* next alternative */ }} ",
+                        encode_fn_name(n),
+                        decode_fn_name(n)
+                    )),
+                    _ => None,
+                })
+                .collect();
+            format!("((v: any) => {{ {tries}return v; }})({expr})")
+        }
         _ => expr.to_owned(),
     }
 }
@@ -3718,6 +3746,23 @@ fn emit_ts_encode_primitive_or_named(
         {
             w.line(&format!(
                 "enc.writeBytes(typeof {expr} === \"number\" ? $encodeFloat({expr}) : $encodeItem({expr}));"
+            ));
+        }
+        // A choice of named types: the alternative that takes the value
+        // (RFC 8990's `locator-option / []`, dgtlrift/cddlc#438).
+        TypeRef::Choice(cs) if cs.iter().all(|c| matches!(c, TypeRef::Named(_))) => {
+            let alts: Vec<String> = cs
+                .iter()
+                .filter_map(|c| match c {
+                    TypeRef::Named(n) => {
+                        Some(format!("[{}, {}]", encode_fn_name(n), decode_fn_name(n)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            w.line(&format!(
+                "enc.writeBytes($encodeChoice({expr}, [{}]));",
+                alts.join(", ")
             ));
         }
         TypeRef::Choice(_) => {
