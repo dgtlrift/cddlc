@@ -63,8 +63,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "java json",
             "lua cbor",
             "lua json",
-            "php cbor",
-            "php json",
             "swift json",
         ],
     ),
@@ -90,8 +88,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "java json",
             "lua cbor",
             "lua json",
-            "php cbor",
-            "php json",
         ],
     ),
     (
@@ -116,8 +112,6 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "java json",
             "lua cbor",
             "lua json",
-            "php cbor",
-            "php json",
         ],
     ),
     (
