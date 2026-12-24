@@ -123,3 +123,27 @@ fn a_choice_member_is_its_first_named_alternative() {
         "{src}"
     );
 }
+
+/// A choice member whose first alternative is a primitive is written and read
+/// as it, the type that holds it, not as a later named alternative (RFC 9321's
+/// `aud: text / [* text]`, which gcc rejected as an incompatible pointer).
+#[test]
+fn a_choice_member_with_a_primitive_first_is_that_primitive() {
+    let parsed =
+        parse_cddl("e = {? aud: tstr / [* tstr]}\n", PathBuf::from("re.cddl")).expect("parse");
+    let m = lower(&parsed.value, 16, 64).expect("lower").module;
+    let src = CBackend
+        .generate(&m, &CodegenOptions::default())
+        .expect("generate")
+        .files
+        .into_iter()
+        .find(|f| f.path.ends_with("src/re.c"))
+        .expect("source")
+        .content;
+    assert!(
+        src.contains("nanocbor_put_tstrn(enc, val->aud.ptr, val->aud.len);"),
+        "{src}"
+    );
+    assert!(!src.contains("_array_encode(enc, &val->aud)"), "{src}");
+    assert!(!src.contains("_array_decode(&_probe, &out->aud"), "{src}");
+}

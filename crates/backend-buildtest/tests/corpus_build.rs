@@ -269,7 +269,7 @@ const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
             "swift cbor",
         ],
     ),
-    ("rfc9393-sign1", 444, &["c cbor", "lua cbor"]),
+    ("rfc9393-sign1", 444, &["lua cbor"]),
     (
         "rfc9052",
         445,

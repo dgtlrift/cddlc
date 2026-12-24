@@ -2148,11 +2148,14 @@ fn emit_c_encode_field(
                 w.line("default: return -1;");
                 w.line("}");
             }
-            // Held as its first named alternative (`named_of`): written as
-            // it (RFC 9594's `id: gname / [+ gname]`), as JSON does.
-            None => match cs.iter().find(|c| named_of(c).is_some()) {
-                Some(c) => emit_c_encode_field(w, c, expr, occ, mod_name, opts),
-                None => w.line("/* choice encode */"),
+            // Held as its first alternative (`typeref_to_c`): written as it
+            // (RFC 9594's `id: gname / [+ gname]`, RFC 9321's `aud: text /
+            // [* text]`), as JSON does.
+            None => match cs.first() {
+                Some(c @ (TypeRef::Named(_) | TypeRef::Primitive(_))) if c_held_choice_alt(c) => {
+                    emit_c_encode_field(w, c, expr, occ, mod_name, opts)
+                }
+                _ => w.line("/* choice encode */"),
             },
         },
     }
@@ -2991,6 +2994,19 @@ fn emit_decode_fn(
     w.line("}");
 }
 
+/// Whether a choice member's first alternative, which holds it, is one its
+/// encoder and decoder write and read as it: a named type, or a primitive
+/// with a value (not `null` or `any`).
+fn c_held_choice_alt(c: &TypeRef) -> bool {
+    match c {
+        TypeRef::Named(_) => true,
+        TypeRef::Primitive(p) => {
+            !matches!(p, Primitive::Null | Primitive::Undefined | Primitive::Any)
+        }
+        _ => false,
+    }
+}
+
 fn emit_c_decode_field(
     w: &mut IndentWriter,
     ty: &TypeRef,
@@ -3072,9 +3088,21 @@ fn emit_c_decode_field(
                 w.dedent();
                 w.line("}");
             }
-            // Read as its first named alternative, which holds it; another
+            // Read as its first alternative, which holds it; another
             // alternative's item is skipped, as before.
-            None => match cs.iter().find(|c| named_of(c).is_some()) {
+            None => match cs.first() {
+                Some(TypeRef::Primitive(p)) if c_held_choice_alt(&cs[0]) => {
+                    w.line("{");
+                    w.indent();
+                    w.line(&format!("nanocbor_value_t _probe = *({dec_expr});"));
+                    w.line(&format!(
+                        "if ({} >= 0) *({dec_expr}) = _probe;",
+                        c_decode_call_expr(p, dest, "&_probe")
+                    ));
+                    w.line(&format!("else nanocbor_skip({dec_expr});"));
+                    w.dedent();
+                    w.line("}");
+                }
                 Some(TypeRef::Named(n)) => {
                     let tn = to_snake_case(n);
                     w.line("{");
@@ -3664,10 +3692,17 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
     });
     // An `any` is the CBOR null item, as a member of it is: an empty one is
     // no item (RFC 9594's `extended_scope = #6.<TAG>(scope)`).
+    // A plain alias is the bytes themselves; a tagged or constrained one
+    // wraps them in `value` (`emit_alias_decl`).
     if matches!(effective_primitive(&a.ty), Some(Primitive::Any)) {
+        let held = if a.tagged.is_some() || !a.constraints.is_empty() {
+            "original.value"
+        } else {
+            "original"
+        };
         w.line("static const uint8_t _val_data[1] = {0xf6};");
-        w.line("original.value.ptr = _val_data;");
-        w.line("original.value.len = 1;");
+        w.line(&format!("{held}.ptr = _val_data;"));
+        w.line(&format!("{held}.len = 1;"));
     }
     // A sized byte string: that many zero bytes (RFC 9164's
     // `ipv6-address = bytes .size 16`).
