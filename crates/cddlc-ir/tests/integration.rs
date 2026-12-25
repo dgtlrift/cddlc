@@ -1819,3 +1819,33 @@ fn alternatives_that_take_other_entries_try_the_fuller_first() {
         ["alt1", "alt2", "alt3"]
     );
 }
+
+/// A parenthesized alternative is the type inside (RFC 9171's `crc-value =
+/// (bstr .size 2) / (bstr .size 4)`, dgtlrift/cddlc#441), as an
+/// unparenthesized one is.
+#[test]
+fn a_parenthesized_alternative_is_its_type() {
+    let tys = |src: &str| -> Vec<TypeRef> {
+        let m = compile(src);
+        let Some(TypeDef::Enum(e)) = m.get("c") else {
+            panic!("c isn't a choice")
+        };
+        e.variants.iter().map(|v| v.ty.clone()).collect()
+    };
+    let bstr = TypeRef::Primitive(Primitive::Bstr);
+    assert_eq!(
+        tys("c = (bstr .size 2) / (bstr .size 4)\n"),
+        [bstr.clone(), bstr.clone()]
+    );
+    assert_eq!(
+        tys("c = bstr .size 2 / bstr .size 4\n"),
+        [bstr.clone(), bstr]
+    );
+    assert_eq!(
+        tys("c = ((tstr)) / uint\n"),
+        [
+            TypeRef::Primitive(Primitive::Tstr),
+            TypeRef::Primitive(Primitive::Uint)
+        ]
+    );
+}

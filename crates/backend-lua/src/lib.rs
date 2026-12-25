@@ -816,6 +816,14 @@ fn struct_fields<'a>(s: &'a StructDef, cx: &Cx) -> Vec<&'a FieldDef> {
 
 /// Whether a map's other entries have text keys, rather than integers or a
 /// choice (dgtlrift/cddlc#181).
+/// Whether an inline choice takes any text: a computed key of it is then text
+/// no member has (RFC 9581's `* (int/tstr) => any`, whose `-1` is a member's
+/// key, dgtlrift/cddlc#435).
+fn choice_takes_text(cs: &[TypeRef]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr)))
+}
+
 fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
     cddlc_codegen::rest_keys_are_text(r, cx.module)
 }
@@ -1863,9 +1871,50 @@ fn emit_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     // JSON writes bytes as base64url text: read them as text, unless a tstr
     // variant takes any text (the two can't be told apart).
     let json_bytes = any_bytes.filter(|_| cx.json() && tstr.is_none());
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| has_payload(v))
+        {
+            let TypeRef::Named(n) = &v.ty else { continue };
+            w.line("do");
+            w.line(&format!(
+                "  local ok, x = pcall(M.{}.from_raw, item)",
+                lua_type_name(n)
+            ));
+            w.line(&format!("  if ok then return {} end", ctor(v, Some("x"))));
+            w.line("end");
+        }
+    };
+    let prim = |v: &EnumVariant, f: &dyn Fn(&Primitive) -> bool| {
+        has_payload(v) && matches!(&v.ty, TypeRef::Primitive(p) if f(p))
+    };
+    let json = cx.json();
+    let takes_text = |v: &EnumVariant| {
+        (!has_payload(v) && int_literal(v).is_none() && !is_nil(v))
+            || prim(v, &|p| matches!(p, Primitive::Tstr))
+            || (json && prim(v, &|p| matches!(p, Primitive::Bstr)))
+    };
+    let takes_uint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n >= 0)
+            || prim(v, &|p| {
+                matches!(p, Primitive::Uint | Primitive::Int) || is_float(p)
+            })
+    };
+    let takes_nint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n < 0)
+            || prim(v, &|p| matches!(p, Primitive::Int) || is_float(p))
+    };
     if !text_lits.is_empty() || tstr.is_some() || json_bytes.is_some() {
         w.line("if item.k == \"text\" then");
         w.indent();
+        probe_before(w, &takes_text);
         for v in &text_lits {
             w.line(&format!(
                 "if item.v == {} then return {} end",
@@ -1897,6 +1946,7 @@ fn emit_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !pos_lits.is_empty() || uint.is_some() || int.is_some() || float.is_some() {
         w.line("if item.k == \"uint\" then");
         w.indent();
+        probe_before(w, &takes_uint);
         for (v, n) in &pos_lits {
             w.line(&format!(
                 "if item.v == {} then return {} end",
@@ -1924,6 +1974,7 @@ fn emit_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !neg_lits.is_empty() || int.is_some() || float.is_some() {
         w.line("if item.k == \"nint\" then");
         w.indent();
+        probe_before(w, &takes_nint);
         for (v, n) in &neg_lits {
             w.line(&format!(
                 "if item.v == {} then return {} end",
@@ -2393,7 +2444,14 @@ fn enum_specs(cx: &Cx, e: &EnumDef) -> Vec<(String, Vec<String>)> {
         // that one, to the same encoding (dgtlrift/cddlc#192).
         if cddlc_codegen::decodes_as_earlier(e, v, cx.module) {
             if let Some(last) = body.last_mut() {
-                *last = format!("assert.equal(M.{t}.encode(original), M.{t}.encode(M.{t}.decode(M.{t}.encode(original))))");
+                *last = if cddlc_codegen::is_map_valued(&v.ty, cx.module) {
+                    // A map the earlier alternative writes in its own member
+                    // order: the decoded value keeps its encoding
+                    // (dgtlrift/cddlc#443).
+                    format!("local once = M.{t}.decode(M.{t}.encode(original)); assert.equal(M.{t}.encode(once), M.{t}.encode(M.{t}.decode(M.{t}.encode(once))))")
+                } else {
+                    format!("assert.equal(M.{t}.encode(original), M.{t}.encode(M.{t}.decode(M.{t}.encode(original))))")
+                };
             }
         }
         body.push(format!(
@@ -2544,6 +2602,9 @@ fn lua_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                         _ if rest_text(cx, r) => lua_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        TypeRef::Choice(cs) if choice_takes_text(cs) => {
+                            lua_str(&format!("other-key-{n}-{j}"))
+                        }
                         _ if n == 0 && j == 0 => lua_value(
                             cx,
                             &r.key_ty,
@@ -2590,14 +2651,17 @@ fn lua_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                 ));
             } else {
                 // A { key, value } pair, the key of its own type (dgtlrift/cddlc#181).
-                let k = lua_value(
-                    cx,
-                    &r.key_ty,
-                    &Occurrence::Required,
-                    &[],
-                    explicit,
-                    depth + 1,
-                );
+                let k = match &r.key_ty {
+                    TypeRef::Choice(cs) if choice_takes_text(cs) => lua_str("other-key"),
+                    _ => lua_value(
+                        cx,
+                        &r.key_ty,
+                        &Occurrence::Required,
+                        &[],
+                        explicit,
+                        depth + 1,
+                    ),
+                };
                 members.push(format!(
                     "{} = {{ {{ {k}, {v} }} }}",
                     lua_member_name(&r.name)
@@ -2692,6 +2756,11 @@ fn lua_value(
                 ) => return format!("string.rep(\"\\0\", {n})"),
                 (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Int) => {
                     return lua_int(*lo as i128)
+                }
+                // A `uint` with an int range (RFC 9171's `block-number:
+                // (uint .gt 1)`, dgtlrift/cddlc#440).
+                (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Uint) => {
+                    return lua_int((*lo).max(0) as i128)
                 }
                 (Constraint::ValueRangeUint { min: Some(lo), .. }, Primitive::Uint) => {
                     return lua_int(*lo as i128)

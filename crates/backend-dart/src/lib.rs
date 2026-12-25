@@ -305,10 +305,20 @@ fn module_uses_bstr(module: &IrModule) -> bool {
 
 fn type_uses_bstr(def: &TypeDef) -> bool {
     match def {
-        TypeDef::Struct(s) => s.fields.iter().any(|f| typeref_uses_bstr(&f.ty)),
+        TypeDef::Struct(s) => {
+            s.fields.iter().any(|f| typeref_uses_bstr(&f.ty))
+                || s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .any(|r| typeref_uses_bstr(&r.key_ty) || typeref_uses_bstr(&r.val_ty))
+        }
         TypeDef::Array(a) => typeref_uses_bstr(&a.element),
         TypeDef::Alias(a) => typeref_uses_bstr(&a.ty),
-        _ => false,
+        // A choice's byte-string alternative and a table's byte-string keys
+        // or values are `Uint8List`s too (RFC 9171's `crc-value = (bstr .size
+        // 2) / (bstr .size 4)`, dgtlrift/cddlc#440).
+        TypeDef::Enum(e) => e.variants.iter().any(|v| typeref_uses_bstr(&v.ty)),
+        TypeDef::Map(m) => typeref_uses_bstr(&m.key_ty) || typeref_uses_bstr(&m.val_ty),
     }
 }
 
@@ -1826,6 +1836,33 @@ fn emit_enum_json(
             dart_variant(&v.name)
         ));
     }
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&cddlc_ir::EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| matches!(v.ty, TypeRef::Named(_)))
+        {
+            w.line(&format!(
+                "try {{ return {class_name}._({:?}, {}); }} catch (_) {{ /* a later alternative */ }}",
+                variant_kind_str(v),
+                via_aliases(
+                    via_alias(json_from_expr(&v.ty, "raw", module, opts), class_name, v),
+                    class_name,
+                    e
+                )
+            ));
+        }
+    };
+    let takes_text =
+        |v: &cddlc_ir::EnumVariant| matches!(&v.ty, TypeRef::Primitive(Primitive::Tstr));
+    let takes_int = |v: &cddlc_ir::EnumVariant| {
+        matches!(&v.ty, TypeRef::Primitive(Primitive::Uint | Primitive::Int))
+    };
     // String variants
     let has_str = e
         .variants
@@ -1834,6 +1871,7 @@ fn emit_enum_json(
     if has_str {
         w.line("if (raw is String) {");
         w.indent();
+        probe_before(w, &takes_text);
         w.line("switch (raw) {");
         w.indent();
         for v in &e.variants {
@@ -1872,6 +1910,7 @@ fn emit_enum_json(
     if !int_variants.is_empty() {
         w.line("if (raw is num) {");
         w.indent();
+        probe_before(w, &takes_int);
         let all_literals = int_variants
             .iter()
             .all(|v| variant_int_literal(&v.name).is_some());
@@ -1912,6 +1951,9 @@ fn emit_enum_json(
     if !float_variants.is_empty() {
         w.line("if (raw is num) {");
         w.indent();
+        probe_before(w, &|v| {
+            takes_int(v) || float_variants.iter().any(|f| f.name == v.name)
+        });
         let vname = to_pascal_case(&float_variants[0].name);
         w.line(&format!("return {class_name}.{vname}(raw.toDouble());"));
         w.dedent();
@@ -2048,6 +2090,33 @@ fn emit_enum_cbor(
             dart_variant(&v.name)
         ));
     }
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&cddlc_ir::EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| matches!(v.ty, TypeRef::Named(_)))
+        {
+            w.line(&format!(
+                "try {{ return {class_name}._({:?}, {}); }} catch (_) {{ /* a later alternative */ }}",
+                variant_kind_str(v),
+                via_aliases(
+                    via_alias(cbor_from_expr(&v.ty, "v", module, opts), class_name, v),
+                    class_name,
+                    e
+                )
+            ));
+        }
+    };
+    let takes_text =
+        |v: &cddlc_ir::EnumVariant| matches!(&v.ty, TypeRef::Primitive(Primitive::Tstr));
+    let takes_int = |v: &cddlc_ir::EnumVariant| {
+        matches!(&v.ty, TypeRef::Primitive(Primitive::Uint | Primitive::Int))
+    };
     // String variants
     let has_str = e
         .variants
@@ -2056,6 +2125,7 @@ fn emit_enum_cbor(
     if has_str {
         w.line("if (v is CborString) {");
         w.indent();
+        probe_before(w, &takes_text);
         w.line("switch (v.toString()) {");
         w.indent();
         for v2 in &e.variants {
@@ -2094,6 +2164,7 @@ fn emit_enum_cbor(
     if !int_variants.is_empty() {
         w.line("if (v is CborInt) {");
         w.indent();
+        probe_before(w, &takes_int);
         let all_literals = int_variants
             .iter()
             .all(|v2| variant_int_literal(&v2.name).is_some());
@@ -3206,8 +3277,22 @@ fn is_text_literal(v: &cddlc_ir::EnumVariant) -> bool {
         .any(|c| matches!(c, cddlc_ir::Constraint::Eq(cddlc_ir::LiteralValue::Text(_))))
 }
 
-fn variant_kind_str(v: &cddlc_ir::EnumVariant) -> String {
-    cddlc_codegen::enum_variant_text(v)
+/// A variant's kind, which the generated code writes with `{:?}`: as a Dart
+/// string literal, whose `$` is escaped (RFC 9393's `one-or-more<$role>` has
+/// the variant `$role`, not an interpolated `role`, dgtlrift/cddlc#444).
+struct DartStr(String);
+
+impl std::fmt::Debug for DartStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&cddlc_codegen::string_literal(
+            &self.0,
+            cddlc_codegen::StringSyntax::Dart,
+        ))
+    }
+}
+
+fn variant_kind_str(v: &cddlc_ir::EnumVariant) -> DartStr {
+    DartStr(cddlc_codegen::enum_variant_text(v))
 }
 
 /// For integer literal variants the IR names them "Variant{n}" where n is the literal.

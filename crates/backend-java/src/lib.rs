@@ -2700,9 +2700,52 @@ fn emit_sealed_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
         _ => format!("(double) {x}"),
     };
 
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| has_payload(v) && matches!(&v.ty, TypeRef::Named(_)))
+        {
+            w.line("try {");
+            w.line(&format!(
+                "    return new {}({});",
+                rec(v),
+                from_raw(&v.ty, "v", &class, qual)
+            ));
+            w.line("} catch (IllegalArgumentException e) {");
+            w.line("    // not this variant");
+            w.line("}");
+        }
+    };
+    let prim = |v: &EnumVariant, f: &dyn Fn(&Primitive) -> bool| {
+        has_payload(v) && matches!(&v.ty, TypeRef::Primitive(p) if f(p))
+    };
+    let json = cx.json();
+    let takes_text = |v: &EnumVariant| {
+        (!has_payload(v) && int_literal(v).is_none() && !is_nil(v))
+            || prim(v, &|p| matches!(p, Primitive::Tstr))
+            || (json && prim(v, &|p| matches!(p, Primitive::Bstr)))
+    };
+    let takes_uint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n >= 0)
+            || prim(v, &|p| {
+                matches!(p, Primitive::Uint | Primitive::Int) || is_float(p)
+            })
+    };
+    let takes_nint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n < 0)
+            || prim(v, &|p| matches!(p, Primitive::Int) || is_float(p))
+    };
+
     if !text_lits.is_empty() || tstr.is_some() || json_bytes.is_some() {
         w.line("if (v instanceof String s) {");
         w.indent();
+        probe_before(w, &takes_text);
         for v in &text_lits {
             w.line(&format!(
                 "if (s.equals({})) return new {}();",
@@ -2740,6 +2783,7 @@ fn emit_sealed_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !pos_lits.is_empty() || uint.is_some() || int.is_some() || float.is_some() {
         w.line("if (Cddl.isUint(v)) {");
         w.indent();
+        probe_before(w, &takes_uint);
         w.line(&format!("long u = Cddl.asUint(v, {at});"));
         for (v, n) in &pos_lits {
             w.line(&format!(
@@ -2762,6 +2806,7 @@ fn emit_sealed_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !neg_lits.is_empty() || int.is_some() || float.is_some() {
         w.line("if (v instanceof Long i && i < 0) {");
         w.indent();
+        probe_before(w, &takes_nint);
         for (v, n) in &neg_lits {
             w.line(&format!(
                 "if (i == {}) return new {}();",
@@ -3228,7 +3273,12 @@ fn emit_tests(cx: &Cx) -> String {
                     // decodes as that one, to the same encoding
                     // (dgtlrift/cddlc#192).
                     let ambiguous = cddlc_codegen::decodes_as_earlier(e, v, cx.module);
-                    let check = if ambiguous {
+                    let check = if ambiguous && cddlc_codegen::is_map_valued(&v.ty, cx.module) {
+                        // A map the earlier alternative writes in its own
+                        // member order: the decoded value keeps its encoding
+                        // (dgtlrift/cddlc#443).
+                        format!("{class} once = {class}.decode(original.encode()); assertArrayEquals(once.encode(), {class}.decode(once.encode()).encode());")
+                    } else if ambiguous {
                         format!("assertArrayEquals(original.encode(), {class}.decode(original.encode()).encode());")
                     } else {
                         format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);")
@@ -3382,6 +3432,20 @@ fn java_rest_test_key(
     }
     match &r.key_ty {
         TypeRef::Primitive(Primitive::Uint | Primitive::Int) if n > 0 => format!("{}L", 1000 + n),
+        // A choice (`Object`) of text and integers takes text no member has
+        // (RFC 9581's `* (int/tstr) => any`, whose `-1` is a member's key,
+        // dgtlrift/cddlc#435).
+        TypeRef::Choice(cs)
+            if cs
+                .iter()
+                .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr))) =>
+        {
+            if n == 0 {
+                "\"other-key\"".to_owned()
+            } else {
+                format!("\"other-key-{n}\"")
+            }
+        }
         TypeRef::Named(name) if n > 0 => match cx.module.get(name) {
             Some(TypeDef::Alias(a))
                 if matches!(a.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint)) =>
@@ -3495,6 +3559,11 @@ fn java_value(
                 ) => return format!("new byte[{n}]"),
                 (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Int) => {
                     return long_lit(*lo as i128)
+                }
+                // A `uint` with an int range (RFC 9171's `block-number:
+                // (uint .gt 1)`, dgtlrift/cddlc#440).
+                (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Uint) => {
+                    return long_lit((*lo).max(0) as i128)
                 }
                 (Constraint::ValueRangeUint { min: Some(lo), .. }, Primitive::Uint) => {
                     return long_lit(*lo as i128)
@@ -3643,7 +3712,7 @@ fn java_table_value(cx: &Cx, m: &MapDef, explicit: bool, depth: usize) -> String
         explicit,
         depth + 1,
     );
-    let val = java_value(
+    let mut val = java_value(
         cx,
         &m.val_ty,
         &Occurrence::Required,
@@ -3651,6 +3720,12 @@ fn java_table_value(cx: &Cx, m: &MapDef, explicit: bool, depth: usize) -> String
         explicit,
         depth + 1,
     );
+    // An entry's value can't be null (an `any`'s default), as `Map.of`
+    // refuses it (webdriver-bidi's `EmptyParams = { Extensible }`,
+    // dgtlrift/cddlc#443).
+    if val == "null" {
+        val = java_value(cx, &m.val_ty, &Occurrence::Required, &[], true, depth + 1);
+    }
     format!("new {}(Map.of({key}, {val}))", java_type_name(&m.name))
 }
 

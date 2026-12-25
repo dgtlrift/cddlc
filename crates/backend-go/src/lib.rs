@@ -3416,6 +3416,48 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         .filter(|(_, n)| *n < 0)
         .collect();
 
+    // A named variant before the first one a case takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| has_payload(v) && matches!(&v.ty, TypeRef::Named(_)))
+        {
+            w.line("{");
+            w.indent();
+            w.line(&format!("var x {}", go_type(&v.ty)));
+            w.line("if unmarshal(r, &x) == nil {");
+            w.line(&format!("    {}", set(v, Some("x"))));
+            w.line("    return nil");
+            w.line("}");
+            w.dedent();
+            w.line("}");
+        }
+    };
+    let prim = |v: &EnumVariant, f: &dyn Fn(&Primitive) -> bool| {
+        has_payload(v) && matches!(&v.ty, TypeRef::Primitive(p) if f(p))
+    };
+    let json = opts.is_json();
+    let takes_text = |v: &EnumVariant| {
+        (!has_payload(v) && int_literal(v).is_none() && !is_nil(v))
+            || prim(v, &|p| matches!(p, Primitive::Tstr))
+            || (json && prim(v, &|p| matches!(p, Primitive::Bstr)))
+    };
+    let takes_uint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n >= 0)
+            || prim(v, &|p| {
+                matches!(p, Primitive::Uint | Primitive::Int) || is_float(p)
+            })
+    };
+    let takes_nint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n < 0)
+            || prim(v, &|p| matches!(p, Primitive::Int) || is_float(p))
+    };
+
     w.line("switch kindOf(r) {");
     if let Some(v) = nil {
         w.line("case kindNull:");
@@ -3425,6 +3467,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     if !text_lits.is_empty() || tstr.is_some() || json_bytes.is_some() {
         w.line("case kindText:");
         w.indent();
+        probe_before(w, &takes_text);
         w.line(&format!("s, err := decText(r, {at})"));
         w.line("if err != nil {");
         w.line("    return err");
@@ -3459,6 +3502,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     if !pos_lits.is_empty() || uint.is_some() || int.is_some() || float.is_some() {
         w.line("case kindUint:");
         w.indent();
+        probe_before(w, &takes_uint);
         w.line(&format!("u, err := decUint(r, {at})"));
         w.line("if err != nil {");
         w.line("    return err");
@@ -3492,6 +3536,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
     if !neg_lits.is_empty() || int.is_some() || float.is_some() {
         w.line("case kindNint:");
         w.indent();
+        probe_before(w, &takes_nint);
         w.line(&format!("i, err := decInt(r, {at})"));
         w.line("if err != nil {");
         w.line("    return err");
@@ -4370,7 +4415,12 @@ fn emit_alias_tests(w: &mut IndentWriter, a: &AliasDef, module: &IrModule) {
     test_fn(
         w,
         &format!("Test{name}RoundtripValid"),
-        &[format!("roundtrip(t, {name}({valid}), Decode{name})")],
+        // Compared as encodings when it holds a choice typed `any`
+        // (RFC 9393's `unsigned-coswid`, dgtlrift/cddlc#444).
+        &[format!(
+            "{}(t, {name}({valid}), Decode{name})",
+            roundtrip_check(&a.name, module)
+        )],
     );
     if let Some(bad) = go_invalid_value(&a.constraints, &a.ty) {
         test_fn(w, &format!("Test{name}InvalidRejected"), &[
@@ -4440,7 +4490,16 @@ fn holds_any_choice<'a>(
         type_holds_any_choice(ty, module, seen)
     };
     match module.get(name) {
-        Some(TypeDef::Struct(s)) => s.fields.iter().any(|f| check(&f.ty, seen)),
+        // Its computed members' keys and values too (RFC 9393's `*
+        // any-attribute`, `label => one-or-more<text> / one-or-more<int>`,
+        // dgtlrift/cddlc#444).
+        Some(TypeDef::Struct(s)) => {
+            s.fields.iter().any(|f| check(&f.ty, seen))
+                || s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .any(|r| check(&r.key_ty, seen) || check(&r.val_ty, seen))
+        }
         Some(TypeDef::Array(a)) => check(&a.element, seen),
         Some(TypeDef::Map(m)) => check(&m.key_ty, seen) || check(&m.val_ty, seen),
         Some(TypeDef::Alias(a)) => check(&a.ty, seen),
@@ -4534,7 +4593,25 @@ fn go_minimal(
                         .fields
                         .iter()
                         .filter_map(|f| {
-                            let v = go_minimal(&f.ty, &f.occurrence, module, seen)?;
+                            // A required member with a literal, range or
+                            // `.regexp` holds a value it allows, which
+                            // doesn't nest (webdriver-bidi's `type: "node"`,
+                            // dgtlrift/cddlc#443).
+                            let constrained = matches!(f.ty, TypeRef::Primitive(_))
+                                && !f.constraints.is_empty()
+                                && matches!(f.occurrence, Occurrence::Required);
+                            let v = if constrained {
+                                go_value(
+                                    &f.ty,
+                                    &f.occurrence,
+                                    &f.constraints,
+                                    module,
+                                    false,
+                                    MAX_FIXTURE_DEPTH,
+                                )
+                            } else {
+                                go_minimal(&f.ty, &f.occurrence, module, seen)?
+                            };
                             // A required pointer member points at it (dgtlrift/cddlc#221).
                             let v = if is_ptr(&s.name, &f.name) {
                                 format!("ptr({v})")
@@ -4633,6 +4710,22 @@ fn go_rest_test_key(
         TypeRef::Primitive(Primitive::Tstr) => text,
         TypeRef::Primitive(Primitive::Int) => format!("int64({})", int(&[])),
         TypeRef::Primitive(Primitive::Uint) => format!("uint64({})", int(&[])),
+        // A choice (`any`) of those, the same way (RFC 9581's `* (int/tstr)
+        // => any`, whose `-1` is a member's key, dgtlrift/cddlc#435).
+        TypeRef::Choice(cs)
+            if cs
+                .iter()
+                .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr))) =>
+        {
+            text
+        }
+        TypeRef::Choice(cs)
+            if cs
+                .iter()
+                .any(|c| matches!(c, TypeRef::Primitive(Primitive::Int))) =>
+        {
+            format!("int64({})", int(&[]))
+        }
         TypeRef::Named(name) => match module.get(name) {
             Some(TypeDef::Enum(e)) => match e.variants.iter().find(|v| {
                 matches!(v.ty, TypeRef::Primitive(Primitive::Int | Primitive::Uint))
@@ -4788,12 +4881,17 @@ fn go_value(
                     Constraint::SizeExact(n) | Constraint::SizeRange { min: Some(n), .. },
                     Primitive::Bstr,
                 ) => return format!("make([]byte, {n})"),
-                (Constraint::ValueRangeInt { min: Some(lo), .. }, Primitive::Int) => {
-                    return format!("int64({lo})")
-                }
-                (Constraint::ValueRangeUint { min: Some(lo), .. }, Primitive::Uint) => {
-                    return format!("uint64({lo})")
-                }
+                // An integer inside its bounds, a `uint` with an int range
+                // too (RFC 9171's `block-number: (uint .gt 1)`,
+                // dgtlrift/cddlc#440).
+                (
+                    Constraint::ValueRangeInt { .. } | Constraint::ValueRangeUint { .. },
+                    Primitive::Uint | Primitive::Int,
+                ) => match cddlc_codegen::constrained_sample(p, constraints) {
+                    Some(cddlc_codegen::SampleValue::Uint(n)) => return format!("uint64({n})"),
+                    Some(cddlc_codegen::SampleValue::Int(n)) => return format!("int64({n})"),
+                    _ => {}
+                },
                 // A float inside its bounds (dgtlrift/cddlc#360).
                 (Constraint::ValueRangeF64 { .. }, _) if is_float(p) => {
                     let v =
@@ -4806,17 +4904,6 @@ fn go_value(
                         };
                         return format!("{width}({v:?})");
                     }
-                }
-                // Only an upper bound: the largest value under it.
-                (
-                    Constraint::ValueRangeInt {
-                        min: None,
-                        max: Some(hi),
-                        inclusive,
-                    },
-                    Primitive::Int,
-                ) => {
-                    return format!("int64({})", if *inclusive { *hi } else { hi - 1 });
                 }
                 _ => {}
             }
@@ -4886,7 +4973,11 @@ fn go_value(
             // An alias doesn't nest: it's its type's value even past the
             // limit, where `T{}` wouldn't compile (`IDtype` is a string,
             // RFC 8727's `iodef-SameDomainContact` 121; dgtlrift/cddlc#437).
-            if depth > MAX_FIXTURE_DEPTH && !matches!(module.get(n), Some(TypeDef::Alias(_))) {
+            // Nor does a type that doesn't hold itself (dgtlrift/cddlc#441).
+            if depth > MAX_FIXTURE_DEPTH
+                && !matches!(module.get(n), Some(TypeDef::Alias(_)))
+                && cddlc_codegen::reaches_itself(n, module)
+            {
                 // The nesting stops here, with a value that decodes back to
                 // itself (dgtlrift/cddlc#226).
                 return go_minimal(ty, &Occurrence::Required, module, &mut Vec::new())

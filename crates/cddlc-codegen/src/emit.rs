@@ -906,6 +906,43 @@ pub fn same_map_shape(
         })
 }
 
+/// Whether a value of `ty` is a CBOR map (a map-encoded record or a table,
+/// through untagged aliases), whose members another alternative may write
+/// in another order: then an overlapping alternative's roundtrip can only
+/// compare the decoded value's encodings (webdriver-bidi's
+/// `script.SharedReference` / `script.RemoteObjectReference`,
+/// dgtlrift/cddlc#443).
+/// A choice may be one: webdriver-bidi's `SessionResult` decodes as the
+/// earlier `EmptyResult`, a map that takes any members.
+pub fn is_map_valued(ty: &cddlc_ir::TypeRef, module: &cddlc_ir::IrModule) -> bool {
+    map_valued_at(ty, module, 0)
+}
+
+fn map_valued_at(ty: &cddlc_ir::TypeRef, module: &cddlc_ir::IrModule, depth: usize) -> bool {
+    use cddlc_ir::{StructEncoding, TypeDef, TypeRef};
+    if depth > 16 {
+        return false;
+    }
+    match ty {
+        TypeRef::Choice(cs) => cs.iter().any(|c| map_valued_at(c, module, depth + 1)),
+        TypeRef::Named(n) => match module.get(n) {
+            Some(TypeDef::Alias(a)) if a.tagged.is_none() && a.constraints.is_empty() => {
+                map_valued_at(&a.ty, module, depth + 1)
+            }
+            Some(TypeDef::Struct(s)) => s.tagged.is_none() && s.encoding == StructEncoding::Map,
+            Some(TypeDef::Map(m)) => m.tagged.is_none(),
+            Some(TypeDef::Enum(e)) => {
+                e.tagged.is_none()
+                    && e.variants
+                        .iter()
+                        .any(|v| map_valued_at(&v.ty, module, depth + 1))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether an earlier alternative of `e` than `v` may take `v`'s value, so
 /// that `v`'s value decodes as that one: then a roundtrip test can only
 /// compare encodings (dgtlrift/cddlc#445). Two byte strings, only one of

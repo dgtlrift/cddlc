@@ -71,3 +71,33 @@ fn json_holds_any_json_value() {
     );
     assert!(g.contains("std::optional<nlohmann::json> extra{};"), "{g}");
 }
+
+/// A choice whose first alternative is `any`, inside another choice: its test
+/// value is the CBOR null item, not an empty one, which no decoder takes
+/// (RFC 9393's `signed-coswid1`, dgtlrift/cddlc#444).
+#[test]
+fn an_any_first_choice_tests_with_an_item() {
+    let g = generate(
+        "outer = inner / #6.100(inner)\ninner = any / int\n",
+        &CodegenOptions::default(),
+    );
+    assert!(
+        g.contains(r#"Outer::make_Inner(Inner::make_Any({"\xf6", 1}))"#),
+        "{g}"
+    );
+}
+
+/// A struct test's values are on the heap: fixed-capacity arrays can make a
+/// type larger than a stack (RFC 8727's `Incident.iodef: Discovery` is 23 MB,
+/// dgtlrift/cddlc#437).
+#[test]
+fn a_struct_test_value_is_on_the_heap() {
+    let g = generate("r = { a: [* int] }", &CodegenOptions::default());
+    for line in [
+        "auto original_p = std::make_unique<R>(); R &original = *original_p;",
+        "auto decoded_p = std::make_unique<R>(); R &decoded = *decoded_p;",
+        "#include <memory>",
+    ] {
+        assert!(g.contains(line), "no {line:?} in:\n{g}");
+    }
+}

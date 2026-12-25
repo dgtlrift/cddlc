@@ -1649,6 +1649,14 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
 
 /// Whether a map's other entries have text keys, rather than integers or a
 /// choice.
+/// Whether an inline choice takes any text: a computed key of it is then text
+/// no member has (RFC 9581's `* (int/tstr) => any`, whose `-1` is a member's
+/// key, dgtlrift/cddlc#435).
+fn choice_takes_text(cs: &[TypeRef]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr)))
+}
+
 fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
     cddlc_codegen::rest_keys_are_text(r, cx.module)
 }
@@ -2636,9 +2644,50 @@ fn emit_cases_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     // JSON writes bytes as base64url text: read them from text, unless a tstr
     // variant takes any text (the two can't be told apart).
     let json_bytes = any_bytes.filter(|_| cx.json() && tstr.is_none());
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| has_payload(v) && matches!(&v.ty, TypeRef::Named(_)))
+        {
+            // A read that can't throw can't fail either: it's tried with the
+            // others, after the branches.
+            let read = from_item(cx, &v.ty, &E::n("item"), &t);
+            if read.t {
+                w.line(&format!(
+                    "if let x = try? {} {{ return .{}(x) }}",
+                    read.s,
+                    case_of(v)
+                ));
+            }
+        }
+    };
+    let prim = |v: &EnumVariant, f: &dyn Fn(&Primitive) -> bool| {
+        has_payload(v) && matches!(&v.ty, TypeRef::Primitive(p) if f(p))
+    };
+    let takes_text = |v: &EnumVariant| {
+        is_text_literal(v)
+            || prim(v, &|p| matches!(p, Primitive::Tstr))
+            || (cx.json() && prim(v, &|p| matches!(p, Primitive::Bstr)))
+    };
+    let takes_uint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n >= 0)
+            || prim(v, &|p| matches!(p, Primitive::Uint) || is_float(p))
+            || (prim(v, &|p| matches!(p, Primitive::Int)) && !negative_only(&v.constraints))
+    };
+    let takes_nint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n < 0)
+            || prim(v, &|p| matches!(p, Primitive::Int) || is_float(p))
+    };
     if !text_lits.is_empty() || tstr.is_some() {
         w.line("if case let .text(s) = item.kind {");
         w.indent();
+        probe_before(w, &takes_text);
         for v in &text_lits {
             w.line(&format!(
                 "if s == {} {{ return .{} }}",
@@ -2680,6 +2729,7 @@ fn emit_cases_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !pos_lits.is_empty() || uint.is_some() || uint_int.is_some() || float.is_some() {
         w.line("if case let .uint(n) = item.kind {");
         w.indent();
+        probe_before(w, &takes_uint);
         for (v, n) in &pos_lits {
             w.line(&format!("if n == {n} {{ return .{} }}", case_of(v)));
         }
@@ -2699,6 +2749,7 @@ fn emit_cases_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !neg_lits.is_empty() || int.is_some() || float.is_some() {
         w.line("if case let .nint(n) = item.kind {");
         w.indent();
+        probe_before(w, &takes_nint);
         for (v, n) in &neg_lits {
             w.line(&format!(
                 "if n == {} {{ return .{} }}",
@@ -3363,6 +3414,9 @@ fn swift_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> S
                         _ if rest_text(cx, r) => swift_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        TypeRef::Choice(cs) if choice_takes_text(cs) => {
+                            format!("Cddl.text({})", swift_str(&format!("other-key-{n}-{j}")))
+                        }
                         _ if n == 0 && j == 0 => swift_value(
                             cx,
                             &r.key_ty,
@@ -3400,6 +3454,8 @@ fn swift_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> S
             );
             let k = if rest_text(cx, r) {
                 swift_str("other-key")
+            } else if matches!(&r.key_ty, TypeRef::Choice(cs) if choice_takes_text(cs)) {
+                format!("Cddl.text({})", swift_str("other-key"))
             } else {
                 swift_value(
                     cx,

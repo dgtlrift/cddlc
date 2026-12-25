@@ -514,6 +514,15 @@ function $encodeItem(v: unknown): Uint8Array {
   return cborgEncode(v);
 }
 
+/** A value of a choice of named types, by the first alternative whose encoder
+ *  takes it and whose decoder takes what that wrote back; else as it is. */
+function $encodeChoice(v: unknown, alts: [(v: any) => Uint8Array, (b: Uint8Array) => unknown][]): Uint8Array {
+  for (const [enc, dec] of alts) {
+    try { const b = enc(v); dec(b); return b; } catch { /* next alternative */ }
+  }
+  return $encodeItem(v);
+}
+
 /** A float as the shortest CBOR float that holds it exactly. */
 function $encodeFloat(x: number): Uint8Array {
   const enc = new CborEncoder();
@@ -2894,10 +2903,36 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         )
     };
     let has_int = e.variants.iter().any(|v| is_int(&v));
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let json = opts.is_json();
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e.variants.iter().take_while(|v| !takes(v)) {
+            let TypeRef::Named(n) = &v.ty else { continue };
+            let value = if json {
+                format!(
+                    "{}(new TextEncoder().encode(JSON.stringify(inner)))",
+                    decode_fn_name(n)
+                )
+            } else {
+                format!("{}(inner, at)", from_cbor_fn_name(n))
+            };
+            w.line(&format!(
+                "try {{ return {{ kind: {:?}, value: {value} }}; }} catch {{ /* a later alternative */ }}",
+                to_pascal_case(&v.name)
+            ));
+        }
+    };
+    let takes_text = |v: &EnumVariant| matches!(&v.ty, TypeRef::Primitive(Primitive::Tstr));
+    let takes_int = |v: &EnumVariant| int_literal(v).is_some() || is_int(&v);
+    let takes_number = |v: &EnumVariant| takes_int(v) || is_float(&v);
 
     if has_str {
         w.line("if (typeof inner === 'string') {");
         w.indent();
+        probe_before(w, &takes_text);
         w.line("switch (inner) {");
         w.indent();
         for v in &e.variants {
@@ -2948,6 +2983,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         if int_v.is_some() || float_v.is_some() || !int_lits.is_empty() {
             w.line("if (typeof inner === 'number') {");
             w.indent();
+            probe_before(w, &takes_number);
             if !int_lits.is_empty() {
                 w.line("switch (inner) {");
                 w.indent();
@@ -2978,6 +3014,7 @@ fn emit_enum(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions) {
         // cborg decodes small integers as `number` and large ones as `bigint`.
         w.line("if (typeof inner === 'bigint' || (typeof inner === 'number' && Number.isInteger(inner))) {");
         w.indent();
+        probe_before(w, &takes_int);
         w.line("const n = BigInt(inner);");
         if !int_lits.is_empty() {
             w.line("switch (n) {");
@@ -3528,6 +3565,30 @@ fn ts_json_encode_expr(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> Strin
             "({expr} === null ? null : {})",
             ts_json_encode_expr(or_null(cs).unwrap(), expr, opts)
         ),
+        // A choice with named types: the first alternative whose encoder
+        // takes the value and whose decoder takes what it wrote (RFC 8990's
+        // `locator-option / []`, dgtlrift/cddlc#438), else as it is, a
+        // primitive other than bytes (webdriver-bidi's `script.LocalValue /
+        // text`, dgtlrift/cddlc#443).
+        TypeRef::Choice(cs)
+            if cs.iter().any(|c| matches!(c, TypeRef::Named(_)))
+                && !cs
+                    .iter()
+                    .any(|c| matches!(c, TypeRef::Primitive(Primitive::Bstr))) =>
+        {
+            let tries: String = cs
+                .iter()
+                .filter_map(|c| match c {
+                    TypeRef::Named(n) => Some(format!(
+                        "try {{ const b = {}(v); {}(b); return JSON.parse(new TextDecoder().decode(b)); }} catch {{ /* next alternative */ }} ",
+                        encode_fn_name(n),
+                        decode_fn_name(n)
+                    )),
+                    _ => None,
+                })
+                .collect();
+            format!("((v: any) => {{ {tries}return v; }})({expr})")
+        }
         _ => expr.to_owned(),
     }
 }
@@ -3718,6 +3779,25 @@ fn emit_ts_encode_primitive_or_named(
         {
             w.line(&format!(
                 "enc.writeBytes(typeof {expr} === \"number\" ? $encodeFloat({expr}) : $encodeItem({expr}));"
+            ));
+        }
+        // A choice with named types: the alternative that takes the value
+        // (RFC 8990's `locator-option / []`, dgtlrift/cddlc#438), else as it
+        // is, a primitive (webdriver-bidi's `script.LocalValue / text`,
+        // dgtlrift/cddlc#443).
+        TypeRef::Choice(cs) if cs.iter().any(|c| matches!(c, TypeRef::Named(_))) => {
+            let alts: Vec<String> = cs
+                .iter()
+                .filter_map(|c| match c {
+                    TypeRef::Named(n) => {
+                        Some(format!("[{}, {}]", encode_fn_name(n), decode_fn_name(n)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            w.line(&format!(
+                "enc.writeBytes($encodeChoice({expr}, [{}]));",
+                alts.join(", ")
             ));
         }
         TypeRef::Choice(_) => {
@@ -4361,7 +4441,11 @@ fn ts_rest_test_key(
     explicit: bool,
     depth: usize,
 ) -> String {
-    if rest_text(r) {
+    // A choice of text and integers takes text no member has too (RFC 9581's
+    // `* (int/tstr) => any`, whose `-1` is a member's key, dgtlrift/cddlc#435).
+    let choice_text = matches!(&r.key_ty, TypeRef::Choice(cs)
+        if cs.iter().any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr))));
+    if rest_text(r) || choice_text {
         return if n == 0 {
             "'other-key'".to_owned()
         } else {
@@ -4633,6 +4717,18 @@ fn ts_field_value(
                 return cddlc_codegen::string_literal(&t, cddlc_codegen::StringSyntax::JavaScript);
             }
         }
+        // An integer inside its bounds, when 0 isn't (RFC 9171's
+        // `block-number: (uint .gt 1)`, dgtlrift/cddlc#440).
+        if let (TypeRef::Primitive(p @ (Primitive::Uint | Primitive::Int)), false) =
+            (&f.ty, explicit)
+        {
+            let n = if opts.is_json() { "" } else { "n" };
+            match cddlc_codegen::constrained_sample(p, &f.constraints) {
+                Some(cddlc_codegen::SampleValue::Uint(v)) if v != 0 => return format!("{v}{n}"),
+                Some(cddlc_codegen::SampleValue::Int(v)) if v != 0 => return format!("{v}{n}"),
+                _ => {}
+            }
+        }
     }
     bool_literal_value(f, explicit)
         .unwrap_or_else(|| ts_test_value(&f.ty, &f.occurrence, module, opts, explicit, depth))
@@ -4784,8 +4880,12 @@ fn ts_named_value(
         // Where the nesting stops: an enum's variant that doesn't nest, an
         // empty array.
         return match module.get(name) {
-            Some(TypeDef::Enum(e)) => flat(e).unwrap_or(fallback),
+            Some(TypeDef::Enum(e)) => flat(e)
+                .or_else(|| shallow_enum_value(e, module, opts, depth, 3))
+                .unwrap_or(fallback),
             Some(TypeDef::Array(_)) => "[]".into(),
+            // A table is an empty `Map`, not `{}` (dgtlrift/cddlc#442).
+            Some(TypeDef::Map(_)) => "new Map()".into(),
             Some(TypeDef::Struct(s)) => {
                 shallow_struct_value(s, module, opts, depth, 3).unwrap_or(fallback)
             }
@@ -4839,6 +4939,36 @@ fn ts_named_value(
 /// A struct's value where the nesting stops, when each required member can be
 /// one that doesn't nest (an empty array, a scalar, a struct of such, a few
 /// levels on): `{}` would leave them out, and encoding them fails.
+/// A choice whose variants are all named types, where the nesting stops: its
+/// first variant that's a record that doesn't hold itself, built shallow
+/// (webdriver-bidi's `script.RemoteValue` is its `UndefinedValue`,
+/// dgtlrift/cddlc#443).
+fn shallow_enum_value(
+    e: &EnumDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+    depth: usize,
+    levels: usize,
+) -> Option<String> {
+    e.variants.iter().find_map(|v| {
+        let TypeRef::Named(m) = &v.ty else {
+            return None;
+        };
+        let Some(TypeDef::Struct(inner)) = module.get(m) else {
+            return None;
+        };
+        if cddlc_codegen::reaches_itself(m, module) {
+            return None;
+        }
+        let val = shallow_struct_value(inner, module, opts, depth, levels)?;
+        Some(format!(
+            "{{ kind: {:?}, value: {val} }} as {}",
+            to_pascal_case(&v.name),
+            to_pascal_case(&e.name)
+        ))
+    })
+}
+
 fn shallow_struct_value(
     s: &StructDef,
     module: &IrModule,
@@ -4861,6 +4991,9 @@ fn shallow_struct_value(
                 TypeRef::Primitive(_) => ts_field_value(f, module, opts, false, depth + 1),
                 TypeRef::Named(n) => match module.get(n) {
                     Some(TypeDef::Array(_)) => "[]".to_owned(),
+                    // A table is empty (RFC 8927's `properties: { + tstr =>
+                    // schema }`, dgtlrift/cddlc#442).
+                    Some(TypeDef::Map(_)) => "new Map()".to_owned(),
                     Some(TypeDef::Struct(inner)) => {
                         shallow_struct_value(inner, module, opts, depth + 1, levels - 1)?
                     }
@@ -4872,8 +5005,19 @@ fn shallow_struct_value(
                     {
                         ts_field_value(f, module, opts, false, depth + 1)
                     }
+                    // Every variant a named type: the first record that
+                    // doesn't hold itself, built shallow (webdriver-bidi's
+                    // `result: script.RemoteValue` is its `UndefinedValue`,
+                    // dgtlrift/cddlc#443).
+                    Some(TypeDef::Enum(e)) => {
+                        shallow_enum_value(e, module, opts, depth + 1, levels - 1)?
+                    }
                     _ => return None,
                 },
+                // A type or null: null, which doesn't nest
+                // (webdriver-bidi's `children: browsingContext.InfoList /
+                // null`, dgtlrift/cddlc#443).
+                TypeRef::Choice(cs) if or_null(cs).is_some() => "null".to_owned(),
                 _ => return None,
             }
         };

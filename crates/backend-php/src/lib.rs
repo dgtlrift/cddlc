@@ -1400,6 +1400,14 @@ fn emit_wire_order(w: &mut IndentWriter, s: &StructDef) {
 /// The member keys of a map, as a PHP list of their texts.
 /// Whether a map's other entries have text keys, rather than integers or a
 /// choice (dgtlrift/cddlc#181).
+/// Whether an inline choice takes any text: a computed key of it is then text
+/// no member has (RFC 9581's `* (int/tstr) => any`, whose `-1` is a member's
+/// key, dgtlrift/cddlc#435).
+fn choice_takes_text(cs: &[TypeRef]) -> bool {
+    cs.iter()
+        .any(|c| matches!(c, TypeRef::Primitive(Primitive::Tstr)))
+}
+
 fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
     cddlc_codegen::rest_keys_are_text(r, cx.module)
 }
@@ -2330,9 +2338,47 @@ fn emit_class_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     // JSON writes bytes as base64url text: read them from text, unless a tstr
     // variant takes any text (the two can't be told apart).
     let json_bytes = any_bytes.filter(|_| cx.json() && tstr.is_none());
+    // A named variant before the first one a branch takes is tried first: an
+    // earlier one that takes the item is the one it decodes as (RFC 9393's
+    // `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+    // dgtlrift/cddlc#444).
+    let probe_before = |w: &mut IndentWriter, takes: &dyn Fn(&EnumVariant) -> bool| {
+        for v in e
+            .variants
+            .iter()
+            .take_while(|v| !takes(v))
+            .filter(|v| has_payload(v) && matches!(&v.ty, TypeRef::Named(_)))
+        {
+            w.line("try {");
+            w.line(&format!(
+                "    return {};",
+                ctor(v, Some(&from_raw(&v.ty, "$item", &t)))
+            ));
+            w.line("} catch (Rt\\CddlException) {");
+            w.line("}");
+        }
+    };
+    let prim = |v: &EnumVariant, f: &dyn Fn(&Primitive) -> bool| {
+        has_payload(v) && matches!(&v.ty, TypeRef::Primitive(p) if f(p))
+    };
+    let takes_text = |v: &EnumVariant| {
+        is_text_literal(v)
+            || prim(v, &|p| matches!(p, Primitive::Tstr))
+            || (cx.json() && prim(v, &|p| matches!(p, Primitive::Bstr)))
+    };
+    let takes_uint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n >= 0)
+            || prim(v, &|p| matches!(p, Primitive::Uint) || is_float(p))
+            || (prim(v, &|p| matches!(p, Primitive::Int)) && !negative_only(&v.constraints))
+    };
+    let takes_nint = |v: &EnumVariant| {
+        int_literal(v).is_some_and(|n| n < 0)
+            || prim(v, &|p| matches!(p, Primitive::Int) || is_float(p))
+    };
     if !text_lits.is_empty() || tstr.is_some() || json_bytes.is_some() {
         w.line("if ($item->k === 'text') {");
         w.indent();
+        probe_before(w, &takes_text);
         for v in &text_lits {
             w.line(&format!(
                 "if ($item->v === {}) {{ return {}; }}",
@@ -2369,6 +2415,7 @@ fn emit_class_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !pos_lits.is_empty() || uint.is_some() || int.is_some() || float.is_some() {
         w.line("if ($item->k === 'uint') {");
         w.indent();
+        probe_before(w, &takes_uint);
         for (v, n) in &pos_lits {
             w.line(&format!(
                 "if ($item->v === {}) {{ return {}; }}",
@@ -2396,6 +2443,7 @@ fn emit_class_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
     if !neg_lits.is_empty() || int.is_some() || float.is_some() {
         w.line("if ($item->k === 'nint') {");
         w.indent();
+        probe_before(w, &takes_nint);
         for (v, n) in &neg_lits {
             w.line(&format!(
                 "if ($item->v === {}) {{ return {}; }}",
@@ -3122,6 +3170,9 @@ fn php_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                         _ if rest_text(cx, r) => php_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
+                        TypeRef::Choice(cs) if choice_takes_text(cs) => {
+                            php_str(&format!("other-key-{n}-{j}"))
+                        }
                         _ if n == 0 && j == 0 => php_value(
                             cx,
                             &r.key_ty,
@@ -3161,14 +3212,17 @@ fn php_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                 args.push(format!("{}: ['other-key' => {v}]", php_prop(&r.name)));
             } else {
                 // A [key, value] pair, the key of its own type (dgtlrift/cddlc#181).
-                let k = php_value(
-                    cx,
-                    &r.key_ty,
-                    &Occurrence::Required,
-                    &[],
-                    explicit,
-                    depth + 1,
-                );
+                let k = match &r.key_ty {
+                    TypeRef::Choice(cs) if choice_takes_text(cs) => php_str("other-key"),
+                    _ => php_value(
+                        cx,
+                        &r.key_ty,
+                        &Occurrence::Required,
+                        &[],
+                        explicit,
+                        depth + 1,
+                    ),
+                };
                 args.push(format!("{}: [[{k}, {v}]]", php_prop(&r.name)));
             }
         }

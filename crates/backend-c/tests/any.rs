@@ -69,3 +69,21 @@ fn json_holds_the_value_as_its_text() {
         "{g}"
     );
 }
+
+/// A choice whose first alternative is `any`, through a choice and a tagged
+/// alias: its test value is the CBOR null item, not an empty one, which no
+/// decoder takes (RFC 9393's `signed-coswid1`, dgtlrift/cddlc#444).
+const ANY_FIRST: &str =
+    "outer = [inner, ta, c]\nta = #6.100(inner)\nc = inner / int\ninner = any / int\n";
+
+#[test]
+fn an_any_first_choice_tests_with_an_item() {
+    let g = generate(ANY_FIRST, &CodegenOptions::default());
+    for set in [
+        "original.value.Any.ptr = _original_value_Any_cbor;",
+        "original.value.value.Any.ptr = _original_value_value_Any_cbor;",
+        "original.value.Inner.value.Any.ptr = _original_value_Inner_value_Any_cbor;",
+    ] {
+        assert!(g.contains(set), "no {set:?} in:\n{g}");
+    }
+}

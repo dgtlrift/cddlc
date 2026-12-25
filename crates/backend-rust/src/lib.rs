@@ -918,7 +918,13 @@ fn rest_test_key(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptions
             "\"k\".to_string()".into()
         }
     };
-    match &r.key_ty {
+    // An inline choice is typed as its first alternative (`rest_key_rust`):
+    // RFC 9581's `* (int/tstr) => any` is `i64` (dgtlrift/cddlc#435).
+    let key_ty = match &r.key_ty {
+        TypeRef::Choice(cs) => cs.first().unwrap_or(&r.key_ty),
+        t => t,
+    };
+    match key_ty {
         TypeRef::Primitive(Primitive::Uint) => "1000u64".into(),
         TypeRef::Primitive(Primitive::Int) => "1000i64".into(),
         TypeRef::Named(n) => match module.get(n) {
@@ -1023,10 +1029,34 @@ fn rest_test_value(r: &cddlc_ir::MapRest, module: &IrModule, opts: &CodegenOptio
 /// A required member's default when an empty or zero one doesn't decode: its
 /// literal, or text its `.regexp` takes (dgtlrift/cddlc#351).
 fn required_default(f: &FieldDef, opts: &CodegenOptions) -> Option<String> {
+    // A repeated member that needs items has its fewest, each its type's
+    // default, so a default value encodes, nested too (RFC 8990's
+    // `divert-option = [O_DIVERT, +locator-option]`, dgtlrift/cddlc#438).
+    if f.occurrence.is_repeated() {
+        let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+        return (min > 0)
+            .then(|| format!("core::iter::repeat_with(Default::default).take({min}).collect()"));
+    }
     if let Some(lit) = field_literal(f) {
         return Some(literal_value_expr(lit, opts.no_std));
     }
-    regexp_value(f, opts).or_else(|| float_value(&f.ty, &f.constraints, 0.0))
+    regexp_value(f, opts)
+        .or_else(|| float_value(&f.ty, &f.constraints, 0.0))
+        .or_else(|| int_range_value(&f.ty, &f.constraints))
+}
+
+/// An integer inside a member's bounds, as a Rust literal, when 0 isn't
+/// (RFC 9171's `block-number: (uint .gt 1)` is 2, dgtlrift/cddlc#440).
+fn int_range_value(ty: &TypeRef, constraints: &[Constraint]) -> Option<String> {
+    let TypeRef::Primitive(p @ (Primitive::Uint | Primitive::Int)) = ty else {
+        return None;
+    };
+    match cddlc_codegen::constrained_sample(p, constraints)? {
+        cddlc_codegen::SampleValue::Uint(0) | cddlc_codegen::SampleValue::Int(0) => None,
+        cddlc_codegen::SampleValue::Uint(n) => Some(n.to_string()),
+        cddlc_codegen::SampleValue::Int(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// A float inside a member's or alias's bounds, as a Rust literal, when 0.0
@@ -1069,10 +1099,9 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
         w.line("#[deprecated]");
     }
 
-    let has_required_literal = s
-        .fields
-        .iter()
-        .any(|f| f.occurrence.is_required() && required_default(f, opts).is_some());
+    let has_required_literal = s.fields.iter().any(|f| {
+        !matches!(f.occurrence, Occurrence::Optional) && required_default(f, opts).is_some()
+    });
     if has_required_literal {
         w.line("#[derive(Debug, Clone, PartialEq)]");
     } else {
@@ -1129,7 +1158,7 @@ fn emit_struct(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, modul
         w.indent();
         for f in &s.fields {
             let val = match required_default(f, opts) {
-                Some(v) if f.occurrence.is_required() => v,
+                Some(v) if !matches!(f.occurrence, Occurrence::Optional) => v,
                 _ => "Default::default()".into(),
             };
             w.line(&format!("{}: {val},", field_ident(&f.name)));
@@ -2484,6 +2513,7 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
     if has_str {
         w.line("minicbor::data::Type::String => {");
         w.indent();
+        emit_earlier_named_probes(w, e, &|p| *p == Primitive::Tstr, module, opts);
         w.line("let s = d.str()?;");
         w.line("match s {");
         w.indent();
@@ -2530,6 +2560,7 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
         w.line("minicbor::data::Type::I8 | minicbor::data::Type::I16 |");
         w.line("minicbor::data::Type::I32 | minicbor::data::Type::I64 => {");
         w.indent();
+        emit_earlier_named_probes(w, e, &|p| is_integer(p), module, opts);
 
         // Collect integer variants and check if all are literal (named "VariantN")
         let int_vars: Vec<(&EnumVariant, i64)> = e
@@ -2715,33 +2746,7 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
                     }
                     continue;
                 }
-                w.line("{");
-                w.indent();
-                w.line("let mut probe = d.clone();");
-                if has_codec_fns(n, Some(module), opts) {
-                    w.line(&format!(
-                        "if let Ok(inner) = decode_{}(&mut probe, ctx) {{",
-                        to_snake_case(n)
-                    ));
-                } else {
-                    w.line(&format!(
-                        "if let Ok(inner) = <{} as Decode<'b, ()>>::decode(&mut probe, ctx) {{",
-                        to_pascal_case(n)
-                    ));
-                }
-                w.indent();
-                w.line("*d = probe;");
-                if is_boxed(&e.name, &v.ty, module) {
-                    w.line(&format!(
-                        "return Ok({enum_name}::{vname}(Box::new(inner)));"
-                    ));
-                } else {
-                    w.line(&format!("return Ok({enum_name}::{vname}(inner));"));
-                }
-                w.dedent();
-                w.line("}");
-                w.dedent();
-                w.line("}");
+                emit_named_probe(w, e, v, n, module, opts);
             }
         }
         match &any {
@@ -2764,6 +2769,69 @@ fn emit_enum_decode(w: &mut IndentWriter, e: &EnumDef, opts: &CodegenOptions, mo
     w.line("}");
     w.dedent();
     w.line("}");
+}
+
+/// Tries named variant `v` (of type `n`) of choice `e` on a probe decoder,
+/// returning it when it decodes.
+fn emit_named_probe(
+    w: &mut IndentWriter,
+    e: &EnumDef,
+    v: &EnumVariant,
+    n: &str,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
+    let enum_name = to_pascal_case(&e.name);
+    let vname = to_pascal_case(&v.name);
+    w.line("{");
+    w.indent();
+    w.line("let mut probe = d.clone();");
+    if has_codec_fns(n, Some(module), opts) {
+        w.line(&format!(
+            "if let Ok(inner) = decode_{}(&mut probe, ctx) {{",
+            to_snake_case(n)
+        ));
+    } else {
+        w.line(&format!(
+            "if let Ok(inner) = <{} as Decode<'b, ()>>::decode(&mut probe, ctx) {{",
+            to_pascal_case(n)
+        ));
+    }
+    w.indent();
+    w.line("*d = probe;");
+    if is_boxed(&e.name, &v.ty, module) {
+        w.line(&format!(
+            "return Ok({enum_name}::{vname}(Box::new(inner)));"
+        ));
+    } else {
+        w.line(&format!("return Ok({enum_name}::{vname}(inner));"));
+    }
+    w.dedent();
+    w.line("}");
+    w.dedent();
+    w.line("}");
+}
+
+/// The named variants of `e` before its first variant that `takes`: an
+/// earlier one that takes the item is the one it decodes as (RFC 9393's
+/// `$role /= tag-creator ... /= int / text`: 1 is `tag-creator`,
+/// dgtlrift/cddlc#444).
+fn emit_earlier_named_probes(
+    w: &mut IndentWriter,
+    e: &EnumDef,
+    takes: &dyn Fn(&Primitive) -> bool,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
+    for v in e
+        .variants
+        .iter()
+        .take_while(|v| !matches!(&v.ty, TypeRef::Primitive(p) if takes(p)))
+    {
+        if let TypeRef::Named(n) = &v.ty {
+            emit_named_probe(w, e, v, n, module, opts);
+        }
+    }
 }
 
 // ── Array ─────────────────────────────────────────────────────────────────────
@@ -4044,11 +4112,7 @@ fn emit_enum_roundtrip(
         ));
         // A map variant with the same members as an earlier one decodes as
         // that one, to the same encoding (dgtlrift/cddlc#192).
-        if e.variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module))
-        {
+        if cddlc_codegen::decodes_as_earlier(e, v, module) {
             w.line("assert_eq!(minicbor::to_vec(&decoded).expect(\"encode\"), buf);");
         } else {
             w.line("assert_eq!(original, decoded);");
@@ -4753,11 +4817,20 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
 
     let mut markers = Vec::new();
     let record = s.encoding == cddlc_ir::StructEncoding::Array;
+    // A repeated member that needs items defaults to its fewest, so a default
+    // value encodes (dgtlrift/cddlc#438): then `Default` is written out.
+    let needs_items = s
+        .fields
+        .iter()
+        .any(|f| cddlc_codegen::repeat_bounds(&f.occurrence).0 > 0);
+    let default = if needs_items { "" } else { ", Default" };
     if record {
         // A record is a JSON array: see `emit_record_json_impls`.
-        w.line("#[derive(Debug, Clone, PartialEq, Default)]");
+        w.line(&format!("#[derive(Debug, Clone, PartialEq{default})]"));
     } else {
-        w.line("#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]");
+        w.line(&format!(
+            "#[derive(Debug, Clone, PartialEq{default}, Serialize, Deserialize)]"
+        ));
         // A map has only the members its schema gives it (dgtlrift/cddlc#102).
         if s.rest.is_none() {
             w.line("#[serde(deny_unknown_fields)]");
@@ -4808,6 +4881,33 @@ fn emit_struct_json(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions, 
     w.dedent();
     w.line("}");
     w.blank();
+    if needs_items {
+        w.line(&format!("impl Default for {} {{", to_pascal_case(&s.name)));
+        w.indent();
+        w.line("fn default() -> Self {");
+        w.indent();
+        w.line("Self {");
+        w.indent();
+        for f in &s.fields {
+            let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+            let val = if min > 0 {
+                format!("core::iter::repeat_with(Default::default).take({min}).collect()")
+            } else {
+                "Default::default()".to_owned()
+            };
+            w.line(&format!("{}: {val},", field_ident(&f.name)));
+        }
+        if let Some(r) = &s.rest {
+            w.line(&format!("{}: Default::default(),", field_ident(&r.name)));
+        }
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+        w.blank();
+    }
     if record {
         emit_record_json_impls(w, s, &field_types, module);
         w.blank();
@@ -5758,11 +5858,93 @@ fn emit_roundtrip_tests_json(module: &IrModule, opts: &CodegenOptions) -> String
 }
 
 /// The CBOR half of a round trip: `original` through ciborium and back.
-fn emit_cbor_roundtrip(w: &mut IndentWriter, type_name: &str) {
+/// Not for a type `name` that reaches a record matched against its items
+/// holding a byte string: that record reads its items as JSON values first,
+/// which CBOR's byte strings aren't (RFC 8990's `response-message`,
+/// dgtlrift/cddlc#438).
+fn emit_cbor_roundtrip(
+    w: &mut IndentWriter,
+    type_name: &str,
+    name: &str,
+    module: Option<&IrModule>,
+) {
+    if module.is_some_and(|m| reaches_matched_bytes(name, m)) {
+        w.line("// Not through CBOR: a record here reads its items as JSON values.");
+        return;
+    }
     w.line("let mut cbor = Vec::new();");
     w.line("ciborium::into_writer(&original, &mut cbor).expect(\"encode cbor\");");
     w.line(&format!("let decoded: {type_name} = ciborium::from_reader(cbor.as_slice()).expect(\"decode cbor\");"));
     w.line("assert_eq!(original, decoded);");
+}
+
+/// Whether the type `name` reaches a record matched against its items
+/// (`record_backtracks`) that reaches a byte string.
+fn reaches_matched_bytes(name: &str, module: &IrModule) -> bool {
+    fn refs<'a>(t: &'a TypeRef, out: &mut Vec<&'a str>, bytes: &mut bool) {
+        match t {
+            TypeRef::Named(n) => out.push(n.as_str()),
+            TypeRef::Tagged(_, inner) => refs(inner, out, bytes),
+            TypeRef::Choice(cs) => cs.iter().for_each(|c| refs(c, out, bytes)),
+            TypeRef::Primitive(Primitive::Bstr) => *bytes = true,
+            TypeRef::Primitive(_) => {}
+        }
+    }
+    // The types `n` uses, and whether it holds a byte string itself.
+    let uses = |n: &str| -> (Vec<&str>, bool) {
+        let (mut out, mut bytes) = (Vec::new(), false);
+        match module.get(n) {
+            Some(TypeDef::Struct(s)) => {
+                s.fields
+                    .iter()
+                    .for_each(|f| refs(&f.ty, &mut out, &mut bytes));
+                for r in s.rest.iter().chain(&s.more_rests) {
+                    refs(&r.val_ty, &mut out, &mut bytes);
+                }
+            }
+            Some(TypeDef::Enum(e)) => e
+                .variants
+                .iter()
+                .for_each(|v| refs(&v.ty, &mut out, &mut bytes)),
+            Some(TypeDef::Array(a)) => refs(&a.element, &mut out, &mut bytes),
+            Some(TypeDef::Map(m)) => refs(&m.val_ty, &mut out, &mut bytes),
+            Some(TypeDef::Alias(a)) => refs(&a.ty, &mut out, &mut bytes),
+            None => {}
+        }
+        (out, bytes)
+    };
+    let reaches_bytes = |start: &str| {
+        let mut seen = HashSet::new();
+        let mut todo = vec![start];
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            let (next, bytes) = uses(n);
+            if bytes {
+                return true;
+            }
+            todo.extend(next);
+        }
+        false
+    };
+    let mut seen = HashSet::new();
+    let mut todo = vec![name];
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        if let Some(TypeDef::Struct(s)) = module.get(n) {
+            if s.encoding == cddlc_ir::StructEncoding::Array
+                && cddlc_codegen::record_backtracks(s)
+                && reaches_bytes(n)
+            {
+                return true;
+            }
+        }
+        todo.extend(uses(n).0);
+    }
+    false
 }
 
 fn emit_struct_roundtrip_json(
@@ -5784,7 +5966,7 @@ fn emit_struct_roundtrip_json(
             "let decoded = {type_name}::decode(&buf).expect(\"decode\");"
         ));
         w.line("assert_eq!(original, decoded);");
-        emit_cbor_roundtrip(w, &type_name);
+        emit_cbor_roundtrip(w, &type_name, &s.name, Some(module));
         w.dedent();
         w.line("}");
     }
@@ -5823,7 +6005,7 @@ fn emit_struct_roundtrip_json(
         "let decoded = {type_name}::decode(&buf).expect(\"decode\");"
     ));
     w.line("assert_eq!(original, decoded);");
-    emit_cbor_roundtrip(w, &type_name);
+    emit_cbor_roundtrip(w, &type_name, &s.name, Some(module));
     w.dedent();
     w.line("}");
 }
@@ -5842,7 +6024,7 @@ fn emit_enum_roundtrip_json(w: &mut IndentWriter, e: &EnumDef, module: &IrModule
         "let decoded = {type_name}::decode(&buf).expect(\"decode\");"
     ));
     w.line("assert_eq!(original, decoded);");
-    emit_cbor_roundtrip(w, &type_name);
+    emit_cbor_roundtrip(w, &type_name, &e.name, Some(module));
     w.dedent();
     w.line("}");
 
@@ -5900,11 +6082,7 @@ fn emit_enum_roundtrip_json(w: &mut IndentWriter, e: &EnumDef, module: &IrModule
         // apart from it on the wire (WebDriver BiDi's `PrintResult` and
         // `CaptureScreenshotResult`, both `{ data: text }`): it decodes as the
         // earlier one, to the same encoding (dgtlrift/cddlc#157).
-        let ambiguous = e
-            .variants
-            .iter()
-            .take_while(|x| x.name != v.name)
-            .any(|x| cddlc_codegen::same_map_shape(&x.ty, &v.ty, module));
+        let ambiguous = cddlc_codegen::decodes_as_earlier(e, v, module);
         if ambiguous {
             w.line("assert_eq!(decoded.encode(), buf);");
         } else {
@@ -5932,7 +6110,7 @@ fn emit_alias_roundtrip_json(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenO
         "let decoded = {type_name}::decode(&buf).expect(\"decode\");"
     ));
     w.line("assert_eq!(original, decoded);");
-    emit_cbor_roundtrip(w, &type_name);
+    emit_cbor_roundtrip(w, &type_name, &a.name, None);
     w.dedent();
     w.line("}");
 

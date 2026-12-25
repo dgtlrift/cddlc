@@ -584,7 +584,17 @@ impl<'m> LowerCtx<'m> {
     ) -> Result<TypeDef, IrError> {
         let mut variants = Vec::new();
         for (i, choice) in ty.choices.iter().enumerate() {
-            let t2 = &choice.node.base.node;
+            let mut t2 = &choice.node.base.node;
+            // A parenthesized alternative is the type inside: RFC 9171's
+            // `crc-value = (bstr .size 2) / (bstr .size 4)` was two `any`s
+            // (dgtlrift/cddlc#441). Its control operators go as an
+            // unparenthesized alternative's do.
+            while let (Type2::Group(g), true) = (t2, choice.node.ops.is_empty()) {
+                match paren_type_of(&g.node).map(|t| t.choices.as_slice()) {
+                    Some([inner]) => t2 = &inner.node.base.node,
+                    _ => break,
+                }
+            }
             let (var_name, type_ref, constraints) = self.classify_enum_variant(t2, i, name)?;
             variants.push(EnumVariant {
                 name: var_name,

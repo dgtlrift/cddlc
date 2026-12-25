@@ -36,3 +36,15 @@ fn a_deep_value_that_cannot_recur_is_built_in_full() {
         "{g}"
     );
 }
+
+/// Where the nesting stops, a required table is an empty `Map`, not `{}`,
+/// which isn't iterable (RFC 8927's `properties: { + tstr => schema }`,
+/// dgtlrift/cddlc#442).
+#[test]
+fn a_nested_table_ends_empty() {
+    let g = generate(
+        "top = [a: l1, n: uint]\nl1 = [a: l2, n: uint]\nl2 = [a: l3, n: uint]\nl3 = [a: l4, n: uint]\nl4 = [a: l5, n: uint]\nl5 = [a: l6, n: uint]\nl6 = { m: { * tstr => node } }\nnode = { kids: { + tstr => node } } / { leaf: uint }\n",
+    );
+    assert!(g.contains("{ kids: new Map() } as NodeAlt0"), "{g}");
+    assert!(!g.contains("{} as NodeAlt0Kids"), "{g}");
+}

@@ -57,8 +57,9 @@ impl Backend for CBackend {
         // A rule whose `<rule>_t` the C library or the runtime already has
         // (`mode_t`, `time_t`, `cbor_str_t`) is `<module>_<rule>_t`
         // (dgtlrift/cddlc#154).
-        let renamed =
+        let mut renamed =
             cddlc_codegen::rename_types(module, &cddlc_codegen::c_reserved_renames(module));
+        rename_keyword_members(&mut renamed);
         let module = &renamed;
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
@@ -1234,7 +1235,45 @@ fn emit_c_fill_value(
     module: &IrModule,
     depth: usize,
 ) {
+    // An `any` holds the CBOR null item: an empty one is no item (RFC 9393's
+    // `signed-coswid1`, two `any`s without the COSE rules, dgtlrift/cddlc#444).
+    if matches!(ty, TypeRef::Primitive(Primitive::Any)) {
+        let data = format!("_{}_cbor", var.replace(['.', '>', '-', '[', ']'], "_"));
+        w.line(&format!("static const uint8_t {data}[1] = {{0xf6}};"));
+        w.line(&format!("{var}.ptr = {data};"));
+        w.line(&format!("{var}.len = 1;"));
+        return;
+    }
     let TypeRef::Named(n) = ty else { return };
+    // Through aliases a step at a time: a tagged or constrained one wraps its
+    // type's value in `value` (`emit_alias_decl`; RFC 9052's
+    // `COSE_Sign_Tagged = #6.98(COSE_Sign)`), a plain one is a typedef.
+    if let Some(TypeDef::Alias(a)) = module.get(n) {
+        if let TypeRef::Named(_) = &a.ty {
+            if a.tagged.is_none() && a.constraints.is_empty() {
+                emit_c_fill_value(w, var, &a.ty, module, depth);
+                return;
+            }
+            if c_alias_pinned(a).is_none() {
+                emit_c_fill_value(w, &format!("{var}.value"), &a.ty, module, depth);
+                return;
+            }
+        }
+    }
+    // An alias of `any` holds the null item too, in `value` when tagged or
+    // constrained (RFC 8727's `BYTE = eb64legacy`, `#6.22(any)`,
+    // dgtlrift/cddlc#437).
+    if let Some(TypeDef::Alias(a)) = module.get(resolve_named(n, module)) {
+        if matches!(effective_primitive(&a.ty), Some(Primitive::Any)) {
+            let held = if a.tagged.is_some() || !a.constraints.is_empty() {
+                format!("{var}.value")
+            } else {
+                var.to_owned()
+            };
+            emit_c_fill_value(w, &held, &TypeRef::Primitive(Primitive::Any), module, depth);
+            return;
+        }
+    }
     // An alias pinned to a literal holds it (RFC 9115's
     // `mandatory-wildcard = "**"`, in `wildcard`).
     if let Some(TypeDef::Alias(a)) = module.get(resolve_named(n, module)) {
@@ -1247,7 +1286,7 @@ fn emit_c_fill_value(
             && matches!(effective_primitive(&a.ty), Some(Primitive::Tstr))
         {
             if let Some(t) = cddlc_codegen::regexp_text_sample(&a.constraints) {
-                let data = format!("_{}_text", var.replace(['.', '>', '-'], "_"));
+                let data = format!("_{}_text", var.replace(['.', '>', '-', '[', ']'], "_"));
                 w.line(&format!(
                     "static const char {data}[{}] = {};",
                     t.len().max(1),
@@ -1259,7 +1298,7 @@ fn emit_c_fill_value(
             }
         }
     }
-    let data = format!("_{}_data", var.replace(['.', '>', '-'], "_"));
+    let data = format!("_{}_data", var.replace(['.', '>', '-', '[', ']'], "_"));
     if let Some(k) = tstr_size_constraint_for(n, module) {
         w.line(&format!(
             "static const char {data}[{k}] = {};",
@@ -1275,11 +1314,56 @@ fn emit_c_fill_value(
         w.line(&format!("{var}.value.len = {k};"));
         return;
     }
-    if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth < 4) {
-        let Some(v) = e.variants.first() else { return };
-        if indirect(&e.name, &v.ty, module) {
-            return;
+    // A record's required members pinned to a literal hold it, and its
+    // choice and record members are filled the same way.
+    if let (Some(TypeDef::Struct(st)), true) = (module.get(resolve_named(n, module)), depth < 4) {
+        for f in st.fields.iter() {
+            // A repeated member that needs items has its fewest, each like
+            // the first (RFC 8990's `divert-option = [O_DIVERT,
+            // +locator-option]`, dgtlrift/cddlc#438).
+            if f.occurrence.is_repeated() {
+                let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+                if min == 0 || indirect(&st.name, &f.ty, module) {
+                    continue;
+                }
+                let m = format!("{var}.{}", to_snake_case(&f.name));
+                if matches!(f.ty, TypeRef::Named(_)) {
+                    emit_c_fill_value(w, &format!("{m}[0]"), &f.ty, module, depth + 1);
+                }
+                w.line(&format!(
+                    "for (size_t i = 1; i < {min}; i++) {m}[i] = {m}[0];"
+                ));
+                w.line(&format!("{m}_count = {min};"));
+                continue;
+            }
+            if !f.occurrence.is_required() {
+                continue;
+            }
+            let m = format!("{var}.{}", to_snake_case(&f.name));
+            if let Some(t) = text_literal_of(f) {
+                w.line(&format!(
+                    "{m} = (cbor_str_t){{ {}, {} }};",
+                    q_lit(t),
+                    t.len()
+                ));
+            } else if let Some(x) = scalar_literal_of(f).or_else(|| int_range_sample(f)) {
+                w.line(&format!("{m} = {x};"));
+            } else if matches!(f.ty, TypeRef::Named(_)) && !indirect(&st.name, &f.ty, module) {
+                emit_c_fill_value(w, &m, &f.ty, module, depth + 1);
+            }
         }
+        return;
+    }
+    if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth < 4) {
+        // The first alternative that holds its value in place: a pointer one
+        // has nothing to point at here.
+        let Some(v) = e
+            .variants
+            .iter()
+            .find(|v| !indirect(&e.name, &v.ty, module))
+        else {
+            return;
+        };
         w.line(&format!(
             "{var}.tag = {}_{};",
             to_screaming_snake(&e.name),
@@ -1305,6 +1389,7 @@ fn emit_c_fill_target(
     ty: &TypeRef,
     module: &IrModule,
     depth: usize,
+    json: bool,
 ) {
     let Some(n) = named_of(ty).map(|n| resolve_named(n, module)) else {
         return;
@@ -1318,20 +1403,32 @@ fn emit_c_fill_target(
                     to_screaming_snake(&v.name)
                 );
                 w.line(&format!("{var}.tag = {vconst};"));
+            } else if !json {
+                // Every variant a named type: the first, with its literals
+                // (webdriver-bidi's `script.LocalValue` is a `ChannelValue`,
+                // `type: "channel"`, dgtlrift/cddlc#443). CBOR's text only:
+                // JSON's is a `char[]`.
+                emit_c_fill_value(w, var, ty, module, depth);
             }
         }
         Some(TypeDef::Struct(s)) if depth < 4 => {
+            // Its other required members hold their values too (RFC 8727's
+            // `Indicator`, whose `IndicatorID` is a `.regexp` text,
+            // dgtlrift/cddlc#437). CBOR's text only: JSON's is a `char[]`.
+            if !json {
+                emit_c_fill_value(w, var, ty, module, depth);
+            }
             for f in s.fields.iter().filter(|f| f.occurrence.is_required()) {
                 if !indirect(&s.name, &f.ty, module) || named_or_null(&f.ty).is_some() {
                     continue;
                 }
                 let target = format!(
                     "{}_{}",
-                    var.replace(['.', '>', '-'], "_"),
+                    var.replace(['.', '>', '-', '[', ']'], "_"),
                     to_snake_case(&f.name)
                 );
                 w.line(&format!("static {} {target};", ptr_type(&f.ty, module)));
-                emit_c_fill_target(w, &target, &f.ty, module, depth + 1);
+                emit_c_fill_target(w, &target, &f.ty, module, depth + 1, json);
                 w.line(&format!("{var}.{} = &{target};", to_snake_case(&f.name)));
             }
         }
@@ -3342,9 +3439,9 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
     for (_, def) in &module.types {
         match def {
             TypeDef::Struct(s) => emit_c_struct_test(&mut w, s, &pfx, module, opts),
-            TypeDef::Alias(a) => emit_c_alias_test(&mut w, a, &pfx, opts),
+            TypeDef::Alias(a) => emit_c_alias_test(&mut w, a, &pfx, module, opts),
             TypeDef::Array(a) => emit_c_array_test(&mut w, a, &pfx, opts),
-            TypeDef::Enum(e) => emit_c_enum_test(&mut w, e, &pfx, module, opts),
+            TypeDef::Enum(e) => emit_c_enum_test(&mut w, e, &e.name, &pfx, module, opts),
             TypeDef::Map(m) => emit_c_map_test(&mut w, m, &pfx, opts),
         }
         w.blank();
@@ -3396,6 +3493,11 @@ fn emit_c_struct_test(
                 ));
             } else if let Some(n) = bstr_size_constraint_for(n, module) {
                 w.line(&format!("static const uint8_t _{fname}_data[{n}] = {{0}};"));
+            } else if let Some(t) = tstr_regexp_sample_for(n, module) {
+                w.line(&format!(
+                    "static const char _{fname}_data[] = {};",
+                    q_lit(&t)
+                ));
             }
         }
         match effective_primitive(&f.ty) {
@@ -3448,7 +3550,7 @@ fn emit_c_struct_test(
                 "static {} _{fname}_target;",
                 ptr_type(&f.ty, module)
             ));
-            emit_c_fill_target(w, &format!("_{fname}_target"), &f.ty, module, 0);
+            emit_c_fill_target(w, &format!("_{fname}_target"), &f.ty, module, 0, false);
             w.line(&format!("original.{fname} = &_{fname}_target;"));
             continue;
         }
@@ -3463,6 +3565,20 @@ fn emit_c_struct_test(
         } else {
             to_snake_case(&f.name)
         };
+        // A `T / null` member of a choice or record holds a `T` (RFC 8990's
+        // `transport-proto / null`, whose alternatives are 6 and 17;
+        // dgtlrift/cddlc#438).
+        if let Some(t @ TypeRef::Named(n)) = named_or_null(&f.ty) {
+            if !indirect(&s.name, &f.ty, module)
+                && matches!(
+                    module.get(resolve_named(n, module)),
+                    Some(TypeDef::Enum(_) | TypeDef::Struct(_))
+                )
+            {
+                emit_c_fill_value(w, &format!("original.{fname}"), t, module, 0);
+                continue;
+            }
+        }
         if let TypeRef::Named(n) = &f.ty {
             if let Some(n) =
                 tstr_size_constraint_for(n, module).or_else(|| bstr_size_constraint_for(n, module))
@@ -3471,12 +3587,34 @@ fn emit_c_struct_test(
                 w.line(&format!("original.{fname}.value.len = {n};"));
                 continue;
             }
-            // A member of an alias pinned to a literal holds it.
+            if let Some(t) = tstr_regexp_sample_for(n, module) {
+                w.line(&format!("original.{fname}.value.ptr = _{base}_data;"));
+                w.line(&format!("original.{fname}.value.len = {};", t.len()));
+                continue;
+            }
+            // A member of an alias pinned to a literal holds it; of an alias
+            // of `any`, the null item.
             if let Some(TypeDef::Alias(a)) = module.get(resolve_named(n, module)) {
+                if matches!(effective_primitive(&a.ty), Some(Primitive::Any)) {
+                    emit_c_fill_value(w, &format!("original.{fname}"), &f.ty, module, 0);
+                    continue;
+                }
                 if let Some(set) = c_alias_pinned(a) {
                     w.line(&format!("original.{fname}.value = {set};"));
                     continue;
                 }
+            }
+            // A choice or record member holds a value of it whose members
+            // pinned to a literal hold it (RFC 9171's `destination: eid`,
+            // an `[uri-code: 1, ...]`; dgtlrift/cddlc#441).
+            if !indirect(&s.name, &f.ty, module)
+                && matches!(
+                    module.get(resolve_named(n, module)),
+                    Some(TypeDef::Enum(_) | TypeDef::Struct(_))
+                )
+            {
+                emit_c_fill_value(w, &format!("original.{fname}"), &f.ty, module, 0);
+                continue;
             }
         }
         match effective_primitive(&f.ty) {
@@ -3657,7 +3795,41 @@ fn emit_c_struct_test(
     w.line("}");
 }
 
-fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &CodegenOptions) {
+/// The record or choice a plain alias (no constraints, no tag) stands for,
+/// through other plain aliases (`ext-data-previous-node = eid`): C declares
+/// each a typedef of it.
+fn plain_alias_target<'a>(a: &'a AliasDef, module: &'a IrModule) -> Option<&'a TypeDef> {
+    let mut a = a;
+    for _ in 0..16 {
+        if !a.constraints.is_empty() || a.tagged.is_some() {
+            return None;
+        }
+        let TypeRef::Named(n) = &a.ty else {
+            return None;
+        };
+        match module.get(n)? {
+            TypeDef::Alias(next) => a = next,
+            t @ (TypeDef::Struct(_) | TypeDef::Enum(_)) => return Some(t),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn emit_c_alias_test(
+    w: &mut IndentWriter,
+    a: &AliasDef,
+    pfx: &str,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
+    // A plain alias of a choice is that choice's type, and tested as it is:
+    // its zero value isn't one when an alternative pins a member (RFC 9171's
+    // `eid = $eid .within eid-structure`, dgtlrift/cddlc#441).
+    if let Some(TypeDef::Enum(e)) = plain_alias_target(a, module) {
+        emit_c_enum_test(w, e, &a.name, pfx, module, opts);
+        return;
+    }
     let type_name = to_snake_case(&a.name);
     w.line(&format!(
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
@@ -3677,7 +3849,20 @@ fn emit_c_alias_test(w: &mut IndentWriter, a: &AliasDef, pfx: &str, _opts: &Code
         .filter(|_| matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)));
 
     w.line(&format!("static {type_name}_t original = {{0}};"));
-    if let Some(set) = c_alias_pinned(a) {
+    // A plain alias of a record is that record (a typedef): its literal and
+    // ranged members hold their values (RFC 9171's `payload-block =
+    // payload-block-structure .within ...`, dgtlrift/cddlc#440).
+    // So is a plain alias of any other named type, a `.regexp` text say
+    // (RFC 8727's `IDREFType = IDtype`, dgtlrift/cddlc#437).
+    if matches!(plain_alias_target(a, module), Some(TypeDef::Struct(_)))
+        || (a.constraints.is_empty() && a.tagged.is_none() && matches!(a.ty, TypeRef::Named(_)))
+    {
+        emit_c_fill_value(w, "original", &a.ty, module, 0);
+    } else if a.tagged.is_some() && a.constraints.is_empty() && matches!(a.ty, TypeRef::Named(_)) {
+        // A tagged alias wraps its type's value, filled as that type's is
+        // (RFC 9393's `tagged-coswid<signed-coswid1>`, dgtlrift/cddlc#444).
+        emit_c_fill_value(w, "original.value", &a.ty, module, 0);
+    } else if let Some(set) = c_alias_pinned(a) {
         w.line(&format!("original.value = {set};"));
     } else if let Some(max) = a.constraints.iter().find_map(|c| match c {
         // A negative-only integer (`nint`): zero isn't one (dgtlrift/cddlc#136).
@@ -3823,14 +4008,17 @@ fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOp
     w.line("}");
 }
 
+/// The roundtrip test of choice `e`, as the type `name` (its own, or an
+/// alias's).
 fn emit_c_enum_test(
     w: &mut IndentWriter,
     e: &EnumDef,
+    name: &str,
     pfx: &str,
     module: &IrModule,
     _opts: &CodegenOptions,
 ) {
-    let type_name = to_snake_case(&e.name);
+    let type_name = to_snake_case(name);
     w.line(&format!(
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
     ));
@@ -3850,7 +4038,7 @@ fn emit_c_enum_test(
         // (dgtlrift/cddlc#156).
         if indirect(&e.name, &v.ty, module) {
             w.line(&format!("static {} _target;", ptr_type(&v.ty, module)));
-            emit_c_fill_target(w, "_target", &v.ty, module, 0);
+            emit_c_fill_target(w, "_target", &v.ty, module, 0, false);
             w.line(&format!(
                 "original.value.{} = &_target;",
                 to_snake_case(&v.name)
@@ -3912,6 +4100,99 @@ fn emit_c_enum_test(
     ));
     w.dedent();
     w.line("}");
+}
+
+/// Sets each repeated member of record `var` to the fewest items it needs,
+/// and the same in its required record members, to a few levels: RFC 8990's
+/// `divert-option` in `response-message` needs a `locator-option`.
+fn emit_c_json_counts(
+    w: &mut IndentWriter,
+    var: &str,
+    s: &StructDef,
+    module: &IrModule,
+    depth: usize,
+) {
+    for f in &s.fields {
+        let m = format!("{var}.{}", to_snake_case(&f.name));
+        if f.occurrence.is_repeated() {
+            let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
+            if min > 0 {
+                w.line(&format!("{m}_count = {min};"));
+            }
+        } else if f.occurrence.is_required() && depth < 4 && !indirect(&s.name, &f.ty, module) {
+            if let TypeRef::Named(n) = &f.ty {
+                if let Some(TypeDef::Struct(inner)) = module.get(resolve_named(n, module)) {
+                    emit_c_json_counts(w, &m, inner, module, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+/// C's keywords, which a member can't be named.
+const C_KEYWORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "bool",
+    "true",
+    "false",
+    "alignas",
+    "alignof",
+    "nullptr",
+    "static_assert",
+    "thread_local",
+];
+
+/// Members whose C name is a keyword are `<name>_`: RFC 8927's `enum: [+ tstr]`
+/// was `enum_t enum;` (dgtlrift/cddlc#442). A member's key on the wire is its
+/// own, so only the C name changes.
+fn rename_keyword_members(module: &mut IrModule) {
+    let fix = |name: &mut smol_str::SmolStr| {
+        if C_KEYWORDS.contains(&to_snake_case(name).as_str()) {
+            *name = format!("{name}_").into();
+        }
+    };
+    for def in module.types.values_mut() {
+        if let TypeDef::Struct(st) = def {
+            st.fields.iter_mut().for_each(|f| fix(&mut f.name));
+            st.rest
+                .iter_mut()
+                .chain(st.more_rests.iter_mut())
+                .for_each(|r| fix(&mut r.name));
+        }
+    }
 }
 
 // ── C type helpers ────────────────────────────────────────────────────────────
@@ -3976,7 +4257,8 @@ fn effective_primitive(ty: &TypeRef) -> Option<&Primitive> {
 /// If `type_name` resolves to a `bytes .size N` alias (N > 0), return
 /// `Some(N)` (RFC 9164's `ipv6-address = bytes .size 16`).
 fn bstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize> {
-    match module.types.get(type_name)? {
+    // Through plain aliases (RFC 8727's `IDREFType = IDtype`, dgtlrift/cddlc#437).
+    match module.types.get(resolve_named(type_name, module))? {
         TypeDef::Alias(a) if matches!(effective_primitive(&a.ty), Some(Primitive::Bstr)) => a
             .constraints
             .iter()
@@ -3992,13 +4274,26 @@ fn bstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize>
 
 /// If `type_name` resolves to a `tstr .size N` alias, return `Some(N)`.
 fn tstr_size_constraint_for(type_name: &str, module: &IrModule) -> Option<usize> {
-    match module.types.get(type_name)? {
+    // Through plain aliases (RFC 8727's `IDREFType = IDtype`, dgtlrift/cddlc#437).
+    match module.types.get(resolve_named(type_name, module))? {
         TypeDef::Alias(a) if matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)) => {
             a.constraints.iter().find_map(|c| match c {
                 Constraint::SizeExact(n) => Some(*n),
                 Constraint::SizeRange { min: Some(n), .. } => Some(*n),
                 _ => None,
             })
+        }
+        _ => None,
+    }
+}
+
+/// Text a member of `type_name` takes, when that's a `tstr .regexp` alias
+/// (RFC 9290's `tag38-ltag`, dgtlrift/cddlc#439): empty text wouldn't match.
+fn tstr_regexp_sample_for(type_name: &str, module: &IrModule) -> Option<String> {
+    // Through plain aliases (RFC 8727's `IDREFType = IDtype`, dgtlrift/cddlc#437).
+    match module.types.get(resolve_named(type_name, module))? {
+        TypeDef::Alias(a) if matches!(&a.ty, TypeRef::Primitive(Primitive::Tstr)) => {
+            cddlc_codegen::regexp_text_sample(&a.constraints)
         }
         _ => None,
     }
@@ -4022,6 +4317,19 @@ fn text_literal_of(f: &cddlc_ir::FieldDef) -> Option<&str> {
 }
 
 /// The C value of a bool or integer member pinned to one literal, if any.
+/// An integer inside a member's bounds, when 0 isn't (RFC 9171's
+/// `block-number: (uint .gt 1)`, dgtlrift/cddlc#440).
+fn int_range_sample(f: &cddlc_ir::FieldDef) -> Option<String> {
+    let TypeRef::Primitive(p @ (Primitive::Uint | Primitive::Int)) = &f.ty else {
+        return None;
+    };
+    match cddlc_codegen::constrained_sample(p, &f.constraints)? {
+        cddlc_codegen::SampleValue::Uint(n) if n != 0 => Some(format!("{n}U")),
+        cddlc_codegen::SampleValue::Int(n) if n != 0 => Some(format!("{n}")),
+        _ => None,
+    }
+}
+
 fn scalar_literal_of(f: &cddlc_ir::FieldDef) -> Option<String> {
     f.constraints.iter().find_map(|c| match c {
         Constraint::Eq(cddlc_ir::LiteralValue::Bool(b)) => Some(b.to_string()),
@@ -5461,6 +5769,23 @@ fn emit_json_enum_impl(
             ));
         }
     }
+    // A boolean is the first `bool` alternative's (RFC 9290's
+    // `tag38-direction`, dgtlrift/cddlc#439).
+    if let Some(v) = e
+        .variants
+        .iter()
+        .find(|v| matches!(&v.ty, TypeRef::Primitive(Primitive::Bool)))
+    {
+        let vconst = format!(
+            "{}_{}",
+            to_screaming_snake(&e.name),
+            to_screaming_snake(&v.name)
+        );
+        let vsnake = to_snake_case(&v.name);
+        w.line(&format!(
+            "if (cJSON_IsBool(j)) {{ out->tag = {vconst}; out->value.{vsnake} = cJSON_IsTrue(j); return true; }}"
+        ));
+    }
     w.line("if (cJSON_IsString(j)) {");
     w.indent();
     w.line("const char* s = cJSON_GetStringValue(j);");
@@ -5894,20 +6219,13 @@ fn emit_json_type_test(
                     "static {} _{fname}_target;",
                     ptr_type(&f.ty, module)
                 ));
-                emit_c_fill_target(w, &format!("_{fname}_target"), &f.ty, module, 0);
+                emit_c_fill_target(w, &format!("_{fname}_target"), &f.ty, module, 0, true);
                 w.line(&format!("original.{fname} = &_{fname}_target;"));
             }
             // A repeated member gets as many (zeroed) items as it needs
-            // (dgtlrift/cddlc#134).
-            for f in s.fields.iter().filter(|f| f.occurrence.is_repeated()) {
-                let min = cddlc_codegen::repeat_bounds(&f.occurrence).0;
-                if min > 0 {
-                    w.line(&format!(
-                        "original.{}_count = {min};",
-                        to_snake_case(&f.name)
-                    ));
-                }
-            }
+            // (dgtlrift/cddlc#134), a required record member's too
+            // (dgtlrift/cddlc#438).
+            emit_c_json_counts(w, "original", s, module, 0);
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
             w.line(&format!("static {ctype} decoded = {{0}};"));
@@ -5935,11 +6253,25 @@ fn emit_json_type_test(
                 .filter(|v| indirect(&e.name, &v.ty, module))
             {
                 w.line(&format!("static {} _target;", ptr_type(&v.ty, module)));
-                emit_c_fill_target(w, "_target", &v.ty, module, 0);
+                emit_c_fill_target(w, "_target", &v.ty, module, 0, true);
                 w.line(&format!(
                     "original.value.{} = &_target;",
                     to_snake_case(&v.name)
                 ));
+            }
+            // A first alternative that's a record has the items its repeated
+            // members need (RFC 8990's `response-message`, dgtlrift/cddlc#438).
+            if let Some(v) = e
+                .variants
+                .first()
+                .filter(|v| !indirect(&e.name, &v.ty, module))
+            {
+                if let TypeRef::Named(n) = &v.ty {
+                    if let Some(TypeDef::Struct(inner)) = module.get(resolve_named(n, module)) {
+                        let var = format!("original.value.{}", to_snake_case(&v.name));
+                        emit_c_json_counts(w, &var, inner, module, 0);
+                    }
+                }
             }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");

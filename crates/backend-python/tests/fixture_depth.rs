@@ -44,3 +44,14 @@ fn a_deep_value_that_cannot_recur_is_built_in_full() {
     let g = generate(DEEP);
     assert!(g.contains("f=L6(g=Leaf.make_Alt1(LeafAlt1(field_5="), "{g}");
 }
+
+/// An alias doesn't nest: past the depth where the nesting stops it's its
+/// type's value, not None (RFC 8990's `IPPROTO_TCP = 6`, dgtlrift/cddlc#438).
+#[test]
+fn a_deep_alias_is_its_value() {
+    let g = generate(
+        "top = [a: l1, n: uint]\nl1 = [a: l2, n: uint]\nl2 = [a: l3, n: uint]\nl3 = [a: l4, n: uint]\nl4 = [a: l5, n: uint]\nl5 = [a: l6, n: uint]\nl6 = [p: proto, n: uint]\nproto = tcp / udp\ntcp = 6\nudp = 17\n",
+    );
+    assert!(!g.contains("Proto.make_Tcp(None)"), "{g}");
+    assert!(g.contains("Proto.make_Tcp(Tcp(value=6))"), "{g}");
+}
