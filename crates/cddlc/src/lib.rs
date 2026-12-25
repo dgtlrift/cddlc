@@ -29,6 +29,14 @@
 //!
 //! Without a build script, [`load`] gives a schema's IR and [`generate`] the files
 //! for it, in memory.
+//!
+//! Each language's backend is a Cargo feature (`rust`, `c`, `cpp`, `csharp`,
+//! `nodejs`, `python`, `dart`, `go`, `java`, `lua`, `php`, `swift`, and `schema`
+//! for JSON Schema and Zod; dgtlrift/cddlc#333). The defaults, `cli` and
+//! `all-languages`, give the command and every language; a `build.rs` that
+//! generates Rust only takes `default-features = false, features = ["rust"]`.
+//! A language whose feature is off is an error from [`generate`], naming the
+//! feature ([`feature`]).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -208,24 +216,70 @@ pub fn flatten(module: &cddlc_parser::CddlModule) -> String {
 /// The files `opts.lang`'s backend generates for `module`, as `cddlc generate`
 /// writes them (paths relative to the output directory).
 pub fn generate(module: &IrModule, opts: &CodegenOptions) -> Result<Vec<GeneratedFile>, Error> {
+    #[allow(unused_imports)]
     use cddlc_codegen::Backend;
-    let out = match opts.lang {
-        Language::Rust => backend_rust::RustBackend.generate(module, opts),
-        Language::C => backend_c::CBackend.generate(module, opts),
-        Language::Cpp => backend_cpp::CppBackend.generate(module, opts),
-        Language::CSharp => backend_csharp::CSharpBackend.generate(module, opts),
-        Language::NodeJs => backend_nodejs::NodeJsBackend.generate(module, opts),
-        Language::Python => backend_python::PythonBackend.generate(module, opts),
-        Language::Dart => backend_dart::DartBackend.generate(module, opts),
-        Language::Go => backend_go::GoBackend.generate(module, opts),
-        Language::Java => backend_java::JavaBackend.generate(module, opts),
-        Language::Lua => backend_lua::LuaBackend.generate(module, opts),
-        Language::Php => backend_php::PhpBackend.generate(module, opts),
-        Language::Swift => backend_swift::SwiftBackend.generate(module, opts),
-        Language::Zod => backend_schema::ZodBackend.generate(module, opts),
-        Language::JsonSchema => backend_schema::JsonSchemaBackend.generate(module, opts),
-    };
-    out.map(|o| o.files).map_err(Error::new)
+    #[allow(dead_code)]
+    fn files<E: fmt::Display>(
+        out: Result<cddlc_codegen::CodegenOutput, E>,
+    ) -> Result<Vec<GeneratedFile>, Error> {
+        out.map(|o| o.files).map_err(Error::new)
+    }
+    let _ = module;
+    #[allow(unreachable_patterns)]
+    match opts.lang {
+        #[cfg(feature = "rust")]
+        Language::Rust => files(backend_rust::RustBackend.generate(module, opts)),
+        #[cfg(feature = "c")]
+        Language::C => files(backend_c::CBackend.generate(module, opts)),
+        #[cfg(feature = "cpp")]
+        Language::Cpp => files(backend_cpp::CppBackend.generate(module, opts)),
+        #[cfg(feature = "csharp")]
+        Language::CSharp => files(backend_csharp::CSharpBackend.generate(module, opts)),
+        #[cfg(feature = "nodejs")]
+        Language::NodeJs => files(backend_nodejs::NodeJsBackend.generate(module, opts)),
+        #[cfg(feature = "python")]
+        Language::Python => files(backend_python::PythonBackend.generate(module, opts)),
+        #[cfg(feature = "dart")]
+        Language::Dart => files(backend_dart::DartBackend.generate(module, opts)),
+        #[cfg(feature = "go")]
+        Language::Go => files(backend_go::GoBackend.generate(module, opts)),
+        #[cfg(feature = "java")]
+        Language::Java => files(backend_java::JavaBackend.generate(module, opts)),
+        #[cfg(feature = "lua")]
+        Language::Lua => files(backend_lua::LuaBackend.generate(module, opts)),
+        #[cfg(feature = "php")]
+        Language::Php => files(backend_php::PhpBackend.generate(module, opts)),
+        #[cfg(feature = "swift")]
+        Language::Swift => files(backend_swift::SwiftBackend.generate(module, opts)),
+        #[cfg(feature = "schema")]
+        Language::Zod => files(backend_schema::ZodBackend.generate(module, opts)),
+        #[cfg(feature = "schema")]
+        Language::JsonSchema => files(backend_schema::JsonSchemaBackend.generate(module, opts)),
+        lang => Err(Error::new(format!(
+            "cddlc was built without the `{}` feature, which {lang:?} needs (dgtlrift/cddlc#333)",
+            feature(lang)
+        ))),
+    }
+}
+
+/// The Cargo feature that a language's backend is behind (dgtlrift/cddlc#333).
+pub fn feature(lang: Language) -> &'static str {
+    match lang {
+        Language::Rust => "rust",
+        Language::C => "c",
+        Language::Cpp => "cpp",
+        Language::CSharp => "csharp",
+        Language::NodeJs => "nodejs",
+        Language::Python => "python",
+        Language::Dart => "dart",
+        Language::Go => "go",
+        Language::Java => "java",
+        Language::Lua => "lua",
+        Language::Php => "php",
+        Language::Swift => "swift",
+        Language::Zod => "schema",
+        Language::JsonSchema => "schema",
+    }
 }
 
 /// Generates code from a `build.rs`: see the [crate] docs.

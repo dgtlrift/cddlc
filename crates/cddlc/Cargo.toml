@@ -12,27 +12,51 @@ categories  = ["encoding", "development-tools::build-utils"]
 [[bin]]
 name = "cddlc"
 path = "src/main.rs"
+required-features = ["cli"]
+
+# One feature per backend (dgtlrift/cddlc#333): a build.rs or xtask that
+# generates one or two languages compiles only those. The defaults are the
+# command and every language.
+[features]
+default       = ["cli", "all-languages"]
+# The command: also `cddlc validate`, `cddlc sample` and the interop suites.
+cli           = ["dep:clap", "dep:cddlc-validate", "dep:backend-interop", "all-languages"]
+all-languages = ["rust", "c", "cpp", "csharp", "nodejs", "python", "dart", "go", "java", "lua", "php", "swift", "schema"]
+rust          = ["dep:backend-rust"]
+c             = ["dep:backend-c"]
+cpp           = ["dep:backend-cpp"]
+csharp        = ["dep:backend-csharp"]
+nodejs        = ["dep:backend-nodejs"]
+python        = ["dep:backend-python"]
+dart          = ["dep:backend-dart"]
+go            = ["dep:backend-go"]
+java          = ["dep:backend-java"]
+lua           = ["dep:backend-lua"]
+php           = ["dep:backend-php"]
+swift         = ["dep:backend-swift"]
+# JSON Schema and Zod.
+schema        = ["dep:backend-schema"]
 
 [dependencies]
 cddlc-parser  = { workspace = true }
 cddlc-ir      = { workspace = true }
 cddlc-codegen = { workspace = true }
-backend-rust  = { workspace = true }
-backend-c     = { workspace = true }
-backend-cpp   = { workspace = true }
-backend-csharp = { workspace = true }
-backend-nodejs = { workspace = true }
-backend-python = { workspace = true }
-backend-dart   = { workspace = true }
-backend-go     = { workspace = true }
-backend-java   = { workspace = true }
-backend-lua    = { workspace = true }
-backend-php    = { workspace = true }
-backend-swift  = { workspace = true }
-backend-schema = { workspace = true }
-backend-interop = { workspace = true }
-cddlc-validate  = { workspace = true }
-clap          = { version = "4", features = ["derive"] }
+backend-rust  = { workspace = true, optional = true }
+backend-c     = { workspace = true, optional = true }
+backend-cpp   = { workspace = true, optional = true }
+backend-csharp = { workspace = true, optional = true }
+backend-nodejs = { workspace = true, optional = true }
+backend-python = { workspace = true, optional = true }
+backend-dart   = { workspace = true, optional = true }
+backend-go     = { workspace = true, optional = true }
+backend-java   = { workspace = true, optional = true }
+backend-lua    = { workspace = true, optional = true }
+backend-php    = { workspace = true, optional = true }
+backend-swift  = { workspace = true, optional = true }
+backend-schema = { workspace = true, optional = true }
+backend-interop = { workspace = true, optional = true }
+cddlc-validate  = { workspace = true, optional = true }
+clap          = { version = "4", features = ["derive"], optional = true }
 serde_json    = { workspace = true }
 ciborium      = { workspace = true }
 sha2          = { workspace = true }

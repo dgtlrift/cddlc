@@ -28,6 +28,12 @@ jobs:
       run: cargo build --verbose
     - name: Run tests
       run: cargo test --verbose
+    # One Cargo feature per backend (dgtlrift/cddlc#333): the library builds
+    # with none, and with one a language left out is a clear error.
+    - name: The library with only some backends
+      run: |
+        cargo check -p cddlc --lib --no-default-features
+        cargo test -p cddlc --no-default-features --features rust --test features
 
   # Spelling, in the code, docs and messages (crate-ci/typos, pinned;
   # _typos.toml says what it skips; dgtlrift/cddlc#334). The generated code's

@@ -95,7 +95,8 @@ The `cddlc` crate is also a library. In a `build.rs`, `cddlc::Build` generates a
 into `OUT_DIR` and reruns when the schema or anything it imports changes:
 
 ```rust
-// build.rs  ([build-dependencies] cddlc = "1"; [dependencies] minicbor = { version = "2.3", features = ["derive", "alloc"] })
+// build.rs  ([build-dependencies] cddlc = { version = "1.4", default-features = false, features = ["rust"] };
+//            [dependencies] minicbor = { version = "2.3", features = ["derive", "alloc"] })
 fn main() {
     cddlc::Build::new().file("schema/sensor.cddl").generate().expect("cddlc");
 }
@@ -115,6 +116,10 @@ generated.
 [`crates/cddlc`](crates/cddlc/README.md). [docs/build-rs.md](docs/build-rs.md) is a guide for
 integrators: what regenerates when, generating code for other languages from the same schema,
 and the `.gitignore` entries that keep the generated files out of version control.
+
+Each language is a Cargo feature of the `cddlc` crate (`rust`, `nodejs`, `python`, ...,
+`schema` for JSON Schema and Zod), so a build script compiles only the backends it uses;
+the defaults, `cli` and `all-languages`, give the command and every language (#333).
 
 ### Build from source
 
