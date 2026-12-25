@@ -392,7 +392,10 @@ fn build_cmake(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -> B
     // Build
     let build = run_cmd(
         Command::new("cmake")
-            .args(["--build", ".", "--parallel"])
+            // Visual Studio's generator builds several configurations: name
+            // one, and the same one for CTest (dgtlrift/cddlc#215). Make and
+            // Ninja ignore both.
+            .args(["--build", ".", "--parallel", "--config", "Debug"])
             .current_dir(&build_dir),
     );
     if !build.status.success() {
@@ -408,7 +411,7 @@ fn build_cmake(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -> B
     // Run tests via CTest
     let test = run_cmd(
         Command::new("ctest")
-            .arg("--output-on-failure")
+            .args(["--output-on-failure", "-C", "Debug"])
             .current_dir(&build_dir),
     );
     let ms = t0.elapsed().as_millis() as u64;

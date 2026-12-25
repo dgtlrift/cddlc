@@ -4491,6 +4491,9 @@ FetchContent_Declare(cjson
 set(ENABLE_CJSON_TEST   OFF CACHE BOOL "" FORCE)
 set(ENABLE_CJSON_UTILS  OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS   OFF CACHE BOOL "" FORCE)
+# cJSON's own warning flags: under MSVC they include /Za, which MSVC refuses
+# beside /std:c11 (dgtlrift/cddlc#215).
+set(ENABLE_CUSTOM_COMPILER_FLAGS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(cjson)
 
 add_library({name}_json
