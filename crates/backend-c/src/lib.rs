@@ -170,6 +170,28 @@ const NANOCBOR_MACOS_COMPAT_H: &str = r#"/* Stand-in for Linux's <endian.h>, whi
 #define htole16(x) (x)
 #define htole32(x) (x)
 #define htole64(x) (x)
+#if defined(_MSC_VER) && !defined(__clang__)
+/* nanocbor's decoder checks lengths with __builtin_add_overflow, a GCC/Clang
+ * builtin. It adds two non-negative values into an unsigned destination of 1,
+ * 2, 4 or 8 bytes; this does the same. */
+#include <stddef.h>
+#include <stdint.h>
+static __inline int cddlc_add_overflow(unsigned long long a, unsigned long long b,
+                                       void *r, size_t n)
+{
+    unsigned long long s = a + b;
+    int over = s < a;
+    switch (n) {
+    case 1: *(uint8_t *)r = (uint8_t)s; over |= s > UINT8_MAX; break;
+    case 2: *(uint16_t *)r = (uint16_t)s; over |= s > UINT16_MAX; break;
+    case 4: *(uint32_t *)r = (uint32_t)s; over |= s > UINT32_MAX; break;
+    default: *(uint64_t *)r = (uint64_t)s; break;
+    }
+    return over;
+}
+#define __builtin_add_overflow(a, b, r) \
+    cddlc_add_overflow((unsigned long long)(a), (unsigned long long)(b), (r), sizeof(*(r)))
+#endif
 #endif
 "#;
 
@@ -4207,7 +4229,7 @@ fn emit_c_json_counts(
     }
 }
 
-/// C's keywords, which a member can't be named.
+/// C's keywords (and MSVC's), which a member can't be named.
 const C_KEYWORDS: &[&str] = &[
     "auto",
     "break",
@@ -4251,6 +4273,23 @@ const C_KEYWORDS: &[&str] = &[
     "nullptr",
     "static_assert",
     "thread_local",
+    // MSVC's single-underscore spellings of its own keywords (`_try` is
+    // `__try`), dgtlrift/cddlc#215.
+    "_asm",
+    "_based",
+    "_cdecl",
+    "_declspec",
+    "_except",
+    "_fastcall",
+    "_finally",
+    "_inline",
+    "_int8",
+    "_int16",
+    "_int32",
+    "_int64",
+    "_leave",
+    "_stdcall",
+    "_try",
 ];
 
 /// Members whose C name is a keyword are `<name>_`: RFC 8927's `enum: [+ tstr]`
@@ -4575,6 +4614,11 @@ fn emit_struct_decl_json(
             n.member_t, n.field
         ));
         w.line(&format!("size_t {}_count;", n.field));
+    }
+    // As in emit_struct_decl: ISO C (and MSVC) wants a member in every struct
+    // (dgtlrift/cddlc#215).
+    if s.fields.is_empty() && s.rest.is_none() && s.more_rests.is_empty() {
+        w.line("char _unused; /* a map with no members: C needs one */");
     }
     w.dedent();
     w.line(&format!("}} {type_name}_t;"));

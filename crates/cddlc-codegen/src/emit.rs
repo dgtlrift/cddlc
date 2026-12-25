@@ -1852,6 +1852,23 @@ const CPP_KEYWORDS: &[&str] = &[
     "while",
     "xor",
     "xor_eq",
+    // MSVC's single-underscore spellings of its own keywords (`_try` is
+    // `__try`), dgtlrift/cddlc#215.
+    "_asm",
+    "_based",
+    "_cdecl",
+    "_declspec",
+    "_except",
+    "_fastcall",
+    "_finally",
+    "_inline",
+    "_int8",
+    "_int16",
+    "_int32",
+    "_int64",
+    "_leave",
+    "_stdcall",
+    "_try",
 ];
 
 /// A C++ identifier for a CDDL name: snake_case, with a trailing `_` when

@@ -296,6 +296,10 @@ pub fn build_rust(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -
         Command::new("cargo")
             .arg("test")
             .current_dir(&crate_dir)
+            // Short: `<work>\<schema>\<schema>-cbor\target\debug\build\<schema>-cbor\
+            // <hash>\out\<schema>-<hash>.exe` passed MSVC link.exe's 260-character
+            // limit under test-all.sh on Windows (dgtlrift/cddlc#215).
+            .env("CARGO_TARGET_DIR", work_dir.join("t"))
             .env("CARGO_NET_OFFLINE", "false"),
     );
     let ms = t0.elapsed().as_millis() as u64;
