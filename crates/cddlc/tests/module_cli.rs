@@ -10,7 +10,7 @@ fn cddlc(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         // Found beside the file, or in the built-in collection.
-        .env("CDDL_INCLUDE_PATH", ".:")
+        .env("CDDL_INCLUDE_PATH", if cfg!(windows) { ".;" } else { ".:" })
         .output()
         .unwrap()
 }

@@ -430,7 +430,7 @@ a whole line, starting `;#`, with nothing after it.
   without the prefix in an `import ... from` is also there by its own name.
 - **Where modules are found:** a module is a file name, as `<name>` or `<name>.cddl`: beside the
   importing file, then in each `--include-dir`, then in each directory of `CDDL_INCLUDE_PATH`
-  (colon-separated; default `.:`). An empty entry there is cddlc's built-in collection: the CDDL
+  (separated as `PATH` is: by `:`, or `;` on Windows; default `.:`, `.;` on Windows). An empty entry there is cddlc's built-in collection: the CDDL
   of published RFCs, by name (`rfc9052`, `rfc9171`, `rfc9237`, ...), from the published-schema
   corpus. `CDDL_INCLUDE_PATH=.` leaves it out.
 - A module's own directives are carried out first, so its rules include what it imports.

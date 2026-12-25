@@ -621,6 +621,11 @@ pub fn build_java(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -
         .map(|f| work_dir.join(Path::new(&f.path).parent().unwrap_or(Path::new("."))))
         .unwrap_or_else(|| work_dir.to_path_buf());
 
+    // On Windows, Maven builds at once in one ~/.m2 collide over its files
+    // (locked while open; "zip file is empty", AccessDeniedException), so
+    // they run one at a time there (dgtlrift/cddlc#215).
+    static MVN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = cfg!(windows).then(|| MVN.lock().unwrap_or_else(|e| e.into_inner()));
     let t0 = std::time::Instant::now();
     let out = run_cmd(
         script_cmd("mvn")

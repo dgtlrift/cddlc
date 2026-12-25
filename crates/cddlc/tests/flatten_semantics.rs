@@ -9,7 +9,7 @@ fn run(args: &[&str], dir: &Path) -> Option<Vec<u8>> {
     let out = Command::new(env!("CARGO_BIN_EXE_cddlc"))
         .args(args)
         .current_dir(dir)
-        .env("CDDL_INCLUDE_PATH", ".:")
+        .env("CDDL_INCLUDE_PATH", if cfg!(windows) { ".;" } else { ".:" })
         .output()
         .unwrap();
     out.status.success().then_some(out.stdout)

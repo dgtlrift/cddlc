@@ -279,15 +279,19 @@ impl<'a> Loader<'a> {
 
     /// Finds a directive's module (`rfc9052`): beside the importing file,
     /// then in each `--include-dir`, then in each directory of
-    /// `CDDL_INCLUDE_PATH` (colon-separated; an empty entry is the built-in
-    /// collection of RFC modules; the default is `.:`), as `<name>` or
+    /// `CDDL_INCLUDE_PATH` (separated as PATH is, by `:`, or `;` on Windows;
+    /// an empty entry is the built-in collection of RFC modules; the default
+    /// is `.:`, `.;` on Windows), as `<name>` or
     /// `<name>.cddl`. Its key, and its source when it's built in.
     fn find_module(
         &self,
         name: &str,
         from_file: &Path,
     ) -> Result<(PathBuf, Option<&'static str>), LoadError> {
-        let env = std::env::var("CDDL_INCLUDE_PATH").unwrap_or_else(|_| ".:".to_owned());
+        // Separated as PATH is: `:`, and `;` on Windows, where a directory can
+        // hold a `:` (`C:\lib`; dgtlrift/cddlc#215).
+        let default = if cfg!(windows) { ".;" } else { ".:" };
+        let env = std::env::var_os("CDDL_INCLUDE_PATH").unwrap_or_else(|| default.into());
         let mut dirs: Vec<Option<PathBuf>> = Vec::new();
         if let Some(parent) = from_file.parent() {
             if !parent.as_os_str().is_empty() && !parent.starts_with("<cddlc>") {
@@ -295,10 +299,7 @@ impl<'a> Loader<'a> {
             }
         }
         dirs.extend(self.include_dirs.iter().cloned().map(Some));
-        dirs.extend(
-            env.split(':')
-                .map(|d| (!d.is_empty()).then(|| PathBuf::from(d))),
-        );
+        dirs.extend(std::env::split_paths(&env).map(|d| (!d.as_os_str().is_empty()).then_some(d)));
         for dir in dirs {
             match dir {
                 Some(dir) => {
@@ -328,7 +329,7 @@ impl<'a> Loader<'a> {
             path: from_file.to_owned(),
             message: format!(
                 "cannot find module '{name}' (beside it, in --include-dir, or in CDDL_INCLUDE_PATH, \
-                 whose default `.:` also searches the built-in RFC modules: {})",
+                 whose default `.:` (`.;` on Windows) also searches the built-in RFC modules: {})",
                 crate::rfc_modules::names().collect::<Vec<_>>().join(", ")
             ),
         })

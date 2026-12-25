@@ -55,7 +55,19 @@ impl SourceRef {
         let path = base
             .and_then(|b| self.path.strip_prefix(b).ok())
             .unwrap_or(&self.path);
-        format!("cddl: {}:{}: {}", path.display(), self.line, self.text)
+        format!("cddl: {}:{}: {}", slash_path(path), self.line, self.text)
+    }
+}
+
+/// A path as generated code shows it: with `/` between its parts on every OS,
+/// so the code doesn't depend on where it was generated (dgtlrift/cddlc#215,
+/// dgtlrift/cddlc#217).
+pub fn slash_path(path: &std::path::Path) -> String {
+    let s = path.display().to_string();
+    if std::path::MAIN_SEPARATOR == '/' {
+        s
+    } else {
+        s.replace(std::path::MAIN_SEPARATOR, "/")
     }
 }
 

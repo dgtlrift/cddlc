@@ -14,6 +14,12 @@ on:
     branches: [ "main" ]
     types: [ opened, synchronize, reopened, labeled ]
 
+# Opening a PR with the label fires `opened` and `labeled` at once: one run
+# per PR, the newest, so the two don't wait on each other for macOS runners.
+concurrency:
+  group: platforms-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
