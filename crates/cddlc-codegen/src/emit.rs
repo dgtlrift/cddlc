@@ -862,18 +862,37 @@ pub fn map_with_several_rests(module: &cddlc_ir::IrModule) -> Option<&str> {
     })
 }
 
-/// Refuses a map with more than one member with a computed key for a backend
-/// that doesn't hold one yet (`ok` false; dgtlrift/cddlc#136).
+/// Refuses, in JSON, a map with more than one member with a computed key when
+/// one of their keys isn't plain text (`* ("a" / "b") => any`): JSON's keys
+/// are all text, and the backends route them by each key's `.regexp` and
+/// `.size` only (dgtlrift/cddlc#136).
 pub fn check_several_rests(
     module: &cddlc_ir::IrModule,
     lang: &str,
-    ok: bool,
+    opts: &crate::CodegenOptions,
 ) -> Result<(), crate::CodegenError> {
-    match map_with_several_rests(module) {
-        Some(name) if !ok => Err(crate::CodegenError::new(format!(
-            "'{name}': the {lang} backend can't yet hold a map with more than one member with a computed key (dgtlrift/cddlc#136)"
+    if !opts.is_json() {
+        return Ok(());
+    }
+    let text = |r: &cddlc_ir::MapRest| {
+        matches!(
+            r.key_ty,
+            cddlc_ir::TypeRef::Primitive(cddlc_ir::Primitive::Tstr)
+        )
+    };
+    let refused = module.types.values().find_map(|d| match d {
+        cddlc_ir::TypeDef::Struct(s)
+            if !s.more_rests.is_empty() && !s.rest.iter().chain(&s.more_rests).all(text) =>
+        {
+            Some(s.name.as_str())
+        }
+        _ => None,
+    });
+    match refused {
+        Some(name) => Err(crate::CodegenError::new(format!(
+            "'{name}': the {lang} backend can't yet hold, in JSON, a map with more than one member with a computed key unless their keys are all text (dgtlrift/cddlc#136)"
         ))),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 

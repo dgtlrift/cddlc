@@ -169,6 +169,10 @@ pub struct MapRest {
     /// when a named member is already called `extra`).
     pub name: SmolStr,
     pub key_ty: TypeRef,
+    /// The constraints of a text key's alias, kept when `key_ty` is resolved
+    /// to `tstr` (`* (tstr .regexp "x-.*") => any`): an entry whose key breaks
+    /// them goes to a later member with a computed key (dgtlrift/cddlc#136).
+    pub key_constraints: Vec<Constraint>,
     pub val_ty: TypeRef,
     pub occurrence: Occurrence,
 }

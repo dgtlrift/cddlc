@@ -231,7 +231,14 @@ pub fn module_regexps(m: &crate::IrModule) -> Vec<(String, String, RegexpDfa)> {
     };
     for t in m.types.values() {
         match t {
-            TypeDef::Struct(s) => s.fields.iter().for_each(|f| add(&f.constraints)),
+            TypeDef::Struct(s) => {
+                s.fields.iter().for_each(|f| add(&f.constraints));
+                // A text key's (dgtlrift/cddlc#136).
+                s.rest
+                    .iter()
+                    .chain(&s.more_rests)
+                    .for_each(|r| add(&r.key_constraints));
+            }
             TypeDef::Enum(e) => e.variants.iter().for_each(|v| add(&v.constraints)),
             TypeDef::Alias(a) => add(&a.constraints),
             TypeDef::Array(_) | TypeDef::Map(_) => {}

@@ -36,7 +36,7 @@ impl Backend for CSharpBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "C#", true)?;
-        cddlc_codegen::check_several_rests(module, "C# (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "C#", opts)?;
         // A rule whose class would clash with a member of its JSON converter
         // (`write` → `Write`) is `<module>-<rule>` (dgtlrift/cddlc#191).
         let renamed =
@@ -445,7 +445,15 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
     // the serializer's extension data carries them as JSON elements, which a
     // non-public property converts to and from the values' type. Several
     // members with computed keys each hold their own (dgtlrift/cddlc#136).
-    for r in s.rest.iter().chain(&s.more_rests) {
+    if opts.is_json() && !s.more_rests.is_empty() {
+        emit_routed_rests_json(w, s, &type_name, opts);
+    }
+    for r in s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .filter(|_| !(opts.is_json() && !s.more_rests.is_empty()))
+    {
         w.line("/// <summary>The map's other entries.</summary>");
         let pname = to_pascal_case(&r.name);
         if opts.is_json() {
@@ -2098,8 +2106,18 @@ fn emit_routed_rests(
             Some(max) => format!("rest{i}.Count < {max} && "),
             None => String::new(),
         };
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| {
+                cs_constraint_check(c, &format!("k{i}"), &TypeRef::Primitive(Primitive::Tstr))
+            })
+            .map(|c| format!(" && {c}"))
+            .collect();
         w.line(&format!(
-            "if ({room}Cddl_.TryKey(() => DecodeKey{i}(new CborReader(keyBytes, reader.ConformanceMode)), out var k{i}))"
+            "if ({room}Cddl_.TryKey(() => DecodeKey{i}(new CborReader(keyBytes, reader.ConformanceMode)), out var k{i}){key_ok})"
         ));
         w.line("{");
         w.indent();
@@ -2122,6 +2140,124 @@ fn emit_routed_rests(
         "throw Cddl_.Fail({}, Cddl_.Seg(key));",
         q_lit(&format!("no other members ({type_name})"))
     ));
+}
+
+/// JSON's members with computed keys when there are several
+/// (dgtlrift/cddlc#136): one extension-data property carries the other
+/// entries as JSON elements. Writing puts each member's entries in turn;
+/// reading gives each, in the order it was written, to the first member whose
+/// key's `.regexp` and `.size` it meets and that has room for it, then checks
+/// each has its fewest entries.
+fn emit_routed_rests_json(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    type_name: &str,
+    opts: &CodegenOptions,
+) {
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    for r in &rests {
+        w.line("/// <summary>Other entries, those the members before it don't take.</summary>");
+        w.line("[JsonIgnore]");
+        w.line(&format!(
+            "public Dictionary<string, {}> {} {{ get; set; }} = new();",
+            cs_typeref(&r.val_ty, opts),
+            to_pascal_case(&r.name)
+        ));
+    }
+    w.line("[JsonExtensionData]");
+    w.line("[JsonInclude]");
+    w.line("internal Dictionary<string, JsonElement>? CddlcOtherJson { get; set; }");
+    let named: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| q_lit(&cddlc_codegen::field_key_json(&f.key)))
+        .collect();
+    w.line("void IJsonOnSerializing.OnSerializing()");
+    w.line("{");
+    w.indent();
+    w.line("CddlcOtherJson = new();");
+    for r in &rests {
+        let pname = to_pascal_case(&r.name);
+        w.line(&format!("foreach (var kv in {pname})"));
+        w.line("{");
+        w.indent();
+        // A named member's key isn't one of the other entries: it would be
+        // written twice.
+        if !named.is_empty() {
+            w.line(&format!(
+                "if (kv.Key is {}) throw new JsonException($\"{type_name}: other entry '{{kv.Key}}' is a named member's key\");",
+                named.join(" or ")
+            ));
+        }
+        w.line(&format!(
+            "CddlcOtherJson[kv.Key] = JsonDocument.Parse({}).RootElement.Clone();",
+            cs_json_to_bytes(&r.val_ty, "kv.Value", opts)
+        ));
+        w.dedent();
+        w.line("}");
+    }
+    w.dedent();
+    w.line("}");
+    w.line("void IJsonOnDeserialized.OnDeserialized()");
+    w.line("{");
+    w.indent();
+    for r in &rests {
+        w.line(&format!("{} = new();", to_pascal_case(&r.name)));
+    }
+    w.line("foreach (var kv in CddlcOtherJson ?? new())");
+    w.line("{");
+    w.indent();
+    let mut taken_all = false;
+    for r in &rests {
+        let pname = to_pascal_case(&r.name);
+        let mut conds: Vec<String> = Vec::new();
+        if let Some(max) = cddlc_ir::member_bounds(&r.occurrence).1 {
+            conds.push(format!("{pname}.Count < {max}"));
+        }
+        conds.extend(r.key_constraints.iter().filter_map(|c| {
+            cs_constraint_check(c, "kv.Key", &TypeRef::Primitive(Primitive::Tstr))
+        }));
+        let read = format!(
+            "{pname}[kv.Key] = {};",
+            cs_json_from_element(&r.val_ty, "kv.Value", opts)
+        );
+        // A member that takes any key takes the rest.
+        if conds.is_empty() {
+            w.line(&read);
+            taken_all = true;
+            break;
+        }
+        w.line(&format!("if ({})", conds.join(" && ")));
+        w.line("{");
+        w.indent();
+        w.line(&read);
+        w.line("continue;");
+        w.dedent();
+        w.line("}");
+    }
+    if !taken_all {
+        w.line(&format!(
+            "throw new JsonException($\"{type_name}: no other members take '{{kv.Key}}'\");"
+        ));
+    }
+    w.dedent();
+    w.line("}");
+    for r in &rests {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            w.line(&format!(
+                "if ({}.Count < {min}) throw new JsonException({});",
+                to_pascal_case(&r.name),
+                q_lit(&format!(
+                    "{type_name}: at least {min} entries for '{}'",
+                    r.name
+                ))
+            ));
+        }
+    }
+    w.line("CddlcOtherJson = null;");
+    w.dedent();
+    w.line("}");
 }
 
 /// Whether an integer's constraints leave it only negative values: `nint`.
@@ -4674,7 +4810,7 @@ fn emit_struct_tests(
 /// the members before it don't take (dgtlrift/cddlc#136): a primitive key
 /// each; the first member gets one more when `explicit`.
 fn emit_test_rests(w: &mut IndentWriter, s: &StructDef, explicit: bool, opts: &CodegenOptions) {
-    if s.more_rests.is_empty() || opts.is_json() {
+    if s.more_rests.is_empty() {
         return;
     }
     for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
@@ -4684,6 +4820,9 @@ fn emit_test_rests(w: &mut IndentWriter, s: &StructDef, explicit: bool, opts: &C
             .filter_map(|j| {
                 let base = 1000 + 100 * n + j;
                 let k = match &r.key_ty {
+                    TypeRef::Primitive(Primitive::Tstr) => {
+                        q_lit(&cddlc_codegen::rest_text_key(s, n, j))
+                    }
                     _ if text_rest(r) => q_lit(&format!("other-key-{n}-{j}")),
                     TypeRef::Primitive(Primitive::Uint) => format!("{base}UL"),
                     TypeRef::Primitive(Primitive::Int) => format!("-{base}L"),

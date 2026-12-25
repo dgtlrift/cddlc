@@ -35,7 +35,7 @@ impl Backend for CBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "C", true)?;
-        cddlc_codegen::check_several_rests(module, "C (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "C", opts)?;
         for def in module.types.values() {
             let TypeDef::Struct(s) = def else { continue };
             if s.more_rests.is_empty() {
@@ -427,6 +427,23 @@ fn wire_order_names(s: &StructDef, module: &IrModule) -> WireOrderNames {
     }
 }
 
+/// The enum of a map's computed members, for its wire order.
+fn emit_wire_member_enum(w: &mut IndentWriter, s: &StructDef, n: &WireOrderNames, type_name: &str) {
+    w.line(&format!(
+        "/* A computed member of {type_name}_t, in its wire order. */"
+    ));
+    w.line("typedef enum {");
+    w.indent();
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    for (i, r) in rests.iter().enumerate() {
+        let sep = if i + 1 < rests.len() { "," } else { "" };
+        w.line(&format!("{}{sep}", wire_member_const(n, r)));
+    }
+    w.dedent();
+    w.line(&format!("}} {};", n.member_t));
+    w.blank();
+}
+
 /// The constant naming a computed member in a map's wire order.
 fn wire_member_const(n: &WireOrderNames, r: &cddlc_ir::MapRest) -> String {
     format!("{}_{}", n.constant, to_screaming_snake(&r.name))
@@ -438,19 +455,7 @@ fn emit_struct_decl(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts
     // (dgtlrift/cddlc#136).
     let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(s, module));
     if let Some(n) = &wire {
-        w.line(&format!(
-            "/* A computed member of {type_name}_t, in its wire order. */"
-        ));
-        w.line("typedef enum {");
-        w.indent();
-        let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
-        for (i, r) in rests.iter().enumerate() {
-            let sep = if i + 1 < rests.len() { "," } else { "" };
-            w.line(&format!("{}{sep}", wire_member_const(n, r)));
-        }
-        w.dedent();
-        w.line(&format!("}} {};", n.member_t));
-        w.blank();
+        emit_wire_member_enum(w, s, n, &type_name);
     }
     emit_c_doc(w, s.doc.as_deref());
     w.line(&format!("typedef struct {{"));
@@ -2333,7 +2338,15 @@ fn emit_c_routed_rests(
         w.line(&format!("{} k;", rest_key_c(r, opts)));
         w.line("nanocbor_value_t kd = key_start;");
         let test = c_try_key(&r.key_ty, "k", "&kd", pfx).expect("checked in generate");
-        w.line(&format!("if ({test}) {{"));
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| c_constraint_check(c, "k", &Primitive::Tstr))
+            .map(|c| format!(" && {c}"))
+            .collect();
+        w.line(&format!("if ({test}{key_ok}) {{"));
         w.indent();
         w.line(&format!(
             "if (out->{rname}_count >= {cap}) {{ if (cb && cb->on_error) cb->on_error(ctx, ({pfx}_field_err_t){{{pfx_upper}_ERR_OVERFLOW, \"{rname}\", 0}}); return -1; }}"
@@ -3304,7 +3317,39 @@ fn c_constraint_check(c: &Constraint, val_expr: &str, p: &Primitive) -> Option<S
 /// of a text against it (dgtlrift/cddlc#351): C has no regular expressions
 /// of its own, so the tables are those `cddlc validate`'s engine builds.
 fn emit_regexps(w: &mut IndentWriter, module: &IrModule) {
-    let res = cddlc_codegen::module_regexps(module);
+    emit_regexp_tables(w, cddlc_codegen::module_regexps(module));
+}
+
+/// The text keys' `.regexp`s of the module's maps with several computed
+/// members, which JSON checks to route their entries (dgtlrift/cddlc#136).
+fn key_regexps(module: &IrModule) -> Vec<(String, String, cddlc_codegen::RegexpDfa)> {
+    let mut out: Vec<(String, String, cddlc_codegen::RegexpDfa)> = Vec::new();
+    for def in module.types.values() {
+        let TypeDef::Struct(s) = def else { continue };
+        if s.more_rests.is_empty() {
+            continue;
+        }
+        for r in s.rest.iter().chain(&s.more_rests) {
+            for c in &r.key_constraints {
+                if let Constraint::Regexp {
+                    pattern,
+                    hook: None,
+                } = c
+                {
+                    if out.iter().all(|(_, p, _)| p != pattern) {
+                        if let Some(d) = cddlc_codegen::RegexpDfa::new(pattern) {
+                            out.push((cddlc_codegen::regexp_name(pattern), pattern.clone(), d));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The tables and functions of [`emit_regexps`] for `res`.
+fn emit_regexp_tables(w: &mut IndentWriter, res: Vec<(String, String, cddlc_codegen::RegexpDfa)>) {
     if res.is_empty() {
         return;
     }
@@ -3673,7 +3718,7 @@ fn emit_c_struct_test(
                     TypeRef::Primitive(Primitive::Uint) => format!("{base}U"),
                     TypeRef::Primitive(Primitive::Int) => format!("-{base}"),
                     TypeRef::Primitive(Primitive::Tstr) => {
-                        let t = format!("other-key-{n}-{j}");
+                        let t = cddlc_codegen::rest_text_key(s, n, j);
                         format!("(cbor_str_t){{ {}, {} }}", q_lit(&t), t.len())
                     }
                     _ => continue,
@@ -4433,8 +4478,14 @@ fn emit_struct_decl_json(
     module: &IrModule,
     opts: &CodegenOptions,
 ) {
-    emit_c_doc(w, s.doc.as_deref());
     let type_name = to_snake_case(&s.name);
+    // The computed members, to say which one each other entry went to
+    // (dgtlrift/cddlc#136).
+    let wire = (!s.more_rests.is_empty()).then(|| wire_order_names(s, module));
+    if let Some(n) = &wire {
+        emit_wire_member_enum(w, s, n, &type_name);
+    }
+    emit_c_doc(w, s.doc.as_deref());
     w.line("typedef struct {");
     w.indent();
     for f in &s.fields {
@@ -4460,21 +4511,37 @@ fn emit_struct_decl_json(
             w.line(&format!("bool {fname}_null;"));
         }
     }
-    // The map's other entries (dgtlrift/cddlc#82).
-    if let Some(r) = &s.rest {
-        let cap = capacity_value(
-            r.occurrence
-                .capacity()
-                .unwrap_or(&Capacity::Bounded(opts.max_array)),
-            opts.max_array,
-        );
+    // The map's other entries (dgtlrift/cddlc#82); with several members with
+    // computed keys, each holds those it takes (dgtlrift/cddlc#136).
+    for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+        let cap = rest_cap(r, opts);
         let rname = to_snake_case(&r.name);
-        w.line("/* The map's other entries. */");
+        if i == 0 {
+            w.line("/* The map's other entries. */");
+        } else {
+            w.line("/* Other entries the members before it don't take. */");
+        }
         w.line(&format!(
             "struct {{ json_str_t key; {} value; }} {rname}[{cap}];",
             typeref_to_c_json(&r.val_ty)
         ));
         w.line(&format!("size_t {rname}_count;"));
+    }
+    if let Some(n) = &wire {
+        let cap: usize = s
+            .rest
+            .iter()
+            .chain(&s.more_rests)
+            .map(|r| rest_cap(r, opts))
+            .sum();
+        w.line("/* The order the other entries were decoded in: the member each went to");
+        w.line(" * and its index there. Decoding sets it; encoding doesn't read it, so");
+        w.line(" * after changing the entries, change it to match or clear it. */");
+        w.line(&format!(
+            "struct {{ {} member; size_t index; }} {}[{cap}];",
+            n.member_t, n.field
+        ));
+        w.line(&format!("size_t {}_count;", n.field));
     }
     w.dedent();
     w.line(&format!("}} {type_name}_t;"));
@@ -4715,6 +4782,10 @@ fn emit_source_json(module: &IrModule, opts: &CodegenOptions) -> String {
     }
     w.line(&format!("#include \"{name}.h\""));
     w.blank();
+    if !key_regexps(module).is_empty() {
+        emit_regexp_tables(&mut w, key_regexps(module));
+        w.blank();
+    }
     if module_matches_records(module) {
         w.line("#include <math.h>");
         w.blank();
@@ -4935,7 +5006,8 @@ fn emit_json_struct_impl(
             }
         }
     }
-    if let Some(r) = &s.rest {
+    // Each computed member's entries in turn (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         let rname = to_snake_case(&r.name);
         let val_expr = json_value_expr(&r.val_ty, &format!("obj->{rname}[i].value"), mod_name);
         w.line(&format!("for (size_t i = 0; i < obj->{rname}_count; i++) cJSON_AddItemToObject(j, obj->{rname}[i].key, {val_expr});"));
@@ -4998,7 +5070,9 @@ fn emit_json_struct_impl(
         }
     }
     // Keys no member has are the map's other entries.
-    if let Some(r) = &s.rest {
+    if !s.more_rests.is_empty() {
+        emit_json_routed_rests(w, s, module, mod_name, opts);
+    } else if let Some(r) = &s.rest {
         let rname = to_snake_case(&r.name);
         let cap = capacity_value(
             r.occurrence
@@ -5042,6 +5116,93 @@ fn emit_json_struct_impl(
 
     emit_json_encode_decode(w, &pfx, &ctype);
     let _ = opts;
+}
+
+/// JSON's [`emit_c_routed_rests`]: an object's keys are all text, so each
+/// entry no named member takes goes to the first computed member, in schema
+/// order, whose key's `.regexp` and `.size` it meets and that has room for it;
+/// then each must have its fewest entries (dgtlrift/cddlc#136).
+fn emit_json_routed_rests(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    module: &IrModule,
+    mod_name: &str,
+    opts: &CodegenOptions,
+) {
+    let wire = wire_order_names(s, module);
+    let named: Vec<String> = s
+        .fields
+        .iter()
+        .map(|f| {
+            format!(
+                "strcmp(item->string, {}) == 0",
+                q_lit(&cddlc_codegen::field_key_json(&f.key))
+            )
+        })
+        .collect();
+    w.line("cJSON* item; cJSON_ArrayForEach(item, j) {");
+    w.indent();
+    if !named.is_empty() {
+        w.line(&format!("if ({}) continue;", named.join(" || ")));
+    }
+    w.line("struct { const char *ptr; size_t len; } k = { item->string, strlen(item->string) };");
+    w.line("(void)k;");
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let rname = to_snake_case(&r.name);
+        let cap = rest_cap(r, opts);
+        let mut conds: Vec<String> = Vec::new();
+        if let Some(max) = cddlc_ir::member_bounds(&r.occurrence).1 {
+            conds.push(format!("out->{rname}_count < {max}"));
+        }
+        conds.extend(
+            r.key_constraints
+                .iter()
+                .filter_map(|c| c_constraint_check(c, "k", &Primitive::Tstr)),
+        );
+        let cond = if conds.is_empty() {
+            "1".to_owned()
+        } else {
+            conds.join(" && ")
+        };
+        w.line(&format!("if ({cond}) {{"));
+        w.indent();
+        w.line(&format!("if (out->{rname}_count >= {cap}) return false;"));
+        w.line(&format!(
+            "out->{f}[out->{f}_count].member = {};",
+            wire_member_const(&wire, r),
+            f = wire.field
+        ));
+        w.line(&format!(
+            "out->{f}[out->{f}_count].index = out->{rname}_count;",
+            f = wire.field
+        ));
+        w.line(&format!("out->{f}_count++;", f = wire.field));
+        w.line(&format!("strncpy(out->{rname}[out->{rname}_count].key, item->string, sizeof(out->{rname}[out->{rname}_count].key) - 1);"));
+        json_decode_field(
+            w,
+            &r.val_ty,
+            &format!("{rname}[out->{rname}_count].value"),
+            "item",
+            mod_name,
+            opts,
+        );
+        w.line(&format!("out->{rname}_count++;"));
+        w.line("continue;");
+        w.dedent();
+        w.line("}");
+    }
+    w.line("return false; /* no other members take it */");
+    w.dedent();
+    w.line("}");
+    for r in s.rest.iter().chain(&s.more_rests) {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            w.line(&format!(
+                "if (out->{}_count < {min}) return false;",
+                to_snake_case(&r.name)
+            ));
+        }
+    }
 }
 
 /// A record's to_json / from_json (RFC 8610 §3.4): a JSON array of the members'
@@ -6226,6 +6387,24 @@ fn emit_json_type_test(
             // (dgtlrift/cddlc#134), a required record member's too
             // (dgtlrift/cddlc#438).
             emit_c_json_counts(w, "original", s, module, 0);
+            // Several computed members: each gets the entries it needs, with
+            // keys the members before it don't take (dgtlrift/cddlc#136).
+            if !s.more_rests.is_empty() {
+                for (n, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+                    let rname = to_snake_case(&r.name);
+                    let min =
+                        (cddlc_ir::member_bounds(&r.occurrence).0 as usize).min(rest_cap(r, opts));
+                    for j in 0..min {
+                        w.line(&format!(
+                            "strcpy(original.{rname}[{j}].key, {});",
+                            q_lit(&cddlc_codegen::rest_text_key(s, n, j))
+                        ));
+                    }
+                    if min > 0 {
+                        w.line(&format!("original.{rname}_count = {min};"));
+                    }
+                }
+            }
             w.line(&format!("char* encoded = {pfx}_encode(&original);"));
             w.line("assert(encoded != NULL);");
             w.line(&format!("static {ctype} decoded = {{0}};"));

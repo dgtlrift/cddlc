@@ -50,7 +50,7 @@ pub use emit::{
 };
 pub use regexp::{
     constrained_sample, regexp_for_javascript, regexp_sample, regexp_text_mismatch,
-    regexp_text_sample, SampleValue,
+    regexp_text_sample, rest_text_key, text_meets, SampleValue,
 };
 pub use strings::{java_comment_safe, string_literal, StringSyntax};
 

@@ -53,7 +53,7 @@ impl Backend for SwiftBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Swift", true)?;
-        cddlc_codegen::check_several_rests(module, "Swift (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "Swift", opts)?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let target = swift_module(name, opts.namespace.as_deref());
@@ -1596,7 +1596,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             ));
             w.line("}");
         } else {
-            let (texts, ints) = typed_named_keys(s);
+            let (texts, ints) = typed_named_keys(cx, s);
             let key = to_item(cx, &r.key_ty, "e.key", &format!("{at} key"));
             w.line(&format!("for e in {m} {{"));
             w.indent();
@@ -1663,11 +1663,13 @@ fn rest_text(cx: &Cx, r: &cddlc_ir::MapRest) -> bool {
 
 /// The named members' keys by type, as Swift list items: texts, and
 /// integers as their decimal text.
-fn typed_named_keys(s: &StructDef) -> (String, String) {
+fn typed_named_keys(cx: &Cx, s: &StructDef) -> (String, String) {
     let mut texts = Vec::new();
     let mut ints = Vec::new();
     for f in &s.fields {
         match &f.key {
+            // JSON's keys are all text (dgtlrift/cddlc#136).
+            k if cx.json() => texts.push(swift_str(&cddlc_codegen::field_key_json(k))),
             FieldKey::Text(t) => texts.push(swift_str(t)),
             FieldKey::Int(i) => ints.push(swift_str(&i.to_string())),
             FieldKey::Uint(u) => ints.push(swift_str(&u.to_string())),
@@ -1793,7 +1795,7 @@ fn emit_map_items(
     if typed {
         // `1` and `"1"` may both be keys: the named members are those whose
         // keys match by type.
-        let (texts, ints) = typed_named_keys(s);
+        let (texts, ints) = typed_named_keys(cx, s);
         w.line(&format!(
             "{} = try Cddl.namedMembers(map, {}, [{texts}], [{ints}])",
             if s.fields.is_empty() { "_" } else { "let m" },
@@ -1868,7 +1870,7 @@ fn emit_map_items(
         }
         args.push(format!("{}: order", n.order));
     } else if let (Some(r), Some(p)) = (s.rest.as_ref().filter(|_| typed), rest_props.first()) {
-        let (texts, ints) = typed_named_keys(s);
+        let (texts, ints) = typed_named_keys(cx, s);
         let kt = cx.swift_type(&r.key_ty);
         let vt = cx.swift_type(&r.val_ty);
         w.line(&format!("var rest: [CddlPair<{kt}, {vt}>] = []"));
@@ -1933,7 +1935,7 @@ fn emit_routed_rests(
     rests: &[&cddlc_ir::MapRest],
     n: &WireOrderNames,
 ) {
-    let (texts, ints) = typed_named_keys(s);
+    let (texts, ints) = typed_named_keys(cx, s);
     let (_, rest_props) = prop_names(s);
     for (i, r) in rests.iter().enumerate() {
         w.line(&format!(
@@ -1959,8 +1961,16 @@ fn emit_routed_rests(
             Some(max) => format!("{local}.count < {max}, "),
             None => String::new(),
         };
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| swift_check(cx, c, &Primitive::Tstr, "k"))
+            .map(|c| format!(", {c}"))
+            .collect();
         w.line(&format!(
-            "if {room}let k: {} = Cddl.tryKey({}) {{",
+            "if {room}let k: {} = Cddl.tryKey({}){key_ok} {{",
             rest_key_type(cx, r),
             k.closure()
         ));
@@ -3411,6 +3421,9 @@ fn swift_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> S
                 .filter_map(|j| {
                     let base = 1000 + 100 * n + j;
                     let k = match &r.key_ty {
+                        TypeRef::Primitive(Primitive::Tstr) => {
+                            swift_str(&cddlc_codegen::rest_text_key(s, n, j))
+                        }
                         _ if rest_text(cx, r) => swift_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),

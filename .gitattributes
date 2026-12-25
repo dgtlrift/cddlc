@@ -1,0 +1,7 @@
+# Checked out with LF on every OS (dgtlrift/cddlc#215): Git for Windows's
+# core.autocrlf would otherwise turn the schemas, fixtures, scripts and the
+# expected outputs the tests compare byte for byte into CRLF.
+* text=auto eol=lf
+
+# CBOR fixtures are bytes.
+*.cbor binary

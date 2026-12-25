@@ -63,7 +63,7 @@ impl Backend for JavaBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Java", true)?;
-        cddlc_codegen::check_several_rests(module, "Java (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "Java", opts)?;
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
         let pkg = java_package_name(name, opts.namespace.as_deref());
@@ -1399,11 +1399,13 @@ fn negative_only(cs: &[Constraint]) -> bool {
 }
 
 /// The named members' keys, as Java list items: texts (`"a"`) and integers (`1L`).
-fn named_keys(fields: &[cddlc_ir::FieldDef]) -> (String, String) {
+fn named_keys(cx: &Cx, fields: &[cddlc_ir::FieldDef]) -> (String, String) {
     let mut texts = Vec::new();
     let mut ints = Vec::new();
     for f in fields {
         match &f.key {
+            // JSON's keys are all text (dgtlrift/cddlc#136).
+            k if cx.json() => texts.push(java_str(&cddlc_codegen::field_key_json(k))),
             cddlc_ir::FieldKey::Text(t) => texts.push(java_str(t)),
             cddlc_ir::FieldKey::Int(i) => ints.push(format!("{i}L")),
             cddlc_ir::FieldKey::Uint(u) => ints.push(format!("{}L", *u as i64)),
@@ -1413,8 +1415,8 @@ fn named_keys(fields: &[cddlc_ir::FieldDef]) -> (String, String) {
 }
 
 /// A Java test that a key's raw value (`raw`) is a named member's key, by type.
-fn named_key_test(fields: &[cddlc_ir::FieldDef], raw: &str) -> String {
-    let (texts, ints) = named_keys(fields);
+fn named_key_test(cx: &Cx, fields: &[cddlc_ir::FieldDef], raw: &str) -> String {
+    let (texts, ints) = named_keys(cx, fields);
     format!("Cddl.isNamedKey({raw}, List.<String>of({texts}), List.<Long>of({ints}))")
 }
 
@@ -1530,7 +1532,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             // `"a"` (dgtlrift/cddlc#181).
             w.line(&format!(
                 "    if ({}) throw Cddl.invalid({at}, \"other entry \" + e.getKey() + \" is a named member's key\");",
-                named_key_test(&s.fields, &to_raw(&r.key_ty, "e.getKey()"))
+                named_key_test(cx, &s.fields, &to_raw(&r.key_ty, "e.getKey()"))
             ));
         } else if !named.is_empty() {
             w.line(&format!(
@@ -1815,7 +1817,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
     if typed {
         // Other entries keyed by integers: `1` and `"1"` may both be keys, so
         // the named members are those whose keys match by type (#181).
-        let (texts, ints) = named_keys(&s.fields);
+        let (texts, ints) = named_keys(cx, &s.fields);
         w.line(&format!("Object whole = {raw};"));
         w.line(&format!(
             "Map<String, Object> m = Cddl.namedMembers(whole, {}, List.<String>of({texts}), List.<Long>of({ints}));",
@@ -1842,7 +1844,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
                 .collect();
             (all.join(", "), String::new())
         } else {
-            named_keys(&s.fields)
+            named_keys(cx, &s.fields)
         };
         w.line(&format!(
             "Cddl.onlyNamed({raw}, {}, List.<String>of({texts}), List.<Long>of({ints}));",
@@ -1912,7 +1914,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, class: &str) {
             .map(|f| java_str(&cddlc_codegen::field_key_json(&f.key)))
             .collect();
         if typed {
-            let (texts, ints) = named_keys(&s.fields);
+            let (texts, ints) = named_keys(cx, &s.fields);
             let key_ty = rest_key_type(cx, r);
             w.line(&format!(
                 "Map<{key_ty}, {val}> rest = new LinkedHashMap<>();"
@@ -1990,7 +1992,7 @@ fn emit_routed_rests(
     }
     let wire = wire_order_names(cx, s);
     w.line(&format!("List<{}> order = new ArrayList<>();", wire.key));
-    let (texts, ints) = named_keys(&s.fields);
+    let (texts, ints) = named_keys(cx, &s.fields);
     // The decoded map keeps the entries in wire order.
     w.line(&format!(
         "for (Map.Entry<?, ?> e : Cddl.asRawMap(whole, {}).entrySet()) {{",
@@ -2014,7 +2016,15 @@ fn emit_routed_rests(
             "{key_ty} k = Cddl.tryKey(() -> {});",
             from_raw(&r.key_ty, "e.getKey()", &format!("{class} key"), None)
         ));
-        w.line("if (k != null) {");
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| java_check(c, &Primitive::Tstr, "k"))
+            .map(|c| format!(" && {c}"))
+            .collect();
+        w.line(&format!("if (k != null{key_ok}) {{"));
         w.line(&format!(
             "    {l}.put(k, Cddl.step(Cddl.seg(e.getKey()), () -> {}));",
             from_raw(&r.val_ty, "e.getValue()", &format!("{class} value"), None)
@@ -3404,7 +3414,11 @@ fn java_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> St
         }
         let entries: Vec<String> = (0..min.max(1))
             .map(|i| {
-                let key = java_rest_test_key(cx, r, n as u64 * 100 + i, explicit, depth);
+                let key = if matches!(r.key_ty, TypeRef::Primitive(Primitive::Tstr)) {
+                    java_str(&cddlc_codegen::rest_text_key(s, n, i as usize))
+                } else {
+                    java_rest_test_key(cx, r, n as u64 * 100 + i, explicit, depth)
+                };
                 format!("{key}, {v}")
             })
             .collect();

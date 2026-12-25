@@ -79,6 +79,7 @@ pub const SCHEMAS: &[(&str, &str)] = &[
     ("any", include_str!("../schemas/any.cddl")),
     ("rfc9165-9682", include_str!("../schemas/rfc9165_9682.cddl")),
     ("several-keys", include_str!("../schemas/several_keys.cddl")),
+    ("text-keys", include_str!("../schemas/text_keys.cddl")),
 ];
 
 /// Reference schemas only some backends can generate yet: each with the
@@ -87,6 +88,8 @@ pub const SCHEMAS: &[(&str, &str)] = &[
 ///   have text keys; dgtlrift/cddlc#136, #181).
 /// - A map with several members with computed keys, in CBOR, in the backends
 ///   that hold one so far (dgtlrift/cddlc#136).
+/// - Several text-keyed ones, routed by their keys' `.regexp` and `.size`, in
+///   CBOR and JSON, in the backends that route them so far (dgtlrift/cddlc#136).
 const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[
     (
         "other-keys",
@@ -101,6 +104,13 @@ const LIMITED_SCHEMAS: &[(&str, &[&str], bool)] = &[
             "rs", "py", "go", "java", "ts", "h", "hpp", "swift", "lua", "dart", "php", "cs",
         ],
         true,
+    ),
+    (
+        "text-keys",
+        &[
+            "py", "go", "java", "lua", "ts", "rs", "swift", "dart", "h", "hpp", "php", "cs",
+        ],
+        false,
     ),
 ];
 
@@ -216,6 +226,17 @@ pub fn write_files(base_dir: &Path, files: &[GeneratedFile]) -> std::io::Result<
 }
 
 // ── Build runners ─────────────────────────────────────────────────────────────
+
+/// A command for a tool that Windows installs as a batch file (`npm.cmd`,
+/// `mvn.cmd`), which `Command::new` doesn't find by its bare name there
+/// (dgtlrift/cddlc#215).
+fn script_cmd(tool: &str) -> Command {
+    if cfg!(windows) {
+        Command::new(format!("{tool}.cmd"))
+    } else {
+        Command::new(tool)
+    }
+}
 
 fn run_cmd(cmd: &mut Command) -> Output {
     cmd.output().unwrap_or_else(|e| {
@@ -448,7 +469,7 @@ pub fn build_nodejs(work_dir: &Path, files: &[GeneratedFile], schema_name: &str)
 
     // npm install
     let install = run_cmd(
-        Command::new("npm")
+        script_cmd("npm")
             .args(["install", "--prefer-offline"])
             .current_dir(&pkg_dir),
     );
@@ -464,7 +485,7 @@ pub fn build_nodejs(work_dir: &Path, files: &[GeneratedFile], schema_name: &str)
 
     // npm run build (tsc)
     let build = run_cmd(
-        Command::new("npm")
+        script_cmd("npm")
             .args(["run", "build"])
             .current_dir(&pkg_dir),
     );
@@ -479,7 +500,7 @@ pub fn build_nodejs(work_dir: &Path, files: &[GeneratedFile], schema_name: &str)
     }
 
     // npm test (Jest + ts-jest)
-    let test = run_cmd(Command::new("npm").arg("test").current_dir(&pkg_dir));
+    let test = run_cmd(script_cmd("npm").arg("test").current_dir(&pkg_dir));
     let ms = t0.elapsed().as_millis() as u64;
     build_result(schema_name, test, files.len(), ms)
 }
@@ -602,7 +623,7 @@ pub fn build_java(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) -
 
     let t0 = std::time::Instant::now();
     let out = run_cmd(
-        Command::new("mvn")
+        script_cmd("mvn")
             .args(["-B", "-ntp", "-q", "test"])
             .current_dir(&project_dir),
     );
@@ -722,7 +743,7 @@ pub fn build_zod(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) ->
         ),
         ("npm run build", &["run", "build"][..]),
     ] {
-        let out = run_cmd(Command::new("npm").args(args).current_dir(&pkg_dir));
+        let out = run_cmd(script_cmd("npm").args(args).current_dir(&pkg_dir));
         if !out.status.success() {
             let (stdout, stderr) = format_output(&out);
             return BuildOutcome::Failed {
@@ -733,7 +754,7 @@ pub fn build_zod(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) ->
             };
         }
     }
-    let out = run_cmd(Command::new("npm").arg("test").current_dir(&pkg_dir));
+    let out = run_cmd(script_cmd("npm").arg("test").current_dir(&pkg_dir));
     let ms = t0.elapsed().as_millis() as u64;
     build_result(schema_name, out, files.len(), ms)
 }

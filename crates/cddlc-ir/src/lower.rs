@@ -229,12 +229,12 @@ impl<'m> LowerCtx<'m> {
         // as text whatever the key's name.
         // Each map's computed members, by position (`rest` first), whose key
         // is a named alias of `tstr`.
-        let text_keyed: Vec<(SmolStr, Vec<usize>)> = self
+        let text_keyed: Vec<(SmolStr, Vec<KeyConstraints>)> = self
             .output
             .iter()
             .filter_map(|(name, def)| match def {
                 TypeDef::Struct(st) => {
-                    let at: Vec<usize> = st
+                    let at: Vec<KeyConstraints> = st
                         .rest
                         .iter()
                         .chain(&st.more_rests)
@@ -242,7 +242,7 @@ impl<'m> LowerCtx<'m> {
                         .filter(|(_, r)| {
                             matches!(r.key_ty, TypeRef::Named(_)) && self.is_tstr(&r.key_ty, 0)
                         })
-                        .map(|(i, _)| i)
+                        .map(|(i, r)| (i, self.alias_constraints(&r.key_ty, 0)))
                         .collect();
                     (!at.is_empty()).then(|| (name.clone(), at))
                 }
@@ -257,7 +257,8 @@ impl<'m> LowerCtx<'m> {
                     .chain(st.more_rests.iter_mut())
                     .enumerate()
                 {
-                    if at.contains(&i) {
+                    if let Some((_, cs)) = at.iter().find(|(j, _)| *j == i) {
+                        r.key_constraints = cs.clone();
                         r.key_ty = TypeRef::Primitive(Primitive::Tstr);
                     }
                 }
@@ -828,6 +829,7 @@ impl<'m> LowerCtx<'m> {
                 MapRest {
                     name: n.into(),
                     key_ty,
+                    key_constraints: Vec::new(),
                     val_ty,
                     occurrence,
                 }
@@ -851,6 +853,21 @@ impl<'m> LowerCtx<'m> {
     }
 
     /// Whether `ty` is `tstr`, directly or through aliases.
+    /// The constraints of `ty`'s aliases, outermost first.
+    fn alias_constraints(&self, ty: &TypeRef, depth: usize) -> Vec<Constraint> {
+        match ty {
+            TypeRef::Named(n) if depth <= 8 => match self.output.get(n.as_str()) {
+                Some(TypeDef::Alias(a)) => {
+                    let mut cs = a.constraints.clone();
+                    cs.extend(self.alias_constraints(&a.ty, depth + 1));
+                    cs
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
     fn is_tstr(&self, ty: &TypeRef, depth: usize) -> bool {
         match ty {
             TypeRef::Primitive(Primitive::Tstr) => true,
@@ -3061,6 +3078,10 @@ fn dedent(text: &str) -> String {
 /// target's kind: a float plus an integer is a float, an integer plus a float
 /// the floor of the sum. `.cat` and `.det` join the strings' bytes, the result
 /// the target's kind (text that must stay UTF-8); `.det` dedents both first.
+/// A computed member's position in its map (`rest` is 0) and its text key's
+/// constraints (dgtlrift/cddlc#136).
+type KeyConstraints = (usize, Vec<Constraint>);
+
 fn fold_computed(op: &str, a: LiteralValue, b: LiteralValue) -> Option<LiteralValue> {
     let int = |v: &LiteralValue| match v {
         LiteralValue::Uint(n) => Some(*n as i128),

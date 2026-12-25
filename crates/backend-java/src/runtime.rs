@@ -911,6 +911,22 @@ const JSON_BYTES_AND_TAGS: &str = r#"
 
     /** JSON has no tags: the value is read as is. */
     public static Object untag(Object v, long tag, String at) { return v; }
+
+    /** A decoded object as it was read, its entries in order. */
+    public static Map<?, ?> asRawMap(Object v, String at) {
+        if (v instanceof Map<?, ?> in) return in;
+        throw mismatch(at, "a map", v);
+    }
+
+    /** An object's named members: the entries whose keys are named members'
+     *  keys, all text in JSON (dgtlrift/cddlc#136). */
+    public static Map<String, Object> namedMembers(Object v, String at, List<String> texts, List<Long> ints) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> e : asRawMap(v, at).entrySet()) {
+            if (isNamedKey(e.getKey(), texts, ints)) out.put(String.valueOf(e.getKey()), e.getValue());
+        }
+        return out;
+    }
 "#;
 
 /// JSON via Jackson's streaming API (Java SE).

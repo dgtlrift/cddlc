@@ -95,7 +95,8 @@ The `cddlc` crate is also a library. In a `build.rs`, `cddlc::Build` generates a
 into `OUT_DIR` and reruns when the schema or anything it imports changes:
 
 ```rust
-// build.rs  ([build-dependencies] cddlc = "1"; [dependencies] minicbor = { version = "2.3", features = ["derive", "alloc"] })
+// build.rs  ([build-dependencies] cddlc = { version = "1.4", default-features = false, features = ["rust"] };
+//            [dependencies] minicbor = { version = "2.3", features = ["derive", "alloc"] })
 fn main() {
     cddlc::Build::new().file("schema/sensor.cddl").generate().expect("cddlc");
 }
@@ -115,6 +116,10 @@ generated.
 [`crates/cddlc`](crates/cddlc/README.md). [docs/build-rs.md](docs/build-rs.md) is a guide for
 integrators: what regenerates when, generating code for other languages from the same schema,
 and the `.gitignore` entries that keep the generated files out of version control.
+
+Each language is a Cargo feature of the `cddlc` crate (`rust`, `nodejs`, `python`, ...,
+`schema` for JSON Schema and Zod), so a build script compiles only the backends it uses;
+the defaults, `cli` and `all-languages`, give the command and every language (#333).
 
 ### Build from source
 
@@ -862,10 +867,15 @@ starts passing fails the test.
   Integer keys there are CBOR only (#136, #181).
 - **Several members with computed keys** (RFC 9581's
   `{ uint => any, * (nint/text) => any, * uint => any }`): an entry no named member takes
-  goes to the first of them, in schema order, whose key type it matches and that still has
-  room for it; each must then have its fewest entries. `cddlc validate`, `cddlc sample`,
-  JSON Schema and zod handle them, and so do the Rust, Python, Go, Java, Node.js, C, C++,
-  Swift, Lua, Dart, PHP and C# backends (CBOR). JSON output refuses them, naming #136.
+  goes to the first of them, in schema order, whose key type it matches, whose key's
+  `.regexp` and `.size` it meets (`* (tstr .regexp "x-[a-z]+") => tstr`), and that still
+  has room for it; each must then have its fewest entries. `cddlc validate`,
+  `cddlc sample`, JSON Schema and zod handle them, and so do the Rust, Python, Go, Java,
+  Node.js, C, C++, Swift, Lua, Dart, PHP and C# backends, in CBOR and JSON. In JSON every
+  key is text, so the members' keys must all be text there: a choice of text literals as
+  a key (`* ("a" / "b") => any`) beside another computed member is refused, naming #136.
+  C++ and C# read a JSON object's entries in their own order (C++ by key), and keep no
+  wire order there.
   In Rust and Python, such a map's `others()` walks its other entries in the order they
   were decoded, each with the member it went to: in Rust as
   `EtimeFrameworkOther::Extra3(&5, &v)`, in Python as `(member, key, value)`. The order is

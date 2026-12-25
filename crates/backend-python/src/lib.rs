@@ -34,9 +34,7 @@ impl Backend for PythonBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Python", true)?;
-        // In CBOR (dgtlrift/cddlc#136); JSON's text keys would all go to the
-        // first member.
-        cddlc_codegen::check_several_rests(module, "Python (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "Python", opts)?;
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
         let crate_dir = format!("{name}-{fmt_tag}");
@@ -1057,8 +1055,16 @@ fn emit_routed_rests(
             Some(max) => format!("len({local}) < {max} and "),
             None => String::new(),
         };
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member.
+        let checks: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| py_constraint_check(c, "k"))
+            .map(|c| format!(" and ({c})"))
+            .collect();
         w.line(&format!(
-            "if {room}(k := _try_key(lambda: {})) is not _NO_KEY:",
+            "if {room}(k := _try_key(lambda: {})) is not _NO_KEY{checks}:",
             py_from_raw(&r.key_ty, "key", "at_k", opts)
         ));
         w.indent();
@@ -3224,7 +3230,9 @@ fn py_struct_value(
             // A key no member has: text, or 1000 for an integer key, through an
             // enum's integer alternative (dgtlrift/cddlc#136).
             let key = match &r.key_ty {
-                TypeRef::Primitive(Primitive::Tstr) => "\"other-key\"".to_owned(),
+                TypeRef::Primitive(Primitive::Tstr) => {
+                    q_lit(&cddlc_codegen::rest_text_key(s, i, 0))
+                }
                 TypeRef::Primitive(Primitive::Int | Primitive::Uint) => "1000".to_owned(),
                 // A choice of those, the same way (RFC 9581's `* (int/tstr) =>
                 // any`, whose `-1` is a member's key, dgtlrift/cddlc#435).

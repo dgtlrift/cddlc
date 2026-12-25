@@ -47,7 +47,7 @@ impl Backend for PhpBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "PHP", true)?;
-        cddlc_codegen::check_several_rests(module, "PHP (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "PHP", opts)?;
         assign_class_names(module);
         let name = module.name.as_str();
         let dir = format!("{name}-{}", if opts.is_json() { "json" } else { "cbor" });
@@ -1284,7 +1284,7 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
             w.dedent();
             w.line("}");
         } else {
-            let (texts, ints) = typed_named_keys(s);
+            let (texts, ints) = typed_named_keys(cx, s);
             w.line(&format!("R::wantList({m}, {});", php_str(&at)));
             w.line(&format!("foreach ({m} as [$k, $x]) {{"));
             w.indent();
@@ -1421,11 +1421,13 @@ fn rest_pairs(cx: &Cx, s: &StructDef, r: &cddlc_ir::MapRest) -> bool {
 
 /// The named members' keys by type, as PHP list items: texts, and integers
 /// as their decimal text.
-fn typed_named_keys(s: &StructDef) -> (String, String) {
+fn typed_named_keys(cx: &Cx, s: &StructDef) -> (String, String) {
     let mut texts = Vec::new();
     let mut ints = Vec::new();
     for f in &s.fields {
         match &f.key {
+            // JSON's keys are all text (dgtlrift/cddlc#136).
+            k if cx.json() => texts.push(php_str(&cddlc_codegen::field_key_json(k))),
             cddlc_ir::FieldKey::Text(t) => texts.push(php_str(t)),
             cddlc_ir::FieldKey::Int(i) => ints.push(php_str(&i.to_string())),
             cddlc_ir::FieldKey::Uint(u) => ints.push(php_str(&u.to_string())),
@@ -1517,7 +1519,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
     if typed {
         // `1` and `"1"` may both be keys: the named members are those whose
         // keys match by type (dgtlrift/cddlc#181).
-        let (texts, ints) = typed_named_keys(s);
+        let (texts, ints) = typed_named_keys(cx, s);
         w.line(&format!(
             "$m = R::namedMembers($map, {}, [{texts}], [{ints}]);",
             php_str(t)
@@ -1578,7 +1580,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
         args.push(format!("{prop}: {expr}"));
     }
     if !s.more_rests.is_empty() {
-        emit_routed_rests(w, s, t);
+        emit_routed_rests(w, cx, s, t);
         for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
             args.push(format!("{}: $rest{i}", php_prop(&r.name)));
         }
@@ -1588,7 +1590,7 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
         return;
     } else if let Some(r) = s.rest.as_ref().filter(|_| typed) {
         let prop = php_prop(&r.name);
-        let (texts, ints) = typed_named_keys(s);
+        let (texts, ints) = typed_named_keys(cx, s);
         w.line("$rest = [];");
         w.line(&format!(
             "foreach (R::asPairs($map, {}) as [$k, $x]) {{",
@@ -1632,9 +1634,9 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
 /// into the first member with computed keys, in schema order, whose key type
 /// it matches and that has room for it (dgtlrift/cddlc#136). One no member
 /// takes is an error; each member's fewest entries are `validate`'s to check.
-fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
+fn emit_routed_rests(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
     let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
-    let (texts, ints) = typed_named_keys(s);
+    let (texts, ints) = typed_named_keys(cx, s);
     for i in 0..rests.len() {
         w.line(&format!("$rest{i} = [];"));
     }
@@ -1657,7 +1659,15 @@ fn emit_routed_rests(w: &mut IndentWriter, s: &StructDef, t: &str) {
             "$key = R::tryKey(static fn () => {});",
             from_raw(&r.key_ty, "$k", &format!("{t} key"))
         ));
-        w.line("if ($key !== null) {");
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| php_check(c, &Primitive::Tstr, "$key[0]"))
+            .map(|c| format!(" && {c}"))
+            .collect();
+        w.line(&format!("if ($key !== null{key_ok}) {{"));
         w.indent();
         w.line(&format!(
             "$order[] = [{}, count($rest{i})];",
@@ -3167,6 +3177,9 @@ fn php_struct_value(cx: &Cx, s: &StructDef, explicit: bool, depth: usize) -> Str
                 .filter_map(|j| {
                     let base = 1000 + 100 * n + j;
                     let k = match &r.key_ty {
+                        TypeRef::Primitive(Primitive::Tstr) => {
+                            php_str(&cddlc_codegen::rest_text_key(s, n, j))
+                        }
                         _ if rest_text(cx, r) => php_str(&format!("other-key-{n}-{j}")),
                         TypeRef::Primitive(Primitive::Uint) => base.to_string(),
                         TypeRef::Primitive(Primitive::Int) => format!("-{base}"),

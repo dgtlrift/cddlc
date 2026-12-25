@@ -37,7 +37,7 @@ impl Backend for DartBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Dart", true)?;
-        cddlc_codegen::check_several_rests(module, "Dart (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "Dart", opts)?;
         // A rule whose class would hide a type the generated code uses
         // (`list` → `List`) is `<module>-<rule>` (dgtlrift/cddlc#222).
         let renamed =
@@ -1315,6 +1315,9 @@ fn emit_struct_from_json(
             named_keys(s)
         ));
     }
+    if !s.more_rests.is_empty() {
+        emit_routed_rests_json(w, module, s, class_name, opts);
+    }
     w.line(&format!("final v = {class_name}("));
     w.indent();
     for f in &s.fields {
@@ -1337,7 +1340,12 @@ fn emit_struct_from_json(
             w.line(&format!("{fname}: {conv},"));
         }
     }
-    if let Some(r) = &s.rest {
+    if !s.more_rests.is_empty() {
+        for (i, r) in s.rest.iter().chain(&s.more_rests).enumerate() {
+            w.line(&format!("{}: rest{i},", dart_field(&r.name)));
+        }
+        w.line(&format!("{}: order,", wire_order_names(module, s).order));
+    } else if let Some(r) = &s.rest {
         let conv = json_from_expr(&r.val_ty, "e.value", module, opts);
         w.line(&format!(
             "{}: {{for (final e in json.entries) if (!{}.contains(e.key)) e.key: {conv}}},",
@@ -1390,7 +1398,8 @@ fn emit_struct_to_json(
             w.line(&format!("'{key}': {val},"));
         }
     }
-    if let Some(r) = &s.rest {
+    // Each computed member's entries in turn (dgtlrift/cddlc#136).
+    for r in s.rest.iter().chain(&s.more_rests) {
         let val = json_to_expr(&r.val_ty, "e.value", module, opts);
         w.line(&format!(
             "for (final e in {}.entries) e.key: {val},",
@@ -1492,6 +1501,95 @@ fn emit_struct_from_cbor(
     w.line("}");
 }
 
+/// ` && <check>` for each of a computed member's key's `.regexp` and `.size`
+/// on its key `k`: a key that breaks one goes on to the next member
+/// (dgtlrift/cddlc#136).
+fn key_checks(r: &cddlc_ir::MapRest, k: &str) -> String {
+    r.key_constraints
+        .iter()
+        .filter_map(|c| constraints::dart_check(c, &Primitive::Tstr, k))
+        .map(|c| format!(" && {c}"))
+        .collect()
+}
+
+/// JSON's [`emit_routed_rests`]: an object's keys are all text, so each entry
+/// no named member takes goes to the first computed member, in schema order,
+/// whose key's `.regexp` and `.size` it meets and that has room for it
+/// (dgtlrift/cddlc#136).
+fn emit_routed_rests_json(
+    w: &mut IndentWriter,
+    module: &IrModule,
+    s: &StructDef,
+    class_name: &str,
+    opts: &CodegenOptions,
+) {
+    let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+    let n = wire_order_names(module, s);
+    for (i, r) in rests.iter().enumerate() {
+        w.line(&format!(
+            "final rest{i} = <String, {}>{{}};",
+            typeref_to_dart(&r.val_ty, opts)
+        ));
+    }
+    w.line(&format!("final order = <({}, Object?)>[];", n.member));
+    w.line("for (final e in json.entries) {");
+    w.indent();
+    if !s.fields.is_empty() {
+        w.line(&format!("if ({}.contains(e.key)) continue;", named_keys(s)));
+    }
+    for (i, r) in rests.iter().enumerate() {
+        let mut conds: Vec<String> = Vec::new();
+        if let Some(max) = cddlc_ir::member_bounds(&r.occurrence).1 {
+            conds.push(format!("rest{i}.length < {max}"));
+        }
+        let checks = key_checks(r, "e.key");
+        let read = format!(
+            "rest{i}[e.key] = {};",
+            json_from_expr(&r.val_ty, "e.value", module, opts)
+        );
+        let add = format!("order.add(({}.{}, e.key));", n.member, wire_member(&r.name));
+        // A member that takes any key takes the rest.
+        if conds.is_empty() && checks.is_empty() {
+            w.line(&read);
+            w.line(&add);
+            w.dedent();
+            w.line("}");
+            return emit_json_rest_minimums(w, &rests, class_name);
+        }
+        let cond = if conds.is_empty() {
+            checks.trim_start_matches(" && ").to_owned()
+        } else {
+            format!("{}{checks}", conds.join(" && "))
+        };
+        w.line(&format!("if ({cond}) {{"));
+        w.indent();
+        w.line(&read);
+        w.line(&add);
+        w.line("continue;");
+        w.dedent();
+        w.line("}");
+    }
+    w.line(&format!(
+        "throw ArgumentError('{class_name}: no other members take ${{e.key}}');"
+    ));
+    w.dedent();
+    w.line("}");
+    emit_json_rest_minimums(w, &rests, class_name);
+}
+
+/// Each computed member must have its fewest entries.
+fn emit_json_rest_minimums(w: &mut IndentWriter, rests: &[&cddlc_ir::MapRest], class_name: &str) {
+    for (i, r) in rests.iter().enumerate() {
+        let min = cddlc_ir::member_bounds(&r.occurrence).0;
+        if min > 0 {
+            w.line(&format!(
+                "if (rest{i}.length < {min}) throw ArgumentError(\"{class_name}: at least {min} entries for '{}'\");",
+                r.name
+            ));
+        }
+    }
+}
+
 /// Reads the entries no named member takes into locals `rest0`, `rest1`, …:
 /// each into the first member with computed keys, in schema order, whose key
 /// type it matches and that has room for it (dgtlrift/cddlc#136). One no
@@ -1532,7 +1630,7 @@ fn emit_routed_rests(
         w.line(&format!("{room}{{"));
         w.indent();
         w.line(&format!("final k = _tryKey(() => {key});"));
-        w.line("if (k != null) {");
+        w.line(&format!("if (k != null{}) {{", key_checks(r, "k.$1")));
         w.indent();
         w.line(&format!("rest{i}[k.$1] = _step(_seg(e.key), () => {val});"));
         w.line(&format!(
@@ -2351,6 +2449,9 @@ fn emit_struct_test(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts
                 .map_while(|j| {
                     let base = 1000 + 100 * n + j;
                     let k = match &r.key_ty {
+                        TypeRef::Primitive(Primitive::Tstr) => {
+                            dart_str(&cddlc_codegen::rest_text_key(s, n, j))
+                        }
                         _ if cddlc_codegen::rest_keys_are_text(r, module) => {
                             format!("'other-key-{n}-{j}'")
                         }

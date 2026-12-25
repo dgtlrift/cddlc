@@ -220,7 +220,8 @@ fn rust_module_drops_inner_attributes() {
 }
 
 /// A crate whose build.rs uses cddlc::Build, built and run with cargo: the module
-/// compiles where it's include!d and round-trips a value.
+/// compiles where it's include!d and round-trips a value. It takes only the Rust
+/// backend (dgtlrift/cddlc#333).
 /// Run: cargo test -p cddlc --test library build_rs_end_to_end -- --ignored
 #[test]
 #[ignore]
@@ -247,7 +248,7 @@ edition = "2021"
 minicbor = {{ version = "2.3", features = ["derive", "alloc"] }}
 
 [build-dependencies]
-cddlc = {{ path = {:?} }}
+cddlc = {{ path = {:?}, default-features = false, features = ["rust"] }}
 "#,
             cddlc_dir.display().to_string()
         ),
@@ -286,4 +287,22 @@ fn main() {
         "stdout:\n{stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Only the Rust backend, and not the command's dependencies, is compiled.
+    let tree = Command::new(env!("CARGO"))
+        .args(["tree", "-q", "-e", "normal,build", "--prefix", "none"])
+        .env("CARGO_TARGET_DIR", &target)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let tree = String::from_utf8_lossy(&tree.stdout);
+    assert!(tree.contains("cddlc-backend-rust"), "{tree}");
+    for left_out in [
+        "cddlc-backend-nodejs",
+        "cddlc-backend-c ",
+        "cddlc-backend-interop",
+        "cddlc-validate",
+        "clap ",
+    ] {
+        assert!(!tree.contains(left_out), "{left_out} is built:\n{tree}");
+    }
 }

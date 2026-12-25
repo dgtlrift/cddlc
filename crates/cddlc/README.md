@@ -29,7 +29,7 @@ Static Linux binaries are on the [releases page](https://github.com/dgtlrift/cdd
 minicbor = { version = "2.3", features = ["derive", "alloc"] }
 
 [build-dependencies]
-cddlc = "1"
+cddlc = { version = "1.4", default-features = false, features = ["rust"] }
 ```
 
 ```rust,ignore
@@ -86,6 +86,22 @@ for file in cddlc::generate(&loaded.module, &opts)? {
     println!("{}: {} bytes", file.path, file.content.len());
 }
 ```
+
+## Features
+
+Each language is a Cargo feature (dgtlrift/cddlc#333), so a `build.rs` or an `xtask`
+compiles only the backends it uses:
+
+| Feature | Brings in |
+|---|---|
+| `rust`, `c`, `cpp`, `csharp`, `nodejs`, `python`, `dart`, `go`, `java`, `lua`, `php`, `swift` | that language's backend |
+| `schema` | JSON Schema and Zod |
+| `all-languages` | all of the above |
+| `cli` | the `cddlc` command, with `validate`, `sample` and the interop suites, and every language |
+
+The defaults are `cli` and `all-languages`, so `cargo install cddlc` and a plain
+`cddlc = "1.4"` are as before. Asking for a language whose feature is off is an error naming
+the feature ("cddlc was built without the `nodejs` feature"); `cddlc::feature(lang)` names it.
 
 The parser, the IR and each backend are crates of their own (`cddlc-parser`, `cddlc-ir`,
 `cddlc-codegen`, `cddlc-backend-*`), all released together with the same version.

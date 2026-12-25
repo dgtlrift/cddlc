@@ -333,18 +333,37 @@ impl Sampler<'_> {
                 // The other entries a map must have (`+ tstr => uint`), under keys
                 // its named members don't use.
                 // Each member with a computed key's (dgtlrift/cddlc#136).
-                for rest in s.rest.iter().chain(&s.more_rests) {
+                // A key meets its text key's `.regexp` and `.size`, and no
+                // member before it would take it.
+                let rests: Vec<_> = s.rest.iter().chain(&s.more_rests).collect();
+                for (ri, rest) in rests.iter().enumerate() {
                     let n = if self.random() && !self.small(depth) {
                         self.count(&rest.occurrence, depth)
                     } else {
                         min_count(&rest.occurrence)
                     };
+                    let taken = |k: &Value| {
+                        rests[..ri].iter().any(|e| {
+                            matches!(e.key_ty, TypeRef::Primitive(Primitive::Tstr))
+                                && crate::engine::key_meets(self.module, e, k)
+                        }) || !crate::engine::key_meets(self.module, rest, k)
+                    };
                     for _ in 0..n {
-                        let mut k = self.typed(&rest.key_ty, &[], depth + 1)?;
+                        let mut k = self.typed(&rest.key_ty, &rest.key_constraints, depth + 1)?;
                         let mut i = 0;
-                        while entries.iter().any(|(e, _)| *e == k) {
+                        while entries.iter().any(|(e, _)| *e == k) || (i < 64 && taken(&k)) {
                             i += 1;
                             k = match k {
+                                // A key with a `.regexp` or `.size` first tries
+                                // its last letter changed, which keeps its length.
+                                Value::Text(t) if !rest.key_constraints.is_empty() && i <= 26 => {
+                                    let mut t: String = t
+                                        .chars()
+                                        .take(t.chars().count().saturating_sub(1))
+                                        .collect();
+                                    t.push((b'a' + (i as u8 - 1)) as char);
+                                    Value::Text(t)
+                                }
                                 Value::Text(t) => Value::Text(format!(
                                     "{}{i}",
                                     t.trim_end_matches(char::is_numeric)

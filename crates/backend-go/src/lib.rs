@@ -44,7 +44,8 @@ impl Backend for GoBackend {
         let unclashed = cddlc_codegen::unclash_type_names(module);
         let module = &unclashed;
         cddlc_codegen::check_rest_keys(module, opts, "Go", true)?;
-        cddlc_codegen::check_several_rests(module, "Go (JSON)", !opts.is_json())?;
+        cddlc_codegen::check_several_rests(module, "Go", opts)?;
+
         // Members and variants held through a pointer (dgtlrift/cddlc#221).
         POINTERS.with(|p| *p.borrow_mut() = pointer_items(module));
         let name = module.name.as_str();
@@ -1474,7 +1475,12 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
         }
     }
     if several_rests {
-        for line in [""].into_iter().chain(MAP_KEY_ORDER_HELPER.lines()) {
+        let helper = if opts.is_json() {
+            JSON_MAP_KEY_ORDER_HELPER
+        } else {
+            MAP_KEY_ORDER_HELPER
+        };
+        for line in [""].into_iter().chain(helper.lines()) {
             if line.is_empty() {
                 w.blank()
             } else {
@@ -2655,6 +2661,14 @@ fn emit_routed_rests(
     w.line("}");
     for r in s.rest.iter().chain(&s.more_rests) {
         let field = format!("out.{}", go_field_name(&r.name));
+        // A key that breaks the key's `.regexp` or `.size` goes on to the next
+        // member (dgtlrift/cddlc#136).
+        let key_ok: String = r
+            .key_constraints
+            .iter()
+            .filter_map(|c| go_check(c, &Primitive::Tstr, "kx"))
+            .map(|c| format!(" && {c}"))
+            .collect();
         // A member with a most entries takes one only while it has room.
         let max = cddlc_ir::member_bounds(&r.occurrence).1;
         if let Some(max) = max {
@@ -2669,7 +2683,7 @@ fn emit_routed_rests(
         emit_decode(w, &r.key_ty, "kr", "kx", "\"\"");
         w.line("return nil");
         w.dedent();
-        w.line("}() == nil {");
+        w.line(&format!("}}() == nil{key_ok} {{"));
         w.indent();
         w.line(&format!("var x {}", go_type(&r.val_ty)));
         emit_decode(w, &r.val_ty, "r", "x", "pathSeg(k)");
@@ -4013,6 +4027,32 @@ func mapKeyOrder(r []byte) ([]mapKey, error) {
 	return keys, nil
 }"#;
 
+/// JSON's [`MAP_KEY_ORDER_HELPER`]: an object's keys, in the order they're
+/// written (dgtlrift/cddlc#136).
+const JSON_MAP_KEY_ORDER_HELPER: &str = r#"// mapKeyOrder returns a JSON object's keys in the order they're written:
+// which member with a computed key an entry goes to depends on the entries
+// before it (dgtlrift/cddlc#136).
+func mapKeyOrder(r []byte) ([]mapKey, error) {
+	d := json.NewDecoder(bytes.NewReader(r))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return nil, decErr(r, "a well-formed map")
+	}
+	var keys []mapKey
+	for d.More() {
+		t, err := d.Token()
+		k, ok := t.(string)
+		if err != nil || !ok {
+			return nil, decErr(r, "a well-formed map")
+		}
+		var skip json.RawMessage
+		if err := d.Decode(&skip); err != nil {
+			return nil, decErr(r, "a well-formed map")
+		}
+		keys = append(keys, k)
+	}
+	return keys, nil
+}"#;
+
 const ENCODED_KEY_ORDER_HELPER: &str = r#"// encodedKeyOrder returns m's keys in the order of their CBOR encodings.
 func encodedKeyOrder[K comparable, V any](m map[K]V) []K {
 	keys := make([]K, 0, len(m))
@@ -4670,7 +4710,11 @@ fn go_struct_value(s: &StructDef, module: &IrModule, explicit: bool, depth: usiz
         );
         let mut entries = Vec::new();
         for i in 0..min.max(1) {
-            let key = go_rest_test_key(r, module, explicit, depth, n as u64 * 100 + i);
+            let key = if matches!(r.key_ty, TypeRef::Primitive(Primitive::Tstr)) {
+                go_str(&cddlc_codegen::rest_text_key(s, n, i as usize))
+            } else {
+                go_rest_test_key(r, module, explicit, depth, n as u64 * 100 + i)
+            };
             entries.push(format!("{key}: {v}"));
         }
         fields.push(format!(
