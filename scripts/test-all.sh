@@ -72,7 +72,8 @@
 # Toolchains a group needs and lacks are reported and skipped, as the build
 # tests and interop do (CDDLC_REQUIRE_TOOLS makes them fail). Python uses
 # CDDLC_PYTHON if set.
-# Runs under bash 3.2 (macOS's /bin/bash) and later, with GNU or BSD tools.
+# Runs under bash 3.2 (macOS's /bin/bash) and later, with GNU or BSD tools,
+# and under Git for Windows's bash (dgtlrift/cddlc#215; CI: platforms.yml).
 # Exit status: 0 when every step passed, 1 otherwise.
 set -uo pipefail
 
@@ -131,12 +132,14 @@ if ! { cargo build -q --bins \
 fi
 # The build tests' binary, run directly so the groups don't take Cargo's lock.
 buildtests="$(cargo test -q -p backend-buildtest --test build_validation --no-run --message-format=json 2>/dev/null \
-    | grep -o '"executable":"[^"]*build_validation[^"]*"' | tail -1 | sed 's/.*"executable":"//; s/"$//')"
+    | grep -o '"executable":"[^"]*build_validation[^"]*"' | tail -1 | sed 's/.*"executable":"//; s/"$//; s/\\\\/\\/g')"
 if [[ ! -x "$buildtests" ]]; then
     echo "test-all: can't find the build_validation test binary" | tee -a "$prep"
     exit 1
 fi
-cddlc="$root/target/debug/cddlc"
+# Windows (Git for Windows's bash) names it cddlc.exe (dgtlrift/cddlc#215).
+exe=""; [[ -f "$root/target/debug/cddlc.exe" ]] && exe=.exe
+cddlc="$root/target/debug/cddlc$exe"
 
 # ── Groups ────────────────────────────────────────────────────────────────────
 

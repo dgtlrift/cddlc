@@ -18,12 +18,14 @@ set -euo pipefail
 
 lang="${1:?usage: scripts/interop.sh <lang> [cddlc binary]}"
 cd "$(dirname "$0")/.."
-cddlc="$(realpath "${2:-target/debug/cddlc}")"
+default=target/debug/cddlc; [[ -f "$default.exe" ]] && default+=.exe   # Windows
+cddlc="$(realpath "${2:-$default}")"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 # Built with cddlc (cargo build), beside it: checks toolchains and reads logs.
 toolchains="$(dirname "$cddlc")/cddlc-toolchains"
+[[ "$cddlc" == *.exe ]] && toolchains+=.exe
 if [[ -x "$toolchains" ]] && ! "$toolchains" --check "$lang"; then
     if [[ -n "${CDDLC_REQUIRE_TOOLS:-}" ]]; then
         echo "$lang interop: toolchain missing (CDDLC_REQUIRE_TOOLS is set)"

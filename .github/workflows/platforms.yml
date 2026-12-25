@@ -1,0 +1,135 @@
+name: Platforms
+
+# macOS (arm64) and Windows (x86_64) runners (dgtlrift/cddlc#219): the
+# workspace tests, each language's build tests, and scripts/test-all.sh
+# itself (dgtlrift/cddlc#215). rust.yml covers Linux.
+#
+# macOS minutes cost more, so at first this runs only when asked: from the
+# Actions tab (workflow_dispatch), or on a PR with the `platforms` label.
+# Once the platform-dependent failures are fixed it can run on every PR.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ "main" ]
+    types: [ opened, synchronize, reopened, labeled ]
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  workspace:
+    name: workspace (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'platforms')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-latest, windows-latest ]
+    steps:
+    - uses: actions/checkout@v7
+    - name: Line endings are LF (.gitattributes)
+      shell: bash
+      run: |
+        git ls-files --eol | awk '$2 == "w/crlf" { print; bad = 1 } END { exit bad }'
+    - name: Run tests
+      run: cargo test --workspace --no-fail-fast
+
+  build-tests:
+    name: build tests (${{ matrix.lang }}, ${{ matrix.os }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'platforms')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-latest, windows-latest ]
+        lang: [ rust, c, cpp, csharp, nodejs, python, go, java, dart ]
+        include:
+        - { lang: rust, tests: test_build_rust test_build_rust_no_std test_build_rust_json }
+        - { lang: c, tests: test_build_c test_build_c_json }
+        - { lang: cpp, tests: test_build_cpp test_build_cpp_json }
+        - { lang: csharp, tests: test_build_csharp test_build_csharp_json }
+        - { lang: nodejs, tests: test_build_nodejs test_build_zod }
+        - { lang: python, tests: test_build_python test_build_python_json }
+        - { lang: go, tests: test_build_go test_build_go_json }
+        - { lang: java, tests: test_build_java test_build_java_json test_build_java_ee test_build_java_ee_json }
+        - { lang: dart, tests: test_build_dart test_build_dart_json }
+        # Swift and Lua on macOS only: Swift on Windows and busted there are
+        # left out (#215).
+        - { os: macos-latest, lang: swift, tests: test_build_swift test_build_swift_json }
+        - { os: macos-latest, lang: lua, tests: test_build_lua test_build_lua_json }
+    env:
+      # The toolchain is installed below, so a missing one is a failure.
+      CDDLC_REQUIRE_TOOLS: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - if: matrix.lang == 'csharp'
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: '8.0.x'
+    - if: matrix.lang == 'nodejs'
+      uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+    - if: matrix.lang == 'python'
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+    - if: matrix.lang == 'python'
+      run: python -m pip install 'cbor2>=6.0' pytest
+    - if: matrix.lang == 'go'
+      uses: actions/setup-go@v7
+      with:
+        go-version: 'stable'
+        cache: false
+    - if: matrix.lang == 'java'
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+    - if: matrix.lang == 'dart'
+      uses: dart-lang/setup-dart@v1
+    - if: matrix.lang == 'lua'
+      run: |
+        brew install lua luarocks
+        luarocks --local install busted
+        echo "$HOME/.luarocks/bin" >> "$GITHUB_PATH"
+    # The compilers each runner has, in the log: Apple clang on macOS; MSVC
+    # (through CMake) on Windows.
+    - if: matrix.lang == 'c' || matrix.lang == 'cpp'
+      run: cmake --version && { cc --version || true; }
+    - if: matrix.lang == 'swift'
+      run: swift --version
+    - name: Build
+      run: cargo build
+    - name: Build tests
+      run: cargo test -p backend-buildtest --test build_validation -- --ignored --exact --nocapture ${{ matrix.tests }}
+
+  # scripts/test-all.sh under macOS's bash 3.2 and BSD tools, and under Git
+  # for Windows's bash (#215).
+  test-all:
+    name: test-all.sh (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'platforms')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-latest, windows-latest ]
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - name: Run test-all.sh (workspace and Rust)
+      run: |
+        # /bin/bash on macOS is 3.2; the script must run under it.
+        if [[ "$RUNNER_OS" == macOS ]]; then sh=/bin/bash; else sh=bash; fi
+        "$sh" --version | head -1
+        "$sh" scripts/test-all.sh -j 2 -o "$RUNNER_TEMP/test-all" workspace rust \
+          || { for f in "$RUNNER_TEMP"/test-all/*/*.log "$RUNNER_TEMP"/test-all/prep.log; do
+                 [[ -f "$f" ]] && { echo "== $f"; tail -n 60 "$f"; }
+               done; exit 1; }
