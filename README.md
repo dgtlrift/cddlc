@@ -678,11 +678,12 @@ under macOS's own bash 3.2, with BSD tools, as well as GNU's (dgtlrift/cddlc#215
 #### Running the tests on other machines
 
 By default `scripts/test-all.sh` runs everything on this machine (localhost). It uses other
-machines only when `CDDLC_TEST_HOSTS` is set:
+machines only when `CDDLC_TEST_HOSTS` or `CDDLC_TEST_PLATFORMS` is set:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `CDDLC_TEST_HOSTS` | Hosts to share the language groups with, as `user@hostname`, separated by spaces or commas | unset: this machine only, and the other two are ignored |
+| `CDDLC_TEST_HOSTS` | Hosts to share the language groups with, as `user@hostname`, separated by spaces or commas: each group runs once, somewhere | unset: this machine only |
+| `CDDLC_TEST_PLATFORMS` | Hosts that each run every selected group as well, the same form: the same steps on each platform, side by side (see below) | unset: none |
 | `CDDLC_TEST_REMOTE_DIR` | Where each host keeps its checkout: `<dir>/<branch>/repo`, and each run's logs in `<dir>/<branch>/out/<run>` | `~/cddlc-dist-build` (on the host) |
 | `CDDLC_TEST_REMOTE_ENV` | Variables for the host's run, e.g. `"CDDLC_PYTHON=/home/me/venv/bin/python"` | none |
 
@@ -737,6 +738,34 @@ If a host's login check fails, `test-all.sh` says so and recommends the same.
   checks one and prints its install command.
 
 `CDDLC_REQUIRE_TOOLS`, `CDDLC_REQUIRE_REGISTRIES` and `CDDLC_NETWORK_RETRIES` are passed on to it.
+
+**The same tests on every platform.** `CDDLC_TEST_HOSTS` spreads the work out. To test what
+depends on the platform, `CDDLC_TEST_PLATFORMS` does the opposite: every selected group runs on
+this machine and on each of those hosts.
+
+```bash
+CDDLC_TEST_PLATFORMS="me@winbox me@mac" scripts/test-all.sh
+CDDLC_TEST_PLATFORMS="me@winbox" CDDLC_TEST_HOSTS="me@build1" scripts/test-all.sh c cpp rust
+```
+
+- **With `CDDLC_TEST_HOSTS`:** those hosts share this machine's part, and each platform host runs
+  its full set. A host in both lists is a platform host only.
+- **Sync:** a platform host is synced, locked and run as above, and its logs go to
+  `<run>/platforms/<host>/`.
+- **No fallback:** a platform host that can't be reached or synced, or doesn't finish a group,
+  is reported in the summary and counts as a failure. Running its groups here would not test
+  that platform.
+- **Each platform is recorded:** every run, here and on each host, writes `platform.txt` to its
+  run directory, with the OS and its version, the CPU architecture, and the versions of the
+  toolchains (`rustc`, `cc`, `cmake`, `dotnet`, `go`, `node`, `java`, Python, `lua`, `php`,
+  `swift`, `dart`).
+- **Summary:** `summary.txt` adds a matrix of each step against each platform (`linux-x86_64`,
+  `macos-arm64`, `windows-x86_64`, ...), and lists each failure with its log.
+- **Exit status:** nonzero if any step fails on any platform.
+- **schema-fuzz** runs on this machine only, where the external schemas are.
+
+A Windows host runs under Git for Windows's bash, reached through the OpenSSH server with bash as
+its default shell. WSL runs Linux toolchains, so it doesn't test Windows.
 
 To see which languages this machine can test, and how to install the rest, run
 `target/debug/cddlc-toolchains` (built by `cargo build`). A language whose toolchain is missing
