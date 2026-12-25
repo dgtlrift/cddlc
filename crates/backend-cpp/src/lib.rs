@@ -152,6 +152,28 @@ const NANOCBOR_MACOS_COMPAT_H: &str = r#"/* Stand-in for Linux's <endian.h>, whi
 #define htole16(x) (x)
 #define htole32(x) (x)
 #define htole64(x) (x)
+#if defined(_MSC_VER) && !defined(__clang__)
+/* nanocbor's decoder checks lengths with __builtin_add_overflow, a GCC/Clang
+ * builtin. It adds two non-negative values into an unsigned destination of 1,
+ * 2, 4 or 8 bytes; this does the same. */
+#include <stddef.h>
+#include <stdint.h>
+static __inline int cddlc_add_overflow(unsigned long long a, unsigned long long b,
+                                       void *r, size_t n)
+{
+    unsigned long long s = a + b;
+    int over = s < a;
+    switch (n) {
+    case 1: *(uint8_t *)r = (uint8_t)s; over |= s > UINT8_MAX; break;
+    case 2: *(uint16_t *)r = (uint16_t)s; over |= s > UINT16_MAX; break;
+    case 4: *(uint32_t *)r = (uint32_t)s; over |= s > UINT32_MAX; break;
+    default: *(uint64_t *)r = (uint64_t)s; break;
+    }
+    return over;
+}
+#define __builtin_add_overflow(a, b, r) \
+    cddlc_add_overflow((unsigned long long)(a), (unsigned long long)(b), (r), sizeof(*(r)))
+#endif
 #endif
 "#;
 
@@ -1124,7 +1146,7 @@ fn emit_cpp_record_decode_matched(w: &mut IndentWriter, s: &StructDef, opts: &Co
     w.line("if (nanocbor_enter_array(dec, &arr) < 0) return -1;");
     w.line("std::size_t count = 0;");
     w.line("{ nanocbor_value_t probe = arr; while (!nanocbor_at_end(&probe)) { if (nanocbor_skip(&probe) < 0) return -1; count++; } }");
-    w.line("auto _try = [&](std::size_t m, std::size_t i) -> int {");
+    w.line("auto try_at = [&](std::size_t m, std::size_t i) -> int {");
     w.indent();
     w.line("nanocbor_value_t it = arr;");
     w.line("for (std::size_t k = 0; k < i; k++) if (nanocbor_skip(&it) < 0) return -1;");
@@ -1151,7 +1173,7 @@ fn emit_cpp_record_decode_matched(w: &mut IndentWriter, s: &StructDef, opts: &Co
     // A trial's failure isn't the decode's.
     w.line("const std::size_t _depth = detail::depth();");
     w.line("auto fit = [&](std::size_t m, std::size_t i) {");
-    w.line("    bool ok = _try(m, i) >= 0;");
+    w.line("    bool ok = try_at(m, i) >= 0;");
     w.line("    auto &s = detail::state();");
     w.line("    s.steps.resize(_depth);");
     w.line("    s.failed = false;");

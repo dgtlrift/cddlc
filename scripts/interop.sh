@@ -61,17 +61,22 @@ run_one() {
     case "$lang" in
         rust)
             cp "$harness/interop_test.rs" "$pkg/tests/"
-            (cd "$pkg" && cargo test -q) ;;
+            # One short target directory for every schema: the crate's own
+            # target/ put the test executables past link.exe's 260-character
+            # path limit on Windows (dgtlrift/cddlc#215).
+            (cd "$pkg" && CARGO_TARGET_DIR="$work/t" cargo test -q) ;;
         c)
             cp "$harness/test_interop.c" "$pkg/test/"
             add_cmake_test "$pkg" test/test_interop.c
             (cd "$pkg" && cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
-                && cmake --build build && ctest --test-dir build --output-on-failure) ;;
+                && cmake --build build --config Debug \
+                && ctest --test-dir build -C Debug --output-on-failure) ;;
         cpp)
             cp "$harness/test_interop.cpp" "$pkg/test/"
             add_cmake_test "$pkg" test/test_interop.cpp
             (cd "$pkg" && cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
-                && cmake --build build && ctest --test-dir build --output-on-failure) ;;
+                && cmake --build build --config Debug \
+                && ctest --test-dir build -C Debug --output-on-failure) ;;
         csharp)
             cp "$harness/InteropTests.cs" "$pkg/tests/"
             (cd "$pkg" && dotnet test --nologo -v quiet) ;;

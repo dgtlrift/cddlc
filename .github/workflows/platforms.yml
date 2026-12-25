@@ -4,18 +4,17 @@ name: Platforms
 # workspace tests, each language's build tests, and scripts/test-all.sh
 # itself (dgtlrift/cddlc#215). rust.yml covers Linux.
 #
-# macOS minutes cost more, so at first this runs only when asked: from the
-# Actions tab (workflow_dispatch), or on a PR with the `platforms` label.
-# Once the platform-dependent failures are fixed it can run on every PR.
+# It runs on every PR into main, and its jobs are required checks there (a
+# ruleset on main): a required check that never ran would block the merge. It
+# can also be run from the Actions tab (workflow_dispatch).
 
 on:
   workflow_dispatch:
   pull_request:
     branches: [ "main" ]
-    types: [ opened, synchronize, reopened, labeled ]
 
-# Opening a PR with the label fires `opened` and `labeled` at once: one run
-# per PR, the newest, so the two don't wait on each other for macOS runners.
+# One run per PR, the newest: a push while a run waits for macOS runners
+# replaces it.
 concurrency:
   group: platforms-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -27,7 +26,6 @@ env:
 jobs:
   workspace:
     name: workspace (${{ matrix.os }})
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'platforms')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,7 +42,6 @@ jobs:
 
   build-tests:
     name: build tests (${{ matrix.lang }}, ${{ matrix.os }})
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'platforms')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -119,7 +116,6 @@ jobs:
   # for Windows's bash (#215).
   test-all:
     name: test-all.sh (${{ matrix.os }})
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'platforms')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
