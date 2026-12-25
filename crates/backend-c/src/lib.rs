@@ -117,19 +117,22 @@ impl Backend for CBackend {
 
 // ── macOS compat header ───────────────────────────────────────────────────────
 
-/// `compat/endian.h`: a stand-in for Linux's `<endian.h>` on macOS.
+/// `compat/endian.h`: a stand-in for Linux's `<endian.h>` on macOS and Windows.
 ///
 /// nanocbor `#include`s `<endian.h>` directly and uses `be64toh`, `htobe64`,
 /// etc., which macOS does not have; upstream leaves supplying it to the
 /// downstream project. This maps them to `<libkern/OSByteOrder.h>`. The
-/// generated CMakeLists.txt adds `compat/` to the include path on Apple only.
+/// generated CMakeLists.txt adds `compat/` to the include path on Apple and
+/// Windows only.
 fn nanocbor_macos_compat_h(opts: &CodegenOptions) -> String {
     cddlc_codegen::header_text(opts, cddlc_codegen::CommentStyle::CBlock) + NANOCBOR_MACOS_COMPAT_H
 }
 
-const NANOCBOR_MACOS_COMPAT_H: &str = r#"/* macOS stand-in for Linux's <endian.h>, which nanocbor includes directly.
- * CMakeLists.txt puts this directory first on the include path on Apple only. */
+const NANOCBOR_MACOS_COMPAT_H: &str = r#"/* Stand-in for Linux's <endian.h>, which nanocbor includes directly, on macOS
+ * and Windows (dgtlrift/cddlc#215). CMakeLists.txt puts this directory first on
+ * the include path there only. */
 #pragma once
+#if defined(__APPLE__)
 #include <libkern/OSByteOrder.h>
 #define be16toh(x) OSSwapBigToHostInt16(x)
 #define be32toh(x) OSSwapBigToHostInt32(x)
@@ -143,6 +146,31 @@ const NANOCBOR_MACOS_COMPAT_H: &str = r#"/* macOS stand-in for Linux's <endian.h
 #define htole16(x) OSSwapHostToLittleInt16(x)
 #define htole32(x) OSSwapHostToLittleInt32(x)
 #define htole64(x) OSSwapHostToLittleInt64(x)
+#elif defined(_WIN32)
+/* Windows runs little-endian on every architecture it supports. */
+#if defined(_MSC_VER)
+#include <stdlib.h>
+#define cddlc_bswap16(x) _byteswap_ushort(x)
+#define cddlc_bswap32(x) _byteswap_ulong(x)
+#define cddlc_bswap64(x) _byteswap_uint64(x)
+#else
+#define cddlc_bswap16(x) __builtin_bswap16(x)
+#define cddlc_bswap32(x) __builtin_bswap32(x)
+#define cddlc_bswap64(x) __builtin_bswap64(x)
+#endif
+#define be16toh(x) cddlc_bswap16(x)
+#define be32toh(x) cddlc_bswap32(x)
+#define be64toh(x) cddlc_bswap64(x)
+#define htobe16(x) cddlc_bswap16(x)
+#define htobe32(x) cddlc_bswap32(x)
+#define htobe64(x) cddlc_bswap64(x)
+#define le16toh(x) (x)
+#define le32toh(x) (x)
+#define le64toh(x) (x)
+#define htole16(x) (x)
+#define htole32(x) (x)
+#define htole64(x) (x)
+#endif
 "#;
 
 // ── CMakeLists.txt ────────────────────────────────────────────────────────────
@@ -155,10 +183,10 @@ project({name}_cbor C)
 
 set(CMAKE_C_STANDARD 11)
 
-# nanocbor includes <endian.h>, which macOS lacks: put the stand-in in compat/
-# first on the include path. Set before FetchContent_MakeAvailable so nanocbor's
-# own sources see it too.
-if(APPLE)
+# nanocbor includes <endian.h>, which macOS and Windows lack: put the stand-in
+# in compat/ first on the include path. Set before FetchContent_MakeAvailable so
+# nanocbor's own sources see it too.
+if(APPLE OR WIN32)
     include_directories(BEFORE "${{CMAKE_CURRENT_SOURCE_DIR}}/compat")
 endif()
 
@@ -517,6 +545,11 @@ fn emit_struct_decl(w: &mut IndentWriter, s: &StructDef, module: &IrModule, opts
             n.member_t, n.field
         ));
         w.line(&format!("size_t {}_count;", n.field));
+    }
+    // ISO C (and MSVC) wants a member in every struct; GCC and clang take none
+    // as an extension (dgtlrift/cddlc#215).
+    if s.fields.is_empty() && s.rest.is_none() && s.more_rests.is_empty() {
+        w.line("char _unused; /* a map with no members: C needs one */");
     }
     w.dedent();
     w.line(&format!("}} {type_name}_t;"));

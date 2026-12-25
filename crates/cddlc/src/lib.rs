@@ -150,6 +150,19 @@ pub fn load_rules(
         }
         if i == 0 {
             primary = loaded.module.source_path.clone();
+            // With no file, the module is named after the first directive's
+            // module (`--import cose=rfc9052` gives `rfc9052`), not after
+            // the loader's `<command line>`, which no file or package name
+            // can hold on Windows (dgtlrift/cddlc#215).
+            if input.is_none() {
+                if let Some(d) = opts.directives.first() {
+                    let stem = Path::new(&d.module)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "module".into());
+                    primary = primary.with_file_name(format!("{stem}.cddl"));
+                }
+            }
             pragmas = loaded.module.file_pragmas;
         } else {
             pragmas.extend(

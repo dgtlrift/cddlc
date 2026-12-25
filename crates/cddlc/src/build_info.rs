@@ -34,11 +34,11 @@ pub fn provenance(inputs: &[std::path::PathBuf]) -> Vec<String> {
         lines.push(match std::fs::read(p) {
             Ok(bytes) => format!(
                 "source {} (sha256 {}, {} bytes)",
-                p.display(),
+                cddlc_ir::types::slash_path(p),
                 sha256_hex(&bytes),
                 bytes.len()
             ),
-            Err(_) => format!("source {}", p.display()),
+            Err(_) => format!("source {}", cddlc_ir::types::slash_path(p)),
         });
     }
     lines

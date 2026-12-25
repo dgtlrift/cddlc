@@ -110,9 +110,11 @@ fn nanocbor_macos_compat_h(opts: &CodegenOptions) -> String {
     cddlc_codegen::header_text(opts, cddlc_codegen::CommentStyle::CBlock) + NANOCBOR_MACOS_COMPAT_H
 }
 
-const NANOCBOR_MACOS_COMPAT_H: &str = r#"/* macOS stand-in for Linux's <endian.h>, which nanocbor includes directly.
- * CMakeLists.txt puts this directory first on the include path on Apple only. */
+const NANOCBOR_MACOS_COMPAT_H: &str = r#"/* Stand-in for Linux's <endian.h>, which nanocbor includes directly, on macOS
+ * and Windows (dgtlrift/cddlc#215). CMakeLists.txt puts this directory first on
+ * the include path there only. */
 #pragma once
+#if defined(__APPLE__)
 #include <libkern/OSByteOrder.h>
 #define be16toh(x) OSSwapBigToHostInt16(x)
 #define be32toh(x) OSSwapBigToHostInt32(x)
@@ -126,6 +128,31 @@ const NANOCBOR_MACOS_COMPAT_H: &str = r#"/* macOS stand-in for Linux's <endian.h
 #define htole16(x) OSSwapHostToLittleInt16(x)
 #define htole32(x) OSSwapHostToLittleInt32(x)
 #define htole64(x) OSSwapHostToLittleInt64(x)
+#elif defined(_WIN32)
+/* Windows runs little-endian on every architecture it supports. */
+#if defined(_MSC_VER)
+#include <stdlib.h>
+#define cddlc_bswap16(x) _byteswap_ushort(x)
+#define cddlc_bswap32(x) _byteswap_ulong(x)
+#define cddlc_bswap64(x) _byteswap_uint64(x)
+#else
+#define cddlc_bswap16(x) __builtin_bswap16(x)
+#define cddlc_bswap32(x) __builtin_bswap32(x)
+#define cddlc_bswap64(x) __builtin_bswap64(x)
+#endif
+#define be16toh(x) cddlc_bswap16(x)
+#define be32toh(x) cddlc_bswap32(x)
+#define be64toh(x) cddlc_bswap64(x)
+#define htobe16(x) cddlc_bswap16(x)
+#define htobe32(x) cddlc_bswap32(x)
+#define htobe64(x) cddlc_bswap64(x)
+#define le16toh(x) (x)
+#define le32toh(x) (x)
+#define le64toh(x) (x)
+#define htole16(x) (x)
+#define htole32(x) (x)
+#define htole64(x) (x)
+#endif
 "#;
 
 // ── CMakeLists.txt ────────────────────────────────────────────────────────────
@@ -139,10 +166,10 @@ project({name}_cbor_cpp C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# nanocbor includes <endian.h>, which macOS lacks: put the stand-in in compat/
-# first on the include path. Set before FetchContent_MakeAvailable so nanocbor's
-# own sources see it too.
-if(APPLE)
+# nanocbor includes <endian.h>, which macOS and Windows lack: put the stand-in
+# in compat/ first on the include path. Set before FetchContent_MakeAvailable so
+# nanocbor's own sources see it too.
+if(APPLE OR WIN32)
     include_directories(BEFORE "${{CMAKE_CURRENT_SOURCE_DIR}}/compat")
 endif()
 
@@ -3552,6 +3579,9 @@ fn cpp_int_range_for_bytes(n: usize) -> Option<(i64, i64)> {
     }
 }
 
+/// A call decoding one `p` from `dec` into `dest`, an int expression (< 0 on
+/// failure). Strings go through a lambda called in place, not GCC's statement
+/// expressions, which MSVC lacks (dgtlrift/cddlc#215).
 fn cpp_decode_call(p: &Primitive, dest: &str, dec: &str) -> String {
     match p {
         Primitive::Bool => format!("nanocbor_get_bool({dec}, &{dest})"),
@@ -3563,17 +3593,17 @@ fn cpp_decode_call(p: &Primitive, dest: &str, dec: &str) -> String {
         Primitive::Float32 | Primitive::Float16 => format!("nanocbor_get_float({dec}, &{dest})"),
         Primitive::Float64 | Primitive::Float => format!("nanocbor_get_double({dec}, &{dest})"),
         Primitive::Tstr => format!(
-            "({{ const uint8_t *_p; size_t _l; int _r = nanocbor_get_tstr({dec}, &_p, &_l); \
-             if (_r >= 0) {dest} = std::string_view(reinterpret_cast<const char*>(_p), _l); _r; }})"
+            "[&]() -> int {{ const uint8_t *_p; size_t _l; int _r = nanocbor_get_tstr({dec}, &_p, &_l); \
+             if (_r >= 0) {dest} = std::string_view(reinterpret_cast<const char*>(_p), _l); return _r; }}()"
         ),
         Primitive::Bstr => format!(
-            "({{ const uint8_t *_p; size_t _l; int _r = nanocbor_get_bstr({dec}, &_p, &_l); \
-             if (_r >= 0) {dest} = std::string_view(reinterpret_cast<const char*>(_p), _l); _r; }})"
+            "[&]() -> int {{ const uint8_t *_p; size_t _l; int _r = nanocbor_get_bstr({dec}, &_p, &_l); \
+             if (_r >= 0) {dest} = std::string_view(reinterpret_cast<const char*>(_p), _l); return _r; }}()"
         ),
         // The whole item's encoding, which nanocbor then skips (dgtlrift/cddlc#178).
         Primitive::Any => format!(
-            "({{ const uint8_t *_p; size_t _l; int _r = nanocbor_get_subcbor({dec}, &_p, &_l); \
-             if (_r >= 0) {dest} = std::string_view(reinterpret_cast<const char*>(_p), _l); _r; }})"
+            "[&]() -> int {{ const uint8_t *_p; size_t _l; int _r = nanocbor_get_subcbor({dec}, &_p, &_l); \
+             if (_r >= 0) {dest} = std::string_view(reinterpret_cast<const char*>(_p), _l); return _r; }}()"
         ),
     }
 }

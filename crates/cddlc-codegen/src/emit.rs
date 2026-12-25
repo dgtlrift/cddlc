@@ -382,7 +382,9 @@ pub fn literal_to_c(v: &LiteralValue) -> String {
         LiteralValue::Uint(n) => format!("{n}ULL"),
         LiteralValue::Int(n) => format!("{n}LL"),
         LiteralValue::Float(f) => format!("{f:.?}"),
-        LiteralValue::Text(s) => format!("{s:?}"),
+        // C's escapes, not Rust's `{:?}` (`\u{7}` is C++23 only, and MSVC reads
+        // it otherwise; dgtlrift/cddlc#215).
+        LiteralValue::Text(s) => crate::strings::string_literal(s, crate::strings::StringSyntax::C),
         LiteralValue::Bytes(_) => "/* bytes */".into(),
     }
 }
