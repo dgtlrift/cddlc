@@ -408,8 +408,20 @@ fn to_raw(ty: &TypeRef, x: &str) -> String {
             "(function(x) if x == M.null then return R.null() end return {} end)({x})",
             to_raw(or_null(cs).unwrap(), "x")
         ),
+        TypeRef::Choice(cs) if uint_only(cs) => format!("R.from_lua_u({x})"),
         TypeRef::Choice(_) => format!("R.from_lua({x})"),
     }
+}
+
+/// A choice of primitives whose only integer is `uint` (`bool / uint`): a
+/// negative Lua integer there is a uint above 2^63 (dgtlrift/cddlc#500). A
+/// named alternative might be an `int`, so it isn't one of these.
+fn uint_only(cs: &[TypeRef]) -> bool {
+    cs.iter().all(
+        |t| matches!(t, TypeRef::Primitive(p) if !matches!(p, Primitive::Int | Primitive::Any)),
+    ) && cs
+        .iter()
+        .any(|t| matches!(t, TypeRef::Primitive(Primitive::Uint)))
 }
 
 /// The other alternative of a choice of one type and `null`.
