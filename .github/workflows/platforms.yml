@@ -156,9 +156,7 @@ jobs:
     - name: Build
       run: cargo build --bin cddlc
     - name: Snapshot
-      run: |
-        scripts/snapshot.sh "$RUNNER_TEMP/snapshot"
-        tar -C "$RUNNER_TEMP/snapshot" -czf "$RUNNER_TEMP/snapshot/tree.tar.gz" tree
+      run: scripts/snapshot.sh "$RUNNER_TEMP/snapshot"
     - uses: actions/upload-artifact@v7
       with:
         name: snapshot-${{ matrix.os }}
@@ -179,6 +177,6 @@ jobs:
         path: snapshots
     - name: Compare with Linux
       run: |
-        for d in snapshots/*/; do mkdir -p "$d" && tar -C "$d" -xzf "$d/tree.tar.gz"; done
+        for d in snapshots/*/; do (cd "$d" && tar -xzf tree.tar.gz); done
         scripts/snapshot.sh --compare snapshots/snapshot-ubuntu-latest \
           snapshots/snapshot-macos-latest snapshots/snapshot-windows-latest

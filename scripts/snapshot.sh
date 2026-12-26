@@ -11,7 +11,8 @@
 # such as rust-cbor, c-json, c-cbor-zcbor, java-ee-json, interop and
 # interop-dcbor. Each variant's exit status and messages are kept too
 # (status.txt, messages.txt), so a schema that fails on one platform only shows
-# up. DIR/manifest.txt lists `<sha256>  <path>` for every file, sorted.
+# up. DIR/manifest.txt lists `<sha256>  <path>` for every file, sorted, and
+# DIR/tree.tar.gz holds the tree packed (~10 MB), to keep or send elsewhere.
 #
 # The interop vectors (interop/<schema>-interop/vectors.cbor and .json) are
 # the encodings: each language's interop harness (scripts/interop.sh) decodes
@@ -116,4 +117,6 @@ done
 # In batches (a process per file is slow on Windows); the paths have no spaces.
 (cd "$dir/tree" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | xargs sh -c 'if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi' sh) \
     | sed 's/ \*/  /' >"$dir/manifest.txt"
+# From inside the directory: GNU tar takes `D:/...` (Windows) for host:path.
+(cd "$dir" && tar -czf tree.tar.gz tree)
 echo "snapshot: $dir/manifest.txt ($n generations, $(wc -l <"$dir/manifest.txt" | tr -d ' ') files)"

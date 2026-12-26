@@ -769,7 +769,7 @@ CDDLC_TEST_PLATFORMS="me@winbox" CDDLC_TEST_HOSTS="me@build1" scripts/test-all.s
 **The same bytes on every platform** (dgtlrift/cddlc#217). `scripts/snapshot.sh DIR` generates
 every reference schema in every language, format and option set that changes the output (C and
 Rust runtimes, `--no-std`, `--dcbor`, Java EE, `--interop`). It writes the SHA-256 of every file to
-`DIR/manifest.txt`, and keeps the files in `DIR/tree/`. `scripts/snapshot.sh --compare A B ...`
+`DIR/manifest.txt`, and keeps the files in `DIR/tree/` and packed in `DIR/tree.tar.gz`. `scripts/snapshot.sh --compare A B ...`
 lists the files in which `B` and the others differ from `A`, with the first lines that differ.
 
 - **Generated code:** path separators, line endings and hash-map iteration order would show here.

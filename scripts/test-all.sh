@@ -285,8 +285,7 @@ run_group() {
             # The list, and the files packed (~10 MB), in the run's logs.
             snapshot)  { scripts/snapshot.sh -c "$cddlc" "$tmp/snapshot" \
                            && mkdir -p "$dir/snapshot" \
-                           && cp "$tmp/snapshot/manifest.txt" "$dir/snapshot/" \
-                           && tar -C "$tmp/snapshot" -czf "$dir/snapshot/tree.tar.gz" tree; } >"$log" 2>&1 ;;
+                           && cp "$tmp/snapshot/manifest.txt" "$tmp/snapshot/tree.tar.gz" "$dir/snapshot/"; } >"$log" 2>&1 ;;
             # The scripts' own unit tests (scripts/tests).
             scripts)   "${CDDLC_PYTHON:-python3}" -m unittest discover -s scripts/tests >"$log" 2>&1 ;;
             build)     (cd crates/backend-buildtest && TMPDIR="$tmp" "$buildtests" --ignored --exact "test_build_$arg") >"$log" 2>&1 ;;
