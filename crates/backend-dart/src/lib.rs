@@ -2121,12 +2121,12 @@ fn emit_enum_cbor(
             TypeRef::Primitive(Primitive::Tstr) => {
                 format!("CborString({kind_str:?}, tags: {tags})")
             }
-            TypeRef::Primitive(Primitive::Uint | Primitive::Int) => {
+            TypeRef::Primitive(p @ (Primitive::Uint | Primitive::Int)) => {
                 if let Some(lit) = variant_int_literal(&v.name) {
                     format!("CborSmallInt({lit}, tags: {tags})")
                 } else {
                     cbor_to_expr_tagged(
-                        &TypeRef::Primitive(Primitive::Int),
+                        &TypeRef::Primitive(p.clone()),
                         "value as int",
                         module,
                         opts,
@@ -3073,7 +3073,10 @@ fn cbor_to_expr_tagged(
         TypeRef::Primitive(p) => match p {
             Primitive::Bool => format!("CborBool({field}{t})"),
             Primitive::Null => format!("CborNull({t_only})"),
-            Primitive::Uint | Primitive::Int => format!("CborSmallInt({field}{t})"),
+            // A uint past i64::MAX is held as its bit pattern, a negative
+            // int, and written back unsigned (dgtlrift/cddlc#499).
+            Primitive::Uint => format!("_cborUint({field}{})", t.replacen("tags:", "tags$:", 1)),
+            Primitive::Int => format!("CborSmallInt({field}{t})"),
             // package:cbor writes the shortest lossless width unless told; the
             // other backends write float16 at 2 bytes (dgtlrift/cddlc#347),
             // float32 at 4 and float64 at 8.
@@ -3150,6 +3153,7 @@ fn cbor_map_key(key: &FieldKey) -> String {
     match key {
         FieldKey::Text(s) => format!("CborString('{s}')"),
         FieldKey::Int(n) => format!("CborSmallInt({n})"),
+        FieldKey::Uint(n) if *n > i64::MAX as u64 => format!("CborInt(BigInt.parse('{n}'))"),
         FieldKey::Uint(n) => format!("CborSmallInt({n})"),
     }
 }

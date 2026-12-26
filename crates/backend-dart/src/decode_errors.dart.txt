@@ -53,10 +53,20 @@ String _seg(CborValue key) {
 CborMap _map(CborValue v) => v is CborMap ? v : throw DecodeError('a map', v);
 CborList _list(CborValue v) => v is CborList ? v : throw DecodeError('an array', v);
 
+/// A uint: past 2^63 - 1 (a Dart int's largest), its 64-bit pattern, a
+/// negative int, as Java holds one in a long; [_cborUint] writes it back
+/// unsigned, and checks compare it unsigned (dgtlrift/cddlc#499).
 int _uint(CborValue v) {
-  if (v is CborInt && !v.toBigInt().isNegative) return v.toInt();
+  if (v is CborInt) {
+    final n = v.toBigInt();
+    if (!n.isNegative) return n.toSigned(64).toInt();
+  }
   throw DecodeError('an unsigned integer', v);
 }
+
+/// [v], a uint, as CBOR: a negative int is the bit pattern of one past 2^63 - 1.
+CborValue _cborUint(int v, {List<int> tags$ = const []}) =>
+    v >= 0 ? CborSmallInt(v, tags: tags$) : CborInt(BigInt.from(v).toUnsigned(64), tags: tags$);
 
 int _int(CborValue v) => v is CborInt ? v.toInt() : throw DecodeError('an integer', v);
 double _float(CborValue v) => v is CborFloat ? v.value : throw DecodeError('a float', v);
@@ -256,7 +266,8 @@ int _skip(Uint8List b, int p, [int depth = 0]) {
 
 /// [v], decoded from the item at [p], with the tags package:cbor dropped put
 /// back, and where the item ends. package:cbor (6.5) gives an integer no tags
-/// (`_createInt`), so `#6.9(42)` would read as plain 42 (dgtlrift/cddlc#502).
+/// (`_createInt`), so `#6.9(42)` would read as plain 42 (dgtlrift/cddlc#502),
+/// and clamps a tag 1 integer to 2^63 - 1 (#499).
 (CborValue, int) _retag(Uint8List b, int p, CborValue v, [int depth = 0]) {
   final end = _skip(b, p);
   if (depth > 256) return (v, end);
@@ -267,14 +278,16 @@ int _skip(Uint8List b, int p, [int depth = 0]) {
     tags.add(tag);
     q = r;
   }
-  final (major, _, r) = _head(b, q);
+  final (major, arg, r) = _head(b, q);
   switch (major) {
     case 0 || 1:
-      if (tags.isNotEmpty && v is CborInt && v.tags.isEmpty) {
-        final n = v.toBigInt();
-        return (n.isValidInt ? CborSmallInt(n.toInt(), tags: tags) : CborInt(n, tags: tags), end);
-      }
-      return (v, end);
+      // The value from the bytes too: package:cbor clamps a tag 1 integer
+      // past 2^63 - 1 (dgtlrift/cddlc#499). [arg] is its 64-bit pattern.
+      if (v is! CborInt) return (v, end);
+      var n = BigInt.from(arg).toUnsigned(64);
+      if (major == 1) n = -BigInt.one - n;
+      if (n == v.toBigInt() && (tags.isEmpty || v.tags.isNotEmpty)) return (v, end);
+      return (n.isValidInt ? CborSmallInt(n.toInt(), tags: tags) : CborInt(n, tags: tags), end);
     case 4:
       if (v is! CborList) return (v, end);
       var s = r;
