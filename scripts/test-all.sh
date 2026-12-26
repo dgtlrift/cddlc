@@ -26,12 +26,17 @@
 #     share `~/.m2` safely. npm, pub, NuGet, Go and Cargo lock their caches.
 #
 # By default everything runs on this machine (localhost). Other machines are
-# used only when CDDLC_TEST_HOSTS is set:
+# used only when CDDLC_TEST_HOSTS or CDDLC_TEST_PLATFORMS is set:
 #
 #   CDDLC_TEST_HOSTS       hosts to share the groups with, as user@hostname,
-#                          separated by spaces or commas. Unset or empty: this
-#                          machine only, and the other CDDLC_TEST_* variables
-#                          are ignored.
+#                          separated by spaces or commas: each group runs once,
+#                          somewhere. Unset or empty: this machine only.
+#   CDDLC_TEST_PLATFORMS   hosts that each run every selected group as well
+#                          (dgtlrift/cddlc#216), the same form: the same steps on
+#                          every platform, side by side. With CDDLC_TEST_HOSTS
+#                          too, those share this machine's part, and each
+#                          platform host runs its full set. A host in both is
+#                          a platform host only.
 #   CDDLC_TEST_REMOTE_DIR  where each host keeps its checkout (default
 #                          ~/cddlc-dist-build, on the host): <dir>/<branch>/repo,
 #                          and each run's logs in <dir>/<branch>/out/<run>.
@@ -59,6 +64,16 @@
 # CDDLC_REQUIRE_TOOLS, CDDLC_REQUIRE_REGISTRIES and CDDLC_NETWORK_RETRIES are
 # passed on.
 #
+# A platform host syncs and runs the same way, and its logs go to
+# <run>/platforms/<host>/. It has no fallback, since the point is that
+# platform: one that can't be reached, synced or finish a group is reported
+# in the summary, and counts as a failure. Every run, here and on each host,
+# records the platform in <run>/platform.txt: OS and version, CPU
+# architecture, and the toolchain versions it used. The summary then has a
+# matrix of each step against each platform (linux-x86_64, macos-arm64,
+# windows-x86_64, ...), and lists each failure with its platform's log.
+# schema-fuzz runs here only.
+#
 # schema-fuzz (dgtlrift/cddlc#281) runs scripts/schema-fuzz.py on each schema
 # in CDDLC_EXTERNAL_SCHEMAS (paths separated by `:`; a schema kept outside
 # the repository stays there), with CDDLC_FUZZ_SEED (default: a random one,
@@ -74,7 +89,7 @@
 # CDDLC_PYTHON if set.
 # Runs under bash 3.2 (macOS's /bin/bash) and later, with GNU or BSD tools,
 # and under Git for Windows's bash (dgtlrift/cddlc#215; CI: platforms.yml).
-# Exit status: 0 when every step passed, 1 otherwise.
+# Exit status: 0 when every step passed (on every platform), 1 otherwise.
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -113,11 +128,79 @@ mkdir -p "$out"
 out="$(realpath "$out")"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/cddlc-test-all-XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
-if [[ -n "$(echo "${CDDLC_TEST_HOSTS:-}" | tr -d ', ')" ]]; then
-    echo "test-all: $out (${#want[@]} groups, $jobs at once here; hosts: ${CDDLC_TEST_HOSTS})"
-else
-    echo "test-all: $out (${#want[@]} groups, $jobs at once, this machine only)"
-fi
+
+# ── This platform (dgtlrift/cddlc#216) ────────────────────────────────────────
+
+# <os>-<arch>: linux-x86_64, macos-arm64, windows-x86_64, ...
+platform_label() {
+    local os arch
+    case "$(uname -s)" in
+        Linux) os=linux ;; Darwin) os=macos ;;
+        MINGW*|MSYS*|CYGWIN*) os=windows ;;
+        *) os="$(uname -s | tr '[:upper:]' '[:lower:]')" ;;
+    esac
+    case "$(uname -m)" in
+        arm64|aarch64) arch=arm64 ;; x86_64|amd64) arch=x86_64 ;;
+        *) arch="$(uname -m)" ;;
+    esac
+    echo "$os-$arch"
+}
+# A tool's version, its first line, or "not installed".
+tool_version() {
+    local name="$1"; shift
+    local v="not installed"
+    command -v "$1" >/dev/null 2>&1 && v="$("$@" 2>&1 </dev/null | tr -d '\r' | sed '/^[[:space:]]*$/d' | head -1)"
+    printf '%-9s %s\n' "$name:" "$v"
+}
+describe_platform() {
+    echo "platform: $(platform_label)"
+    echo "host:     $(uname -n)"
+    case "$(uname -s)" in
+        Darwin) echo "os:       macOS $(sw_vers -productVersion 2>/dev/null) (Darwin $(uname -r))" ;;
+        Linux)  echo "os:       $( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Linux}") ($(uname -r))" ;;
+        MINGW*|MSYS*|CYGWIN*)
+                echo "os:       $(cmd.exe //c ver 2>/dev/null | tr -d '\r' | sed '/^[[:space:]]*$/d' | head -1) ($(uname -s))" ;;
+        *)      echo "os:       $(uname -sr)" ;;
+    esac
+    echo "arch:     $(uname -m)"
+    echo "cpus:     $cpus"
+    echo "bash:     $BASH_VERSION"
+    tool_version rustc  rustc -V
+    tool_version cargo  cargo -V
+    tool_version cc     cc --version
+    tool_version c++    c++ --version
+    tool_version cl     cl
+    tool_version cmake  cmake --version
+    tool_version dotnet dotnet --version
+    tool_version go     go version
+    tool_version node   node -v
+    tool_version java   java -version
+    tool_version python "${CDDLC_PYTHON:-python3}" -V
+    tool_version lua    lua -v
+    tool_version php    php -v
+    tool_version swift  swift --version
+    tool_version dart   dart --version
+}
+describe_platform >"$out/platform.txt"
+platform_label >"$out/platform"
+
+# Unset or empty CDDLC_TEST_HOSTS and CDDLC_TEST_PLATFORMS: this machine only.
+# A host in both is a platform host only: one run at a time holds its checkout.
+platforms=()
+read -r -a platforms <<<"$(echo "${CDDLC_TEST_PLATFORMS:-}" | tr ',' ' ')"
+hosts=()
+for h in $(echo "${CDDLC_TEST_HOSTS:-}" | tr ',' ' '); do
+    if [[ " ${platforms[*]+${platforms[*]}} " == *" $h "* ]]; then
+        echo "test-all: $h is in CDDLC_TEST_PLATFORMS too: a platform host only"
+    else
+        hosts+=("$h")
+    fi
+done
+plan="$jobs at once here"
+(( ${#hosts[@]} )) && plan+="; hosts: ${hosts[*]}"
+(( ${#platforms[@]} )) && plan+="; platforms: ${platforms[*]}"
+(( ${#hosts[@]} + ${#platforms[@]} )) || plan="$jobs at once, this machine only"
+echo "test-all: $out (${#want[@]} groups, $plan)"
 
 # ── Build once ────────────────────────────────────────────────────────────────
 
@@ -173,6 +256,11 @@ steps_of() {
     return 0
 }
 
+# A step's name, and its log's: `build rust` is build-rust.
+step_name() {
+    if [[ "$1" == fuzz ]]; then echo "fuzz-$(basename "$2" .cddl)"; else echo "${1}${2:+-$2}"; fi
+}
+
 # Runs one group's steps in order, in its own directory and TMPDIR.
 run_group() {
     local g="$1" dir="$out/$1" tmp="$scratch/$1"
@@ -180,8 +268,7 @@ run_group() {
     : >"$dir/status"
     local kind arg name log start rc
     while read -r kind arg; do
-        name="${kind}${arg:+-$arg}"
-        [[ "$kind" == fuzz ]] && name="fuzz-$(basename "$arg" .cddl)"
+        name="$(step_name "$kind" "$arg")"
         log="$dir/$name.log"
         start=$(date +%s)
         case "$kind" in
@@ -219,9 +306,6 @@ weight() {
     esac
 }
 
-# Unset or empty CDDLC_TEST_HOSTS: this machine only.
-hosts=()
-read -r -a hosts <<<"$(echo "${CDDLC_TEST_HOSTS:-}" | tr ',' ' ')"
 # bash before 4.4 takes "${a[@]}" of an empty array for an unset variable
 # under `set -u`: ${a[@]+"${a[@]}"} expands to nothing instead.
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=10)
@@ -279,26 +363,28 @@ EOS
         | ssh "${ssh_opts[@]}" "$host" "cd $remote_root/$branch_dir/repo && xargs -0 rm -f --" >>"$log" 2>&1 || return 1
 }
 
-# Runs `groups` on `host` and copies their logs back; prints the groups it
-# couldn't run there to `fallback`.
-run_remote() {
-    local host="$1" fallback="$2"; shift 2
-    local groups=("$@") hdir="$out/hosts/$(echo "$host" | tr -c 'A-Za-z0-9._-' '_')"
-    local log="$hdir/remote.log" base run
-    mkdir -p "$hdir"
+# A host's directory in this run: <run>/<kind>/<host>.
+host_dir() {
+    echo "$out/$1/$(printf '%s' "$2" | tr -c 'A-Za-z0-9._-' '_')"
+}
+
+# Syncs `host`, runs `groups` there with its own scripts/test-all.sh, and copies
+# its logs to `got`. When it can't log in or sync, says so, ending with `what`
+# (what happens instead), and returns 1.
+remote_test_all() {
+    local host="$1" got="$2" log="$3" what="$4"; shift 4
+    local groups=("$@") base run
     # BatchMode: a host that would ask for a password or passphrase fails here.
     if ! ssh "${ssh_opts[@]}" "$host" true >>"$log" 2>&1; then
-        echo "test-all: $host: can't log in without a password (ssh -o BatchMode=yes $host true), running ${groups[*]} here (see $log)"
+        echo "test-all: $host: can't log in without a password (ssh -o BatchMode=yes $host true), $what (see $log)"
         echo "test-all:   set up a key: ssh-copy-id $host; to keep keys the same on every machine, chezmoi (https://www.chezmoi.io) syncs dotfiles, private keys encrypted (chezmoi add --encrypt ~/.ssh/id_ed25519)"
-        printf '%s\n' "${groups[@]}" >>"$fallback"
-        return 0
+        return 1
     fi
     base="$(base_commit)"
     echo "test-all: $host: syncing (base $(git rev-parse --short "$base"), ${groups[*]})"
     if ! sync_host "$host" "$base" "$log"; then
-        echo "test-all: $host: can't sync, running ${groups[*]} here (see $log)"
-        printf '%s\n' "${groups[@]}" >>"$fallback"
-        return 0
+        echo "test-all: $host: can't sync, $what (see $log)"
+        return 1
     fi
     run="$(basename "$out")"
     local env=()
@@ -310,16 +396,30 @@ run_remote() {
 root="${1/#\~/$HOME}"; dir="$root/$2"; run="$3"; interop="$4"; envs="$5"; shift 5
 cd "$dir/repo" || exit 1
 flags=(); [ "$interop" = 1 ] || flags+=(--no-interop)
-env CDDLC_TEST_HOSTS= $envs scripts/test-all.sh -o "$dir/out/$run" ${flags[@]+"${flags[@]}"} "$@"
+env CDDLC_TEST_HOSTS= CDDLC_TEST_PLATFORMS= $envs scripts/test-all.sh -o "$dir/out/$run" ${flags[@]+"${flags[@]}"} "$@"
 rc=$?
 rmdir "$dir/.lock" 2>/dev/null
 exit $rc
 EOS
+    mkdir -p "$got"
+    ssh "${ssh_opts[@]}" "$host" "cd $remote_root/$branch_dir/out/$run 2>/dev/null && tar -cf - ." 2>>"$log" | tar -C "$got" -xf - 2>>"$log"
+    return 0
+}
+
+# Runs `groups` on `host` and copies their logs back; prints the groups it
+# couldn't run there to `fallback`.
+run_remote() {
+    local host="$1" fallback="$2"; shift 2
+    local groups=("$@") hdir
+    hdir="$(host_dir hosts "$host")"
+    mkdir -p "$hdir"
+    if ! remote_test_all "$host" "$hdir/out" "$hdir/remote.log" "running ${groups[*]} here" "${groups[@]}"; then
+        printf '%s\n' "${groups[@]}" >>"$fallback"
+        return 0
+    fi
     # The host's logs, under this run's layout; a group it didn't finish
     # runs here.
     local got="$hdir/out"
-    mkdir -p "$got"
-    ssh "${ssh_opts[@]}" "$host" "cd $remote_root/$branch_dir/out/$run 2>/dev/null && tar -cf - ." 2>>"$log" | tar -C "$got" -xf - 2>>"$log"
     for g in "${groups[@]}"; do
         if [[ -s "$got/$g/status" ]]; then
             rm -rf "${out:?}/$g"
@@ -330,6 +430,21 @@ EOS
             echo "$g" >>"$fallback"
         fi
     done
+}
+
+# A platform host (dgtlrift/cddlc#216): every group, its logs in
+# <run>/platforms/<host>/. No fallback: a platform that can't be reached is
+# marked unavailable, and the summary reports it.
+run_platform() {
+    local host="$1"; shift
+    local pdir
+    pdir="$(host_dir platforms "$host")"
+    mkdir -p "$pdir"
+    echo "$host" >"$pdir/host"
+    if ! remote_test_all "$host" "$pdir" "$pdir/remote.log" "so its platform isn't tested" "$@"; then
+        : >"$pdir/unavailable"
+    fi
+    return 0
 }
 
 # ── Run, at most $jobs groups at once ─────────────────────────────────────────
@@ -364,6 +479,17 @@ for i in "${!slots[@]}"; do
 done
 local_groups=()
 read -r -a local_groups <<<"${share[0]}"
+# Each platform host runs every group, but schema-fuzz: the external schemas
+# are on this machine.
+platform_groups=()
+for g in "${want[@]}"; do [[ "$g" == schema-fuzz ]] || platform_groups+=("$g"); done
+platform_pids=()
+if (( ${#platform_groups[@]} )); then
+    for p in ${platforms[@]+"${platforms[@]}"}; do
+        run_platform "$p" "${platform_groups[@]}" &
+        platform_pids+=($!)
+    done
+fi
 
 started=${started:-$(date +%s)}
 # At most $jobs groups at once. `wait -n` is bash 4.3, so this polls the
@@ -384,8 +510,12 @@ wait "$local_pid"
 if [[ -s "$fallback" ]]; then
     again=()
     while read -r g; do again+=("$g"); done <"$fallback"
-    run_local "${again[@]}"
+    # In the background, as above, so the platform hosts' jobs, still
+    # running, don't count against $jobs.
+    run_local "${again[@]}" &
+    wait $!
 fi
+for p in ${platform_pids[@]+"${platform_pids[@]}"}; do wait "$p"; done
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 
@@ -402,9 +532,83 @@ for g in "${want[@]}"; do
         printf '%-10s %-22s %-6s %-7s %s\n' "$g" "$name" "$res" "$secs" "$where" >>"$summary"
     done <"$out/$g/status"
 done
+
+# Each step against each platform (dgtlrift/cddlc#216): this machine (with any
+# CDDLC_TEST_HOSTS) first, then each platform host.
+if (( ${#platforms[@]} )); then
+    cols=("$out") labels=("$(cat "$out/platform")") places=("this machine")
+    for p in "${platforms[@]}"; do
+        d="$(host_dir platforms "$p")"
+        cols+=("$d")
+        # A host that didn't run: its name.
+        labels+=("$(cat "$d/platform" 2>/dev/null || echo "$p")")
+        places+=("$p")
+    done
+    # The same platform twice (two Linux hosts): numbered.
+    for i in "${!labels[@]}"; do
+        n=1
+        for (( j = 0; j < i; j++ )); do [[ "${labels[j]%#*}" == "${labels[i]}" ]] && n=$(( n + 1 )); done
+        (( n > 1 )) && labels[i]="${labels[i]}#$n"
+    done
+    w=10
+    for l in "${labels[@]}"; do (( ${#l} + 2 > w )) && w=$(( ${#l} + 2 )); done
+    problems=()
+    {
+        echo
+        echo "platforms:"
+        for i in "${!cols[@]}"; do
+            note=""
+            [[ -e "${cols[i]}/unavailable" ]] && note=" (unavailable: see ${cols[i]}/remote.log)"
+            printf '  %-*s %s%s\n' "$w" "${labels[i]}" "${places[i]}" "$note"
+        done
+        echo
+        printf '%-34s' step
+        for l in "${labels[@]}"; do printf ' %-*s' "$w" "$l"; done | sed 's/ *$//'
+        echo
+        for g in "${want[@]}"; do
+            while read -r kind arg; do
+                name="$(step_name "$kind" "$arg")"
+                row="$(printf '%-34s' "$g/$name")"
+                for i in "${!cols[@]}"; do
+                    col="${cols[i]}"
+                    if (( i > 0 )) && [[ "$g" == schema-fuzz ]]; then
+                        cell="n/a"
+                    elif [[ -e "$col/unavailable" ]]; then
+                        cell="unavailable"
+                    else
+                        rc="$(awk -v n="$name" '$1 == n { print $2 }' "$col/$g/status" 2>/dev/null | tail -1)"
+                        case "$rc" in
+                            0) cell=ok ;;
+                            "") cell="no result" ;;
+                            *) cell=FAIL ;;
+                        esac
+                    fi
+                    row+="$(printf ' %-*s' "$w" "$cell")"
+                    case "$cell" in
+                        ok|n/a) ;;
+                        *)
+                            failed=1
+                            log="$col/$g/$name.log"
+                            [[ -e "$log" ]] || log="$col/prep.log"
+                            [[ -e "$log" ]] || log="$col/remote.log"
+                            problems+=("${labels[i]} $g/$name: $cell, $log") ;;
+                    esac
+                done
+                echo "$row" | sed 's/ *$//'
+            done < <(steps_of "$g")
+        done
+        if (( ${#problems[@]} )); then
+            echo
+            echo "failures:"
+            printf '  %s\n' "${problems[@]}"
+        fi
+    } >>"$summary"
+fi
+
 {
     echo
     echo "wall time: $(( $(date +%s) - started ))s; logs: $out/<group>/<step>.log"
+    (( ${#platforms[@]} )) && echo "platform hosts' logs: $out/platforms/<host>/<group>/<step>.log; each platform: platform.txt"
 } >>"$summary"
 cat "$summary"
 exit $failed
