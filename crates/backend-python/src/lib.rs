@@ -1970,6 +1970,11 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
         "raise DecodeError(at, \"an array ({class_name})\", _diag(raw))"
     ));
     w.dedent();
+    let count = match flat {
+        Some(n) => format!("len(raw) // {n}"),
+        None => "len(raw)".into(),
+    };
+    emit_py_count_check(w, &a.occurrence, &count, &class_name, "items");
     if let Some(n) = flat {
         w.line(&format!("if len(raw) % {n} != 0:"));
         w.indent();
@@ -2044,6 +2049,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
         "raise DecodeError(at, \"a map ({class_name})\", _diag(raw))"
     ));
     w.dedent();
+    emit_py_count_check(w, &m.occurrence, "len(raw)", &class_name, "entries");
     // JSON writes an integer key as its decimal text: read integer text back as
     // the integer (RFC 9594's `&(error-id: 0) => int`, RFC 9597's `int / text`).
     let raw_key = if opts.is_json() && cddlc_codegen::key_may_be_integer(&m.key_ty, module) {
@@ -2061,6 +2067,33 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
     emit_encode_decode(w, &class_name);
 
     w.dedent();
+}
+
+/// Raises unless `n` items or entries of an array or a map are within
+/// `occ`'s bounds (`{ + tstr => tstr }`, dgtlrift/cddlc#505).
+fn emit_py_count_check(
+    w: &mut IndentWriter,
+    occ: &Occurrence,
+    n: &str,
+    class_name: &str,
+    of: &str,
+) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    let mut conds = Vec::new();
+    if min > 0 {
+        conds.push((format!("{n} < {min}"), format!("at least {min} {of}")));
+    }
+    if let Some(max) = max {
+        conds.push((format!("{n} > {max}"), format!("at most {max} {of}")));
+    }
+    for (cond, msg) in conds {
+        w.line(&format!("if {cond}:"));
+        w.indent();
+        w.line(&format!(
+            "raise DecodeError(at, \"{msg} ({class_name})\", _diag(raw))"
+        ));
+        w.dedent();
+    }
 }
 
 // ── Alias ─────────────────────────────────────────────────────────────────────
@@ -3123,13 +3156,16 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, module: &IrModule, opts:
     w.line(&format!("class Test{class_name}:"));
     w.indent();
 
-    w.line("def test_roundtrip_empty(self):");
-    w.indent();
-    w.line(&format!("original = {class_name}()"));
-    w.line(&format!("decoded = {class_name}.decode(original.encode())"));
-    w.line("assert decoded == original");
-    w.dedent();
-    w.blank();
+    // Not when it needs items (`[+ int]`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&a.occurrence) {
+        w.line("def test_roundtrip_empty(self):");
+        w.indent();
+        w.line(&format!("original = {class_name}()"));
+        w.line(&format!("decoded = {class_name}.decode(original.encode())"));
+        w.line("assert decoded == original");
+        w.dedent();
+        w.blank();
+    }
 
     let item = py_value(
         &a.element,
@@ -3142,7 +3178,11 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, module: &IrModule, opts:
     );
     w.line("def test_roundtrip_items(self):");
     w.indent();
-    w.line(&format!("original = {class_name}(items=[{item}, {item}])"));
+    let items = vec![item; cddlc_codegen::fill_count(&a.occurrence, 2) as usize];
+    w.line(&format!(
+        "original = {class_name}(items=[{}])",
+        items.join(", ")
+    ));
     w.line(&format!("decoded = {class_name}.decode(original.encode())"));
     w.line("assert decoded == original");
     w.dedent();
@@ -3156,13 +3196,16 @@ fn emit_map_tests(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &Co
     w.line(&format!("class Test{class_name}:"));
     w.indent();
 
-    w.line("def test_roundtrip_empty(self):");
-    w.indent();
-    w.line(&format!("original = {class_name}()"));
-    w.line(&format!("decoded = {class_name}.decode(original.encode())"));
-    w.line("assert decoded == original");
-    w.dedent();
-    w.blank();
+    // Not when it needs entries (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&m.occurrence) {
+        w.line("def test_roundtrip_empty(self):");
+        w.indent();
+        w.line(&format!("original = {class_name}()"));
+        w.line(&format!("decoded = {class_name}.decode(original.encode())"));
+        w.line("assert decoded == original");
+        w.dedent();
+        w.blank();
+    }
 
     w.line("def test_roundtrip_entries(self):");
     w.indent();
@@ -3484,6 +3527,24 @@ fn py_value(
                     .or(e.variants.first())
                     .map(|v| py_variant_value(e, v, module, opts, depth))
                     .unwrap_or_else(|| "None".into()),
+                // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+                Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                    let item = py_value(
+                        &a.element,
+                        &Occurrence::Required,
+                        &[],
+                        module,
+                        opts,
+                        explicit,
+                        depth + 1,
+                    );
+                    let count = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    format!(
+                        "{}(items=[{}])",
+                        to_pascal_case(n),
+                        vec![item; count].join(", ")
+                    )
+                }
                 Some(TypeDef::Array(_)) => format!("{}()", to_pascal_case(n)),
                 Some(TypeDef::Map(m)) => py_map_value(m, module, opts, explicit, depth),
                 None => "None".into(),

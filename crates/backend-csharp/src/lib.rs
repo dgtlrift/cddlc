@@ -3134,6 +3134,14 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
             "foreach (var item in doc.RootElement.EnumerateArray()) result.Items.Add({});",
             cs_json_from_element(&a.element, "item", opts)
         ));
+        emit_cs_count_check(
+            w,
+            &a.occurrence,
+            "result.Items.Count",
+            &type_name,
+            "items",
+            true,
+        );
         w.line("return result;");
         w.dedent();
         w.line("}");
@@ -3188,6 +3196,14 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
         cs_leave(w);
         w.dedent();
         w.line("}");
+        emit_cs_count_check(
+            w,
+            &a.occurrence,
+            "result.Items.Count",
+            &type_name,
+            "items",
+            false,
+        );
         w.line("reader.ReadEndArray();");
         w.line("return result;");
         w.dedent();
@@ -3276,6 +3292,14 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
             "    if (!result.Entries.TryAdd({key_in}, {})) throw new JsonException(\"Duplicate map key\");",
             cs_json_from_element(&m.val_ty, "p.Value", opts)
         ));
+        emit_cs_count_check(
+            w,
+            &m.occurrence,
+            "result.Entries.Count",
+            &type_name,
+            "entries",
+            true,
+        );
         w.line("return result;");
         w.dedent();
         w.line("}");
@@ -3333,6 +3357,14 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         cs_leave(w);
         w.dedent();
         w.line("}");
+        emit_cs_count_check(
+            w,
+            &m.occurrence,
+            "result.Entries.Count",
+            &type_name,
+            "entries",
+            false,
+        );
         w.line("reader.ReadEndMap();");
         w.line("return result;");
         w.dedent();
@@ -3344,6 +3376,36 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
     if opts.is_json() {
         w.blank();
         emit_delegating_json_converter(w, &type_name);
+    }
+}
+
+/// Throws unless `n` items or entries of an array or a map are within
+/// `occ`'s bounds (`{ + tstr => tstr }`, dgtlrift/cddlc#505).
+fn emit_cs_count_check(
+    w: &mut IndentWriter,
+    occ: &cddlc_ir::Occurrence,
+    n: &str,
+    type_name: &str,
+    of: &str,
+    json: bool,
+) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    let mut conds = Vec::new();
+    if min > 0 {
+        conds.push((format!("{n} < {min}"), format!("at least {min} {of}")));
+    }
+    if let Some(max) = max {
+        conds.push((format!("{n} > {max}"), format!("at most {max} {of}")));
+    }
+    for (cond, msg) in conds {
+        if json {
+            w.line(&format!(
+                "if ({cond}) throw new JsonException({});",
+                q_lit(&format!("{type_name}: {msg}"))
+            ));
+        } else {
+            w.line(&format!("if ({cond}) throw Cddl_.Fail({});", q_lit(&msg)));
+        }
     }
 }
 

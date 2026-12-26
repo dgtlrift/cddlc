@@ -26,7 +26,10 @@ fn generate(src: &str) -> String {
 fn another_variant_names_a_hidden_type_through_its_alias() {
     let g = generate("start = key / keyset\nkey = { 1 => int }\nkeyset = [+ key]\n");
     assert!(
-        g.contains("_listOf(v, (e) => _StartKey._fromCborMap(_map(e)))"),
+        // `+`: counted first (dgtlrift/cddlc#505).
+        g.contains(
+            "_listOf(_count(v, 1, null, 'Keyset', 'items'), (e) => _StartKey._fromCborMap(_map(e)))"
+        ),
         "{g}"
     );
     assert!(

@@ -1623,7 +1623,17 @@ fn rust_app(module: &IrModule, opts: &CodegenOptions) -> String {
     s.push_str("    Some(match kind {\n");
     for (name, def) in &module.types {
         let ty = renamed(name, &renames);
-        let flat = matches!(def, cddlc_ir::TypeDef::Array(a) if a.flat);
+        // A flat array, or one or a map whose count is checked
+        // (dgtlrift/cddlc#505), has its own decode and encode functions.
+        let counted = |o: &cddlc_ir::Occurrence| {
+            let (min, max) = cddlc_codegen::repeat_bounds(o);
+            min > 0 || max.is_some()
+        };
+        let flat = match def {
+            cddlc_ir::TypeDef::Array(a) => a.flat || counted(&a.occurrence),
+            cddlc_ir::TypeDef::Map(m) => counted(&m.occurrence),
+            _ => false,
+        };
         if flat {
             let snake = cddlc_codegen::to_snake_case(name);
             s.push_str(&format!(

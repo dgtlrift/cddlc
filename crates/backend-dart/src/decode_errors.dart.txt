@@ -144,6 +144,16 @@ K _otherKey<K>(MapEntry<CborValue, CborValue> e, K Function(CborValue) f, String
   }
 }
 
+/// [v], unless it is an array or a map with fewer than [min] or more than
+/// [max] items or entries, as `+` and `n*m` say (dgtlrift/cddlc#505).
+CborValue _count(CborValue v, int min, int? max, String t, String of) {
+  final n = v is CborList ? v.length : v is CborMap ? v.length : null;
+  if (n == null) return v;
+  if (n < min) throw DecodeError('at least $min $of ($t)', v);
+  if (max != null && n > max) throw DecodeError('at most $max $of ($t)', v);
+  return v;
+}
+
 /// An array's items, each read by [f].
 List<T> _listOf<T>(CborValue v, T Function(CborValue) f) {
   final l = _list(v);

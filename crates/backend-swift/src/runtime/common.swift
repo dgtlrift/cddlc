@@ -518,6 +518,29 @@ public enum Cddl {
         try bad(at, "expected " + want + ", got " + kindName(item), item, want)
     }
 
+    /// `item`, if its kind is one of `kinds` ("uint", "nint", "float",
+    /// "bool", "null", "text", "bytes"): a choice of primitives (`int /
+    /// float`) takes only theirs (dgtlrift/cddlc#505).
+    public static func ofKind(_ item: CddlItem, _ kinds: Set<String>, _ want: String, _ at: String) throws -> CddlItem {
+        let k: String
+        switch item.kind {
+        case .uint: k = "uint"
+        case .nint: k = "nint"
+        case .float: k = "float"
+        case .bool: k = "bool"
+        case .null, .undefined: k = "null"
+        case .text: k = "text"
+        case .bytes: k = "bytes"
+        default: k = ""
+        }
+        if kinds.contains(k) { return item }
+        if isJSON && ((kinds.contains("bytes") && k == "text")
+            || (kinds.contains("float") && (k == "uint" || k == "nint"))) {
+            return item
+        }
+        try mismatch(at, want, item)
+    }
+
     // ── Items to Swift values, each kind checked ──────────────────────────────
 
     public static func asUint(_ item: CddlItem, _ at: String) throws -> UInt64 {

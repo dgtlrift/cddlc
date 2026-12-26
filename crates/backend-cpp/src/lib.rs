@@ -1026,17 +1026,22 @@ fn repeat_len(f: &cddlc_ir::FieldDef, obj: &str, opts: &CodegenOptions) -> Strin
 /// Fails (returns -1) unless a repeated member's item count, `n`, is within
 /// its bounds (dgtlrift/cddlc#134).
 fn emit_cpp_repeat_check(w: &mut IndentWriter, f: &cddlc_ir::FieldDef, n: &str) {
-    let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
+    emit_cpp_count_check(w, &f.occurrence, n, &f.name, "items");
+}
+
+/// Fails unless `n` items or entries are within `occ`'s bounds: a repeated
+/// member's, or an array's or a map's (`{ + tstr => tstr }`,
+/// dgtlrift/cddlc#505).
+fn emit_cpp_count_check(w: &mut IndentWriter, occ: &Occurrence, n: &str, what: &str, of: &str) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
     if min > 0 {
         w.line(&format!(
-            "if ({n} < {min}) return detail::fail(\"at least {min} '{}' items\");",
-            f.name
+            "if ({n} < {min}) return detail::fail(\"at least {min} '{what}' {of}\");"
         ));
     }
     if let Some(max) = max {
         w.line(&format!(
-            "if ({n} > {max}) return detail::fail(\"at most {max} '{}' items\");",
-            f.name
+            "if ({n} > {max}) return detail::fail(\"at most {max} '{what}' {of}\");"
         ));
     }
 }
@@ -1810,6 +1815,28 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             return format!("{t}{{}}");
         }
         Some(TypeDef::Struct(_)) if depth < 4 => {}
+        // The fewest items it needs (`[+ int]`; dgtlrift/cddlc#505): a
+        // vector in JSON, a struct of them in CBOR.
+        Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+            let min = cddlc_codegen::fill_count(&a.occurrence, 0);
+            let set = if json {
+                format!("v.resize({min});")
+            } else if heap {
+                format!("v.items.resize({min});")
+            } else {
+                format!("v.count = {min};")
+            };
+            return format!("[] {{ {t} v{{}}; {set} return v; }}()");
+        }
+        // One default entry (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+        Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) && !json => {
+            let set = if heap {
+                "v.entries.push_back({});"
+            } else {
+                "v.count = 1;"
+            };
+            return format!("[] {{ {t} v{{}}; {set} return v; }}()");
+        }
         _ => return format!("{t}{{}}"),
     }
     let Some(TypeDef::Struct(s)) = module.get(name) else {
@@ -1851,7 +1878,12 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             }
         } else if f.occurrence.is_required() && !is_boxed(&s.name, &f.name) {
             if let TypeRef::Named(n) = &f.ty {
-                if matches!(module.get(n), Some(TypeDef::Struct(_))) && needs_items(n, module, 0) {
+                let counted = matches!(module.get(n),
+                    Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence));
+                if counted
+                    || matches!(module.get(n), Some(TypeDef::Struct(_)))
+                        && needs_items(n, module, 0)
+                {
                     sets.push(format!(
                         "v.{m} = {};",
                         cpp_filled_at(n, module, depth + 1, json, heap)
@@ -1867,6 +1899,15 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
     }
 }
 
+/// Whether `name` is an array or a map that can't be empty (dgtlrift/cddlc#505).
+fn counted(name: &str, module: &IrModule) -> bool {
+    match module.get(name) {
+        Some(TypeDef::Array(a)) => !cddlc_codegen::may_be_empty(&a.occurrence),
+        Some(TypeDef::Map(m)) => !cddlc_codegen::may_be_empty(&m.occurrence),
+        _ => false,
+    }
+}
+
 /// Whether a default `name` lacks items it needs: a repeated member of it, or
 /// of a required record member, that needs some.
 fn needs_items(name: &str, module: &IrModule, depth: usize) -> bool {
@@ -1877,7 +1918,9 @@ fn needs_items(name: &str, module: &IrModule, depth: usize) -> bool {
         && s.fields.iter().any(|f| {
             cddlc_codegen::repeat_bounds(&f.occurrence).0 > 0
                 || (f.occurrence.is_required()
-                    && matches!(&f.ty, TypeRef::Named(n) if needs_items(n, module, depth + 1)))
+                    && matches!(&f.ty, TypeRef::Named(n) if needs_items(n, module, depth + 1)
+                        || matches!(module.get(n), Some(TypeDef::Array(a))
+                            if !cddlc_codegen::may_be_empty(&a.occurrence))))
         })
 }
 
@@ -2786,6 +2829,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 w.line("out.items.push_back(item);");
                 w.dedent();
                 w.line("}");
+                emit_cpp_count_check(w, &a.occurrence, "out.items.size()", &a.name, "items");
                 w.line("nanocbor_leave_container(dec, &arr);");
                 w.line("return NANOCBOR_OK;");
                 w.dedent();
@@ -2806,6 +2850,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 "if (!nanocbor_at_end(&arr)) {}",
                 cpp_fail(&format!("at most {cap} items"))
             ));
+            emit_cpp_count_check(w, &a.occurrence, "out.count", &a.name, "items");
             w.line("nanocbor_leave_container(dec, &arr);");
             w.line("return NANOCBOR_OK;");
         }
@@ -2873,6 +2918,12 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             }
             w.dedent();
             w.line("}");
+            let n = if is_heap(opts) {
+                "out.entries.size()"
+            } else {
+                "out.count"
+            };
+            emit_cpp_count_check(w, &m.occurrence, n, &m.name, "entries");
             w.line("nanocbor_leave_container(dec, &map);");
             w.line("return NANOCBOR_OK;");
         }
@@ -3871,9 +3922,14 @@ fn emit_cpp_type_test(
                         // A choice variant: its own filled value
                         // (dgtlrift/cddlc#438).
                         (TypeRef::Named(n), Some(t)) => match module.get(n) {
-                            Some(TypeDef::Struct(_) | TypeDef::Enum(_)) => {
-                                cpp_filled(n, module, is_heap(_opts))
-                            }
+                            // An array or a map with the items or entries it
+                            // needs (dgtlrift/cddlc#505).
+                            Some(
+                                TypeDef::Struct(_)
+                                | TypeDef::Enum(_)
+                                | TypeDef::Array(_)
+                                | TypeDef::Map(_),
+                            ) => cpp_filled(n, module, is_heap(_opts)),
                             _ => format!("{t}{{}}"),
                         },
                         (_, Some(t)) => format!("{t}{{}}"),
@@ -3912,8 +3968,10 @@ fn emit_cpp_type_test(
                 .filter(|f| f.occurrence.is_required() && !is_boxed(&s.name, &f.name))
             {
                 if let TypeRef::Named(n) = &f.ty {
-                    if matches!(module.get(n), Some(TypeDef::Struct(_)))
-                        && needs_items(n, module, 0)
+                    // An array or a map member too (dgtlrift/cddlc#505).
+                    if counted(n, module)
+                        || matches!(module.get(n), Some(TypeDef::Struct(_)))
+                            && needs_items(n, module, 0)
                     {
                         w.line(&format!(
                             "original.{} = {};",
@@ -4140,6 +4198,16 @@ fn emit_cpp_type_test(
                     "original.entries[0] = {{std::string_view(\"k\"), {val}}};"
                 ));
                 w.line("original.count = 1;");
+            }
+        }
+        // The fewest items it needs (`[+ int]`; dgtlrift/cddlc#505).
+        TypeDef::Array(a) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+            w.line(&heap_local(&type_name, "original"));
+            let min = cddlc_codegen::fill_count(&a.occurrence, 0);
+            if is_heap(_opts) {
+                w.line(&format!("original.items.resize({min});"));
+            } else {
+                w.line(&format!("original.count = {min};"));
             }
         }
         _ => {

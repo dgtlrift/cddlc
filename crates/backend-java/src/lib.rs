@@ -2199,6 +2199,23 @@ fn emit_java_repeat_check(w: &mut IndentWriter, class: &str, f: &FieldDef, n: &s
     }
 }
 
+/// Throws unless `n` items or entries of an array or a map are within
+/// `occ`'s bounds (`{ + tstr => tstr }`, dgtlrift/cddlc#505).
+fn emit_java_count_check(w: &mut IndentWriter, occ: &Occurrence, class: &str, n: &str, of: &str) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    let at = java_str(class);
+    if min > 0 {
+        w.line(&format!(
+            "if ({n} < {min}) throw Cddl.invalid({at}, \"needs at least {min} {of}, got \" + {n});"
+        ));
+    }
+    if let Some(max) = max {
+        w.line(&format!(
+            "if ({n} > {max}) throw Cddl.invalid({at}, \"has more than {max} {of}, got \" + {n});"
+        ));
+    }
+}
+
 /// A record with a repeated member (`[primary, * extension, payload]`): the
 /// member's items go inline, and the array's length says how many there are
 /// (dgtlrift/cddlc#134).
@@ -2985,6 +3002,7 @@ fn emit_array(w: &mut IndentWriter, cx: &Cx, a: &ArrayDef) {
             from_raw(&a.element, "items.get(j)", &format!("{class} item"), None)
         ));
     }
+    emit_java_count_check(w, &a.occurrence, &class, "out.size()", "items");
     w.line(&format!("return new {class}(out);"));
     w.dedent();
     w.line("}");
@@ -3089,6 +3107,7 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
             from_raw(&m.val_ty, "e.getValue()", &format!("{class} value"), None)
         ));
     }
+    emit_java_count_check(w, &m.occurrence, &class, "out.size()", "entries");
     w.line(&format!("return new {class}(out);"));
     w.dedent();
     w.line("}");
@@ -3343,21 +3362,29 @@ fn emit_tests(cx: &Cx) -> String {
             TypeDef::Array(a) => {
                 let class = java_type_name(&a.name);
                 let item = java_value(cx, &a.element, &Occurrence::Required, &[], true, 1);
-                test(&mut w, format!("{}RoundtripEmpty", camel(&a.name)), vec![
-                    format!("{class} original = new {class}(List.of());"),
-                    format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);"),
-                ]);
+                // Not when it needs items (`[+ int]`; dgtlrift/cddlc#505).
+                if cddlc_codegen::may_be_empty(&a.occurrence) {
+                    test(&mut w, format!("{}RoundtripEmpty", camel(&a.name)), vec![
+                        format!("{class} original = new {class}(List.of());"),
+                        format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);"),
+                    ]);
+                }
+                let items =
+                    vec![item; cddlc_codegen::fill_count(&a.occurrence, 2) as usize].join(", ");
                 test(&mut w, format!("{}RoundtripItems", camel(&a.name)), vec![
-                    format!("{class} original = new {class}(List.of({item}, {item}));"),
+                    format!("{class} original = new {class}(List.of({items}));"),
                     format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);"),
                 ]);
             }
             TypeDef::Map(m) => {
                 let class = java_type_name(&m.name);
-                test(&mut w, format!("{}RoundtripEmpty", camel(&m.name)), vec![
-                    format!("{class} original = new {class}(Map.of());"),
-                    format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);"),
-                ]);
+                // Not when it needs entries (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+                if cddlc_codegen::may_be_empty(&m.occurrence) {
+                    test(&mut w, format!("{}RoundtripEmpty", camel(&m.name)), vec![
+                        format!("{class} original = new {class}(Map.of());"),
+                        format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);"),
+                    ]);
+                }
                 test(&mut w, format!("{}RoundtripEntries", camel(&m.name)), vec![
                     format!("{class} original = {};", java_table_value(cx, m, true, 1)),
                     format!("roundtrip(original, original.encode(), {class}::decode, {class}.class);"),
@@ -3704,6 +3731,12 @@ fn java_value(
                     .first()
                     .map(|v| java_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "null".into()),
+                // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+                Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                    let item = java_value(cx, &a.element, &Occurrence::Required, &[], explicit, depth + 1);
+                    let count = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    format!("new {class}(List.of({}))", vec![item; count].join(", "))
+                }
                 Some(TypeDef::Array(_)) => format!("new {class}(List.of())"),
                 Some(TypeDef::Map(m)) => java_table_value(cx, m, explicit, depth),
                 None => "null".into(),

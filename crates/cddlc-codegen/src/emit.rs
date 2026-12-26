@@ -676,6 +676,21 @@ pub fn repeat_bounds(occ: &cddlc_ir::Occurrence) -> (u64, Option<u64>) {
     }
 }
 
+/// How many items a test value of a repeated member, an array or a map has:
+/// `want`, or as near it as `occ`'s bounds allow (`+`: at least one, `1*1`:
+/// one; dgtlrift/cddlc#505).
+pub fn fill_count(occ: &cddlc_ir::Occurrence, want: u64) -> u64 {
+    let (min, max) = repeat_bounds(occ);
+    let n = want.max(min);
+    max.map_or(n, |m| n.min(m))
+}
+
+/// Whether an empty value of an array or a map is valid: its `occ` lets it
+/// have no items (dgtlrift/cddlc#505).
+pub fn may_be_empty(occ: &cddlc_ir::Occurrence) -> bool {
+    repeat_bounds(occ).0 == 0
+}
+
 /// Whether a struct's default value (every list empty) encodes: not when a
 /// repeated member needs items (`+ step: tstr`), as the encoder refuses it.
 pub fn default_is_encodable(s: &cddlc_ir::StructDef) -> bool {

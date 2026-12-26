@@ -44,6 +44,26 @@ R.fail = fail
 --- A member's constraint broken by the item read last.
 function R.violated(at, desc) fail(at, desc, last, desc, true) end
 
+--- Fails unless `n` items or entries of `item` (an array or a map) are from
+--- `min` to `max` (nil: any), as `+` and `n*m` say (dgtlrift/cddlc#505).
+function R.count(item, n, min, max, at, of)
+  if n < min then
+    local want = "at least " .. min .. " " .. of
+    fail(at, want .. ", got " .. n, item, want)
+  end
+  if max and n > max then
+    local want = "at most " .. max .. " " .. of
+    fail(at, want .. ", got " .. n, item, want)
+  end
+end
+
+--- How many entries a table has.
+function R.size(t)
+  local n = 0
+  for _ in pairs(t) do n = n + 1 end
+  return n
+end
+
 --- Which items of a record each member takes, when the array's length doesn't
 --- say (dgtlrift/cddlc#134): in order, greedily, with backtracking, as CDDL
 --- matches a group. `bounds`: each member's { fewest, most } (most nil: no
@@ -116,6 +136,18 @@ function R.kind_name(item) return KINDS[item.k] or "an unknown value" end
 
 local function mismatch(at, want, item) fail(at, "expected " .. want .. ", got " .. R.kind_name(item), item, want) end
 R.mismatch = mismatch
+
+--- `item`, if its kind is one of `kinds` (a set): a choice of primitives
+--- (`int / float`) takes only their kinds (dgtlrift/cddlc#505).
+function R.of_kind(item, kinds, want, at)
+  last = item
+  local k = item.k
+  if kinds[k] then return item end
+  if R.is_json and ((kinds.bytes and k == "text") or (kinds.float and (k == "uint" or k == "nint"))) then
+    return item
+  end
+  mismatch(at, want, item)
+end
 
 -- ── Items to Lua values, each kind checked ─────────────────────────────────────
 
@@ -465,6 +497,7 @@ end
 pub const CBOR: &str = r#"
 -- ── CBOR codec ────────────────────────────────────────────────────────────────
 
+R.is_json = false
 local spack, sunpack, schar = string.pack, string.unpack, string.char
 
 function R.tag(n, item) return { k = "tag", n = n, v = item } end
@@ -705,6 +738,8 @@ end
 pub const JSON: &str = r#"
 -- ── JSON codec ────────────────────────────────────────────────────────────────
 
+-- JSON's bytes are base64url text, and a float may be written as an integer.
+R.is_json = true
 local spack, sunpack = string.pack, string.unpack
 
 --- JSON has no tags: the item is written as is.

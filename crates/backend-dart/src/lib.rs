@@ -2882,6 +2882,20 @@ fn field_from_expr(
     )
 }
 
+/// `expr`, checked to have the items or entries `occ` says (`+`, `n*m`;
+/// dgtlrift/cddlc#505), or as it is when any number will do.
+fn dart_count(occ: &Occurrence, expr: &str, name: &str, of: &str) -> String {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    if min == 0 && max.is_none() {
+        return expr.to_owned();
+    }
+    let max = max.map_or("null".to_string(), |m| m.to_string());
+    format!(
+        "_count({expr}, {min}, {max}, {}, '{of}')",
+        dart_str(&to_pascal_case(name))
+    )
+}
+
 fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOptions) -> String {
     match ty {
         TypeRef::Primitive(p) => match p {
@@ -2915,19 +2929,33 @@ fn cbor_from_expr(ty: &TypeRef, expr: &str, module: &IrModule, opts: &CodegenOpt
             // A repeated group's records: a member's step is its index in
             // the array (dgtlrift/cddlc#318).
             Some(TypeDef::Array(a)) if flat_width(a, module).is_some() => {
-                let n = flat_width(a, module).unwrap_or(1);
+                let width = flat_width(a, module).unwrap_or(1);
                 let item = cbor_from_expr(&a.element, "g", module, opts);
-                format!("_flatOf({expr}, {n}, (g) => {item})")
+                // `width` items a record (dgtlrift/cddlc#505).
+                let (min, max) = cddlc_codegen::repeat_bounds(&a.occurrence);
+                let raw = if min > 0 || max.is_some() {
+                    let max = max.map_or("null".to_string(), |m| (m * width as u64).to_string());
+                    format!(
+                        "_count({expr}, {}, {max}, {}, 'items')",
+                        min * width as u64,
+                        dart_str(&to_pascal_case(n))
+                    )
+                } else {
+                    expr.to_owned()
+                };
+                format!("_flatOf({raw}, {width}, (g) => {item})")
             }
             Some(TypeDef::Array(a)) => {
                 let item = cbor_from_expr(&a.element, "e", module, opts);
-                format!("_listOf({expr}, (e) => {item})")
+                let raw = dart_count(&a.occurrence, expr, n, "items");
+                format!("_listOf({raw}, (e) => {item})")
             }
             Some(TypeDef::Map(m)) => {
                 let raw = match m.tagged {
                     Some(tag) => format!("_untag({}, {expr}, '{}')", tag.0, to_pascal_case(n)),
                     None => expr.to_owned(),
                 };
+                let raw = dart_count(&m.occurrence, &raw, n, "entries");
                 format!(
                     "_mapOf<{}, {}>({raw}, (k) => {}, (v) => {}, {})",
                     typeref_to_dart(&m.key_ty, opts),

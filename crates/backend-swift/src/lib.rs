@@ -916,9 +916,60 @@ fn from_item(cx: &Cx, ty: &TypeRef, item: &E, at: &str) -> E {
                 item.s,
                 from_item(cx, a, &E::n("$0"), at).closure()
             )),
-            None => item.clone(),
+            // A choice of primitives: the item, if it is one of their kinds
+            // (dgtlrift/cddlc#505).
+            None => match choice_kinds(cs) {
+                Some(kinds) => {
+                    let set: Vec<String> = kinds.iter().map(|k| format!("\"{k}\"")).collect();
+                    E::t(format!(
+                        "Cddl.ofKind({}, [{}], {}, {at_lit})",
+                        item.s,
+                        set.join(", "),
+                        swift_str(&cddlc_codegen::cddl_type_text(ty))
+                    ))
+                }
+                None => item.clone(),
+            },
         },
     }
+}
+
+/// The item kinds a choice of primitives takes, or `None` when it takes
+/// anything (`any`) or has another type.
+fn choice_kinds(cs: &[TypeRef]) -> Option<std::collections::BTreeSet<&'static str>> {
+    let mut kinds = std::collections::BTreeSet::new();
+    for c in cs {
+        match c {
+            TypeRef::Primitive(p) => match p {
+                Primitive::Any => return None,
+                Primitive::Uint => {
+                    kinds.insert("uint");
+                }
+                Primitive::Int => {
+                    kinds.insert("uint");
+                    kinds.insert("nint");
+                }
+                Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float => {
+                    kinds.insert("float");
+                }
+                Primitive::Bool => {
+                    kinds.insert("bool");
+                }
+                Primitive::Tstr => {
+                    kinds.insert("text");
+                }
+                Primitive::Bstr => {
+                    kinds.insert("bytes");
+                }
+                Primitive::Null | Primitive::Undefined => {
+                    kinds.insert("null");
+                }
+            },
+            TypeRef::Choice(inner) => kinds.extend(choice_kinds(inner)?),
+            _ => return None,
+        }
+    }
+    Some(kinds)
 }
 
 /// A map key's item: text, or an integer.

@@ -1193,17 +1193,22 @@ fn flat_record<'m>(a: &ArrayDef, module: &'m IrModule) -> Option<&'m StructDef> 
 /// Fails (returns -1) unless a repeated member's item count, `n`, is within
 /// its bounds (dgtlrift/cddlc#134).
 fn emit_c_repeat_check(w: &mut IndentWriter, f: &cddlc_ir::FieldDef, n: &str) {
-    let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
+    emit_c_count_check(w, &f.occurrence, n, &f.name);
+}
+
+/// Fails (returns -1) unless `n` items or entries are within `occ`'s bounds:
+/// a repeated member's, or an array's or a map's (`{ + tstr => tstr }`,
+/// dgtlrift/cddlc#505).
+fn emit_c_count_check(w: &mut IndentWriter, occ: &Occurrence, n: &str, what: &str) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
     if min > 0 {
         w.line(&format!(
-            "if ({n} < {min}) return -1; /* too few '{}' items */",
-            f.name
+            "if ({n} < {min}) return -1; /* too few '{what}' items */"
         ));
     }
     if let Some(max) = max {
         w.line(&format!(
-            "if ({n} > {max}) return -1; /* too many '{}' items */",
-            f.name
+            "if ({n} > {max}) return -1; /* too many '{what}' items */"
         ));
     }
 }
@@ -1357,6 +1362,38 @@ fn emit_c_fill_value(
                 return;
             }
         }
+    }
+    // An array or a map that can't be empty has its fewest items or
+    // entries, each like the first (`[+ int]`; dgtlrift/cddlc#505).
+    match module.get(resolve_named(n, module)) {
+        Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) && depth < 4 => {
+            let min = cddlc_codegen::fill_count(&a.occurrence, 0);
+            emit_c_fill_value(w, &format!("{var}.items[0]"), &a.element, module, depth + 1);
+            w.line(&format!(
+                "for (size_t i = 1; i < {min}; i++) {var}.items[i] = {var}.items[0];"
+            ));
+            w.line(&format!("{var}.count = {min};"));
+            return;
+        }
+        Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) && depth < 4 => {
+            emit_c_fill_value(
+                w,
+                &format!("{var}.entries[0].key"),
+                &m.key_ty,
+                module,
+                depth + 1,
+            );
+            emit_c_fill_value(
+                w,
+                &format!("{var}.entries[0].value"),
+                &m.val_ty,
+                module,
+                depth + 1,
+            );
+            w.line(&format!("{var}.count = 1;"));
+            return;
+        }
+        _ => {}
     }
     let data = format!("_{}_data", var.replace(['.', '>', '-', '[', ']'], "_"));
     if let Some(k) = tstr_size_constraint_for(n, module) {
@@ -3077,6 +3114,7 @@ fn emit_decode_fn(
             w.line("out->count++;");
             w.dedent();
             w.line("}");
+            emit_c_count_check(w, &a.occurrence, "out->count", &a.name);
             w.line("nanocbor_leave_container(dec, &arr);");
             w.line("return NANOCBOR_OK;");
         }
@@ -3166,6 +3204,7 @@ fn emit_decode_fn(
             w.line("out->count++;");
             w.dedent();
             w.line("}");
+            emit_c_count_check(w, &m.occurrence, "out->count", &m.name);
             w.line("nanocbor_leave_container(dec, &map);");
             w.line("return NANOCBOR_OK;");
         }
@@ -3549,9 +3588,9 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
         match def {
             TypeDef::Struct(s) => emit_c_struct_test(&mut w, s, &pfx, module, opts),
             TypeDef::Alias(a) => emit_c_alias_test(&mut w, a, &pfx, module, opts),
-            TypeDef::Array(a) => emit_c_array_test(&mut w, a, &pfx, opts),
+            TypeDef::Array(a) => emit_c_array_test(&mut w, a, &pfx, module, opts),
             TypeDef::Enum(e) => emit_c_enum_test(&mut w, e, &e.name, &pfx, module, opts),
-            TypeDef::Map(m) => emit_c_map_test(&mut w, m, &pfx, opts),
+            TypeDef::Map(m) => emit_c_map_test(&mut w, m, &pfx, module, opts),
         }
         w.blank();
     }
@@ -3716,10 +3755,14 @@ fn emit_c_struct_test(
             // A choice or record member holds a value of it whose members
             // pinned to a literal hold it (RFC 9171's `destination: eid`,
             // an `[uri-code: 1, ...]`; dgtlrift/cddlc#441).
+            // An array or a map member has the items or entries it needs
+            // (dgtlrift/cddlc#505).
             if !indirect(&s.name, &f.ty, module)
                 && matches!(
                     module.get(resolve_named(n, module)),
-                    Some(TypeDef::Enum(_) | TypeDef::Struct(_))
+                    Some(
+                        TypeDef::Enum(_) | TypeDef::Struct(_) | TypeDef::Array(_) | TypeDef::Map(_)
+                    )
                 )
             {
                 emit_c_fill_value(w, &format!("original.{fname}"), &f.ty, module, 0);
@@ -4050,7 +4093,13 @@ fn emit_c_alias_test(
     w.line("}");
 }
 
-fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &CodegenOptions) {
+fn emit_c_array_test(
+    w: &mut IndentWriter,
+    a: &ArrayDef,
+    pfx: &str,
+    module: &IrModule,
+    _opts: &CodegenOptions,
+) {
     let type_name = to_snake_case(&a.name);
     w.line(&format!(
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
@@ -4058,6 +4107,8 @@ fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &Code
     w.indent();
     w.line(&format!("static {type_name}_t original = {{0}};"));
     w.line("original.count = 0;");
+    // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+    emit_c_fill_value(w, "original", &TypeRef::Named(a.name.clone()), module, 0);
     w.line("nanocbor_encoder_t enc;");
     w.line("nanocbor_encoder_init(&enc, buf, sizeof(buf));");
     w.line(&format!(
@@ -4078,7 +4129,13 @@ fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &Code
     w.line("}");
 }
 
-fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOptions) {
+fn emit_c_map_test(
+    w: &mut IndentWriter,
+    m: &MapDef,
+    pfx: &str,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
     let type_name = to_snake_case(&m.name);
     w.line(&format!(
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
@@ -4092,6 +4149,9 @@ fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOp
         w.line("original.entries[0].key = (cbor_str_t){ \"k\", 1 };");
         w.line(&format!("original.entries[0].value = {v};"));
         w.line("original.count = 1;");
+    } else {
+        // The entry it needs (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+        emit_c_fill_value(w, "original", &TypeRef::Named(m.name.clone()), module, 0);
     }
     w.line("nanocbor_encoder_t enc;");
     w.line("nanocbor_encoder_init(&enc, buf, sizeof(buf));");

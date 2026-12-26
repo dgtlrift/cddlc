@@ -2896,20 +2896,34 @@ fn emit_go_repeat_check(
     n: &str,
     ret: &str,
 ) {
-    let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
     let _ = name;
-    let what = go_str(&f.name);
+    emit_go_count_check(w, &f.occurrence, n, &f.name, "items of", ret);
+}
+
+/// Returns an error unless `n` items or entries are within `occ`'s bounds: a
+/// repeated member's, or an array's or a map's (`{ + tstr => tstr }`,
+/// dgtlrift/cddlc#505).
+fn emit_go_count_check(
+    w: &mut IndentWriter,
+    occ: &Occurrence,
+    n: &str,
+    name: &str,
+    of: &str,
+    ret: &str,
+) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    let what = go_str(name);
     if min > 0 {
         w.line(&format!("if {n} < {min} {{"));
         w.line(&format!(
-            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at least {min} items of \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
+            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at least {min} {of} \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
         ));
         w.line("}");
     }
     if let Some(max) = max {
         w.line(&format!("if {n} > {max} {{"));
         w.line(&format!(
-            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at most {max} items of \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
+            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at most {max} {of} \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
         ));
         w.line("}");
     }
@@ -3738,6 +3752,7 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
     w.line("out = append(out, x)");
     w.dedent();
     w.line("}");
+    emit_go_count_check(w, &a.occurrence, "len(out)", &a.name, "items of", "");
     w.line("*v = out");
     w.line("return nil");
     w.dedent();
@@ -3807,6 +3822,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
     w.line("out[k] = x");
     w.dedent();
     w.line("}");
+    emit_go_count_check(w, &m.occurrence, "len(out)", &m.name, "entries of", "");
     w.line("*v = out");
     w.line("return nil");
     w.dedent();
@@ -4478,29 +4494,37 @@ fn emit_alias_tests(w: &mut IndentWriter, a: &AliasDef, module: &IrModule) {
 
 fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, module: &IrModule) {
     let name = go_type_name(&a.name);
-    test_fn(
-        w,
-        &format!("Test{name}RoundtripEmpty"),
-        &[format!("roundtrip(t, {name}{{}}, Decode{name})")],
-    );
+    // Not when it needs items (`[+ int]`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&a.occurrence) {
+        test_fn(
+            w,
+            &format!("Test{name}RoundtripEmpty"),
+            &[format!("roundtrip(t, {name}{{}}, Decode{name})")],
+        );
+    }
     let item = go_value(&a.element, &Occurrence::Required, &[], module, true, 1);
+    let items = vec![item; cddlc_codegen::fill_count(&a.occurrence, 2) as usize];
     test_fn(
         w,
         &format!("Test{name}RoundtripItems"),
         &[format!(
-            "{}(t, {name}{{{item}, {item}}}, Decode{name})",
-            roundtrip_check(&a.name, module)
+            "{}(t, {name}{{{}}}, Decode{name})",
+            roundtrip_check(&a.name, module),
+            items.join(", ")
         )],
     );
 }
 
 fn emit_map_tests(w: &mut IndentWriter, m: &MapDef, module: &IrModule) {
     let name = go_type_name(&m.name);
-    test_fn(
-        w,
-        &format!("Test{name}RoundtripEmpty"),
-        &[format!("roundtrip(t, {name}{{}}, Decode{name})")],
-    );
+    // Not when it needs entries (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&m.occurrence) {
+        test_fn(
+            w,
+            &format!("Test{name}RoundtripEmpty"),
+            &[format!("roundtrip(t, {name}{{}}, Decode{name})")],
+        );
+    }
     test_fn(
         w,
         &format!("Test{name}RoundtripEntries"),
@@ -5057,6 +5081,19 @@ fn go_value(
                     .or(e.variants.first())
                     .map(|v| go_variant_value(e, v, module, depth))
                     .unwrap_or_else(|| format!("{tn}{{}}")),
+                // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+                Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                    let item = go_value(
+                        &a.element,
+                        &Occurrence::Required,
+                        &[],
+                        module,
+                        explicit,
+                        depth + 1,
+                    );
+                    let n = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    format!("{tn}{{{}}}", vec![item; n].join(", "))
+                }
                 Some(TypeDef::Array(_)) => format!("{tn}{{}}"),
                 Some(TypeDef::Map(m)) => go_map_value(m, module, explicit, depth),
                 None => format!("{tn}{{}}"),
