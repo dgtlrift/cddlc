@@ -106,6 +106,47 @@ where = ["src"]
 // and validation). `encode()` / `decode()` only add the format, so nested types,
 // tags and JSON's base64url bytes are handled in one place (dgtlrift/cddlc#48).
 
+/// dCBOR (`--dcbor`; dgtlrift/cddlc#506): every map's entries in the order of
+/// their encoded keys (RFC 8949 §4.2.1), a table's and other entries' too,
+/// which cbor2 writes in the dict's order. It replaces `_dumps`.
+const DCBOR_HELPERS: &str = r#"def _dcbor_item(b: bytes, i: int) -> tuple[bytes, int]:
+    """The item at b[i] with its maps' entries sorted, and where it ends."""
+    ib = b[i]
+    mt, ai, j = ib >> 5, ib & 31, i + 1
+    v: Optional[int] = ai
+    if 24 <= ai <= 27:
+        n = 1 << (ai - 24)
+        v = int.from_bytes(b[j:j + n], "big")
+        j += n
+    elif ai == 31:
+        v = None
+    if mt in (2, 3):
+        if v is None:
+            k = j
+            while b[k] != 0xFF:
+                k = _dcbor_item(b, k)[1]
+            return b[i:k + 1], k + 1
+        return b[i:j + v], j + v
+    if mt in (4, 5):
+        parts, k = [], j
+        while (b[k] != 0xFF) if v is None else (len(parts) < v * (mt - 3)):
+            p, k = _dcbor_item(b, k)
+            parts.append(p)
+        if mt == 5:
+            pairs = sorted(zip(parts[0::2], parts[1::2]), key=lambda e: e[0])
+            parts = [x for e in pairs for x in e]
+        if v is None:
+            return b[i:j] + b"".join(parts) + b"\xff", k + 1
+        return b[i:j] + b"".join(parts), k
+    if mt == 6:
+        p, k = _dcbor_item(b, j)
+        return b[i:j] + p, k
+    return b[i:j], j
+
+
+def _dumps(value: Any) -> bytes:
+    return _dcbor_item(cbor2.dumps(value, default=_default), 0)[0]"#;
+
 /// CBOR helpers. cbor2 turns some tags into its own objects (tag 1 into a
 /// `datetime`); `semantic_decoders` (cbor2 >= 6) keeps every tag the module uses
 /// as a raw `CBORTag`.
@@ -524,9 +565,24 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     } else {
         CBOR_HELPERS
     };
+    let dcbor = if opts.dcbor && !opts.is_json() {
+        DCBOR_HELPERS
+    } else {
+        ""
+    };
     for line in helpers
         .lines()
         .chain(["", "", ""])
+        .chain(dcbor.lines())
+        .chain(
+            if dcbor.is_empty() {
+                &[][..]
+            } else {
+                &["", "", ""][..]
+            }
+            .iter()
+            .copied(),
+        )
         .chain(CHECK_HELPERS.lines())
     {
         if line.is_empty() {
@@ -1970,6 +2026,11 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
         "raise DecodeError(at, \"an array ({class_name})\", _diag(raw))"
     ));
     w.dedent();
+    let count = match flat {
+        Some(n) => format!("len(raw) // {n}"),
+        None => "len(raw)".into(),
+    };
+    emit_py_count_check(w, &a.occurrence, &count, &class_name, "items");
     if let Some(n) = flat {
         w.line(&format!("if len(raw) % {n} != 0:"));
         w.indent();
@@ -2044,6 +2105,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
         "raise DecodeError(at, \"a map ({class_name})\", _diag(raw))"
     ));
     w.dedent();
+    emit_py_count_check(w, &m.occurrence, "len(raw)", &class_name, "entries");
     // JSON writes an integer key as its decimal text: read integer text back as
     // the integer (RFC 9594's `&(error-id: 0) => int`, RFC 9597's `int / text`).
     let raw_key = if opts.is_json() && cddlc_codegen::key_may_be_integer(&m.key_ty, module) {
@@ -2061,6 +2123,33 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
     emit_encode_decode(w, &class_name);
 
     w.dedent();
+}
+
+/// Raises unless `n` items or entries of an array or a map are within
+/// `occ`'s bounds (`{ + tstr => tstr }`, dgtlrift/cddlc#505).
+fn emit_py_count_check(
+    w: &mut IndentWriter,
+    occ: &Occurrence,
+    n: &str,
+    class_name: &str,
+    of: &str,
+) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    let mut conds = Vec::new();
+    if min > 0 {
+        conds.push((format!("{n} < {min}"), format!("at least {min} {of}")));
+    }
+    if let Some(max) = max {
+        conds.push((format!("{n} > {max}"), format!("at most {max} {of}")));
+    }
+    for (cond, msg) in conds {
+        w.line(&format!("if {cond}:"));
+        w.indent();
+        w.line(&format!(
+            "raise DecodeError(at, \"{msg} ({class_name})\", _diag(raw))"
+        ));
+        w.dedent();
+    }
 }
 
 // ── Alias ─────────────────────────────────────────────────────────────────────
@@ -2332,10 +2421,9 @@ fn py_to_raw(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> String {
         TypeRef::Primitive(Primitive::Null | Primitive::Undefined) => "None".into(),
         TypeRef::Primitive(Primitive::Float16) if !opts.is_json() => format!("_f16({expr})"),
         TypeRef::Primitive(Primitive::Float32) if !opts.is_json() => format!("_f32({expr})"),
-        // dCBOR writes the shortest form, as cbor2's canonical mode does.
-        TypeRef::Primitive(Primitive::Float64 | Primitive::Float)
-            if !opts.is_json() && !opts.dcbor =>
-        {
+        // At its width in dCBOR too: a float64 member takes no shorter float
+        // (dgtlrift/cddlc#506).
+        TypeRef::Primitive(Primitive::Float64 | Primitive::Float) if !opts.is_json() => {
             format!("_f64({expr})")
         }
         TypeRef::Primitive(_) => expr.to_owned(),
@@ -3123,13 +3211,16 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, module: &IrModule, opts:
     w.line(&format!("class Test{class_name}:"));
     w.indent();
 
-    w.line("def test_roundtrip_empty(self):");
-    w.indent();
-    w.line(&format!("original = {class_name}()"));
-    w.line(&format!("decoded = {class_name}.decode(original.encode())"));
-    w.line("assert decoded == original");
-    w.dedent();
-    w.blank();
+    // Not when it needs items (`[+ int]`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&a.occurrence) {
+        w.line("def test_roundtrip_empty(self):");
+        w.indent();
+        w.line(&format!("original = {class_name}()"));
+        w.line(&format!("decoded = {class_name}.decode(original.encode())"));
+        w.line("assert decoded == original");
+        w.dedent();
+        w.blank();
+    }
 
     let item = py_value(
         &a.element,
@@ -3142,7 +3233,11 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, module: &IrModule, opts:
     );
     w.line("def test_roundtrip_items(self):");
     w.indent();
-    w.line(&format!("original = {class_name}(items=[{item}, {item}])"));
+    let items = vec![item; cddlc_codegen::fill_count(&a.occurrence, 2) as usize];
+    w.line(&format!(
+        "original = {class_name}(items=[{}])",
+        items.join(", ")
+    ));
     w.line(&format!("decoded = {class_name}.decode(original.encode())"));
     w.line("assert decoded == original");
     w.dedent();
@@ -3156,13 +3251,16 @@ fn emit_map_tests(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &Co
     w.line(&format!("class Test{class_name}:"));
     w.indent();
 
-    w.line("def test_roundtrip_empty(self):");
-    w.indent();
-    w.line(&format!("original = {class_name}()"));
-    w.line(&format!("decoded = {class_name}.decode(original.encode())"));
-    w.line("assert decoded == original");
-    w.dedent();
-    w.blank();
+    // Not when it needs entries (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&m.occurrence) {
+        w.line("def test_roundtrip_empty(self):");
+        w.indent();
+        w.line(&format!("original = {class_name}()"));
+        w.line(&format!("decoded = {class_name}.decode(original.encode())"));
+        w.line("assert decoded == original");
+        w.dedent();
+        w.blank();
+    }
 
     w.line("def test_roundtrip_entries(self):");
     w.indent();
@@ -3434,7 +3532,14 @@ fn py_value(
         TypeRef::Named(n) => {
             // An alias doesn't nest: it's its type's value even past the
             // limit (RFC 8990's `IPPROTO_TCP = 6`, dgtlrift/cddlc#438).
-            if depth > MAX_FIXTURE_DEPTH && !matches!(module.get(n), Some(TypeDef::Alias(_))) {
+            // Past the limit, a few levels more of the least value: its
+            // required members, and the items it needs, which stop unless
+            // the schema has no finite value (dgtlrift/cddlc#505).
+            // An alias keeps its explicit value: an `any`'s least is `null`,
+            // which an optional member reads back as absent.
+            let explicit = explicit
+                && (depth <= MAX_FIXTURE_DEPTH || matches!(module.get(n), Some(TypeDef::Alias(_))));
+            if depth > MAX_FIXTURE_DEPTH + 8 && !matches!(module.get(n), Some(TypeDef::Alias(_))) {
                 // An array or table is empty, not None: a required one must
                 // be there (dgtlrift/cddlc#245).
                 return match module.get(n) {
@@ -3443,18 +3548,31 @@ fn py_value(
                     Some(TypeDef::Struct(s)) if !cddlc_codegen::reaches_itself(n, module) => {
                         py_struct_value(s, module, opts, explicit, depth)
                     }
+                    // One that needs items and holds itself is left out, as
+                    // an optional member is (dgtlrift/cddlc#505).
+                    Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                        "None".into()
+                    }
+                    Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) => {
+                        "None".into()
+                    }
                     Some(TypeDef::Array(_) | TypeDef::Map(_)) => format!("{}()", to_pascal_case(n)),
                     // An enum takes a variant that doesn't nest further, if it
-                    // has one (`link = next / null`; dgtlrift/cddlc#224).
+                    // has one (`link = next / null`; dgtlrift/cddlc#224), not
+                    // `null` if it can: an optional member's `null` reads back
+                    // as absent (dgtlrift/cddlc#505).
                     Some(TypeDef::Enum(e)) => e
                         .variants
                         .iter()
-                        .find(|v| !matches!(v.ty, TypeRef::Named(_)))
+                        .find(|v| {
+                            !matches!(v.ty, TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null))
+                        })
                         .or_else(|| {
                             e.variants.iter().find(|v| {
                                 matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, module))
                             })
                         })
+                        .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                         .map(|v| py_variant_value(e, v, module, opts, depth))
                         .unwrap_or_else(|| "None".into()),
                     _ => "None".into(),
@@ -3477,13 +3595,49 @@ fn py_value(
                 ),
                 // Its first variant; where a named one would stop the nesting,
                 // one that doesn't nest, if it has one (dgtlrift/cddlc#224).
+                // Not `null` if another doesn't nest (dgtlrift/cddlc#505).
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .iter()
-                    .find(|v| depth < MAX_FIXTURE_DEPTH || !matches!(v.ty, TypeRef::Named(_)))
+                    .find(|v| {
+                        depth < MAX_FIXTURE_DEPTH
+                            || !matches!(
+                                v.ty,
+                                TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null)
+                            )
+                    })
+                    .or_else(|| {
+                        e.variants.iter().find(|v| {
+                            matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, module))
+                        })
+                    })
+                    .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                     .or(e.variants.first())
                     .map(|v| py_variant_value(e, v, module, opts, depth))
                     .unwrap_or_else(|| "None".into()),
+                // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+                Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                    let item = py_value(
+                        &a.element,
+                        &Occurrence::Required,
+                        &[],
+                        module,
+                        opts,
+                        explicit,
+                        depth + 1,
+                    );
+                    let count = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    // No item where the nesting stops: left out, as an
+                    // optional member is (an `any`'s None is `null`).
+                    if item == "None" && count > 0 && matches!(a.element, TypeRef::Named(_)) {
+                        return "None".into();
+                    }
+                    format!(
+                        "{}(items=[{}])",
+                        to_pascal_case(n),
+                        vec![item; count].join(", ")
+                    )
+                }
                 Some(TypeDef::Array(_)) => format!("{}()", to_pascal_case(n)),
                 Some(TypeDef::Map(m)) => py_map_value(m, module, opts, explicit, depth),
                 None => "None".into(),
@@ -3500,8 +3654,11 @@ fn py_map_value(
     explicit: bool,
     depth: usize,
 ) -> String {
-    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245).
-    if depth >= MAX_FIXTURE_DEPTH {
+    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245), if
+    // it may be (dgtlrift/cddlc#505).
+    if depth >= MAX_FIXTURE_DEPTH && cddlc_codegen::may_be_empty(&m.occurrence)
+        || depth > MAX_FIXTURE_DEPTH + 8
+    {
         return format!("{}()", to_pascal_case(&m.name));
     }
     let key = py_value(

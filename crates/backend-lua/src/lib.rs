@@ -308,6 +308,9 @@ fn emit_module(cx: &Cx) -> String {
     } else {
         runtime::CBOR
     });
+    if cx.opts.dcbor && !cx.json() {
+        s.push_str("\nR.dcbor = true\n");
+    }
     s.push_str(&regexps(cx.module));
     let mut w = IndentWriter::new(2);
     w.blank();
@@ -408,9 +411,24 @@ fn to_raw(ty: &TypeRef, x: &str) -> String {
             "(function(x) if x == M.null then return R.null() end return {} end)({x})",
             to_raw(or_null(cs).unwrap(), "x")
         ),
+        // A Lua string is text or bytes: with `bstr` and no `tstr`, bytes
+        // (`bstr / int / nil`, RFC 9053's `nonce`; dgtlrift/cddlc#505).
+        TypeRef::Choice(cs) if bytes_only(cs) => {
+            format!("R.from_lua_as({x}, {}, true)", uint_only(cs))
+        }
         TypeRef::Choice(cs) if uint_only(cs) => format!("R.from_lua_u({x})"),
         TypeRef::Choice(_) => format!("R.from_lua({x})"),
     }
+}
+
+/// A choice of primitives with `bstr` and no `tstr` (or `any`): a Lua string
+/// there is a byte string.
+fn bytes_only(cs: &[TypeRef]) -> bool {
+    cs.iter().all(
+        |t| matches!(t, TypeRef::Primitive(p) if !matches!(p, Primitive::Tstr | Primitive::Any)),
+    ) && cs
+        .iter()
+        .any(|t| matches!(t, TypeRef::Primitive(Primitive::Bstr)))
 }
 
 /// A choice of primitives whose only integer is `uint` (`bool / uint`): a
@@ -478,8 +496,58 @@ fn from_raw(ty: &TypeRef, item: &str, at: &str) -> String {
                 .collect();
             format!("R.first_of({item}, {{ {} }})", alts.join(", "))
         }
-        TypeRef::Choice(_) => format!("R.to_lua({item})"),
+        // A choice of primitives: the item's own value, if it is one of
+        // their kinds (dgtlrift/cddlc#505).
+        TypeRef::Choice(cs) => match choice_kinds(cs) {
+            Some(kinds) => {
+                let set: Vec<String> = kinds.iter().map(|k| format!("{k} = true")).collect();
+                format!(
+                    "R.to_lua(R.of_kind({item}, {{ {} }}, {}, {at_lit}))",
+                    set.join(", "),
+                    lua_str(&cddlc_codegen::cddl_type_text(ty))
+                )
+            }
+            None => format!("R.to_lua({item})"),
+        },
     }
+}
+
+/// The item kinds a choice of primitives takes, or `None` when it takes
+/// anything (`any`) or has another type.
+fn choice_kinds(cs: &[TypeRef]) -> Option<std::collections::BTreeSet<&'static str>> {
+    let mut kinds = std::collections::BTreeSet::new();
+    for c in cs {
+        match c {
+            TypeRef::Primitive(p) => match p {
+                Primitive::Any => return None,
+                Primitive::Uint => {
+                    kinds.insert("uint");
+                }
+                Primitive::Int => {
+                    kinds.insert("uint");
+                    kinds.insert("nint");
+                }
+                Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float => {
+                    kinds.insert("float");
+                }
+                Primitive::Bool => {
+                    kinds.insert("bool");
+                }
+                Primitive::Tstr => {
+                    kinds.insert("text");
+                }
+                Primitive::Bstr => {
+                    kinds.insert("bytes");
+                }
+                Primitive::Null | Primitive::Undefined => {
+                    kinds.insert("null");
+                }
+            },
+            TypeRef::Choice(inner) => kinds.extend(choice_kinds(inner)?),
+            _ => return None,
+        }
+    }
+    Some(kinds)
 }
 
 /// A statement checking the Lua value `x` has `ty`'s Lua type (and, for a named
@@ -1033,6 +1101,8 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         let key = match &f.key {
             cddlc_ir::FieldKey::Text(t) => lua_str(t),
             _ if cx.json() => lua_str(&cddlc_codegen::field_key_json(&f.key)),
+            // Above 2^63, its 64-bit pattern as a uint (dgtlrift/cddlc#500).
+            cddlc_ir::FieldKey::Uint(n) => format!("R.uint({})", lua_int(*n as i128)),
             other => format!("R.int({})", cddlc_codegen::field_key_json(other)),
         };
         match &f.occurrence {
@@ -2005,7 +2075,7 @@ fn emit_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
         if let Some(v) = int {
             w.line(&format!("return {}", ctor(v, Some("item.v"))));
         } else if let Some(v) = float {
-            w.line(&format!("return {}", ctor(v, Some("item.v + 0.0"))));
+            w.line(&format!("return {}", ctor(v, Some("R.tofloat(item.v)"))));
         }
         w.dedent();
         w.line("end");
@@ -2145,6 +2215,9 @@ fn emit_array(w: &mut IndentWriter, cx: &Cx, a: &ArrayDef) {
             from_raw(&a.element, "x", &format!("{t} item"))
         ));
     }
+    if let Some(check) = lua_count_check(&a.occurrence, "#v", &t, "items", "raw") {
+        w.line(&check);
+    }
     w.line("return v");
     w.dedent();
     w.line("end");
@@ -2244,7 +2317,11 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     // decimal text in JSON (RFC 8727).
     let int_key =
         cddlc_codegen::key_is_integer(&m.key_ty, cx.module) || matches!(scalar, Some((true, _)));
+    // A uint key above 2^63 is held as its 64-bit pattern (dgtlrift/cddlc#500).
+    let uint_key = key_is_uint(&m.key_ty, cx.module);
     let key = match (int_key, scalar) {
+        (true, _) if uint_key && cx.json() => "R.uint_text(k)".to_string(),
+        (true, _) if uint_key => "R.uint(k)".to_string(),
         (true, Some((_, true))) if cx.json() => {
             "(math.type(k) == \"integer\" and string.format(\"%d\", k) or k)".to_string()
         }
@@ -2280,13 +2357,12 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     w.line(&format!(
         "for k, x in pairs(R.as_map({raw}, {})) do v[{}] = {} end",
         lua_str(&t),
-        if int_key {
-            "(k:match(\"^-?%d+$\") and math.tointeger(tonumber(k))) or k"
-        } else {
-            "k"
-        },
+        if int_key { "R.int_key(k)" } else { "k" },
         from_raw(&m.val_ty, "x", &format!("{t} value"))
     ));
+    if let Some(check) = lua_count_check(&m.occurrence, "R.size(v)", &t, "entries", "raw") {
+        w.line(&check);
+    }
     // Its keys checked too, so a choice of one-entry maps takes the right
     // one (RFC 8727).
     w.line(&format!("M.{t}.validate(v)"));
@@ -2294,6 +2370,38 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     w.dedent();
     w.line("end");
     emit_encode_decode(w, cx, &t);
+}
+
+/// A call failing unless `n` items or entries of an array or a map are
+/// within `occ`'s bounds (`{ + tstr => tstr }`, dgtlrift/cddlc#505).
+fn lua_count_check(occ: &Occurrence, n: &str, t: &str, of: &str, item: &str) -> Option<String> {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    if min == 0 && max.is_none() {
+        return None;
+    }
+    let max = max.map_or("nil".to_string(), |m| m.to_string());
+    Some(format!(
+        "R.count({item}, {n}, {min}, {max}, {}, {})",
+        lua_str(t),
+        lua_str(of)
+    ))
+}
+
+/// Whether a map's keys are all `uint`, through aliases and tags.
+fn key_is_uint(ty: &TypeRef, module: &IrModule) -> bool {
+    fn go(ty: &TypeRef, module: &IrModule, depth: usize) -> bool {
+        match ty {
+            TypeRef::Primitive(p) => matches!(p, Primitive::Uint),
+            TypeRef::Named(n) if depth < 32 => match module.get(n) {
+                Some(TypeDef::Alias(a)) => go(&a.ty, module, depth + 1),
+                _ => false,
+            },
+            TypeRef::Tagged(_, inner) => go(inner, module, depth),
+            TypeRef::Choice(cs) => !cs.is_empty() && cs.iter().all(|c| go(c, module, depth)),
+            _ => false,
+        }
+    }
+    go(ty, module, 0)
 }
 
 // ── Alias ─────────────────────────────────────────────────────────────────────
@@ -2531,36 +2639,47 @@ fn alias_specs(cx: &Cx, a: &AliasDef) -> Vec<(String, Vec<String>)> {
 fn array_specs(cx: &Cx, a: &ArrayDef) -> Vec<(String, Vec<String>)> {
     let t = lua_type_name(&a.name);
     let item = lua_value(cx, &a.element, &Occurrence::Required, &[], true, 1);
-    vec![
-        (
+    let items = vec![item; cddlc_codegen::fill_count(&a.occurrence, 2) as usize];
+    let mut out = Vec::new();
+    // Not when it needs items (`[+ int]`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&a.occurrence) {
+        out.push((
             "roundtrips an empty array".into(),
             roundtrip(&t, &format!("M.{t}.new({{}})")),
-        ),
-        (
-            "roundtrips items".into(),
-            roundtrip(&t, &format!("M.{t}.new({{ {item}, {item} }})")),
-        ),
-    ]
+        ));
+    }
+    out.push((
+        "roundtrips items".into(),
+        roundtrip(&t, &format!("M.{t}.new({{ {} }})", items.join(", "))),
+    ));
+    out
 }
 
 fn table_specs(cx: &Cx, m: &MapDef) -> Vec<(String, Vec<String>)> {
     let t = lua_type_name(&m.name);
-    vec![
-        (
+    let mut out = Vec::new();
+    // Not when it needs entries (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&m.occurrence) {
+        out.push((
             "roundtrips an empty table".into(),
             roundtrip(&t, &format!("M.{t}.new({{}})")),
-        ),
-        (
-            "roundtrips entries".into(),
-            roundtrip(&t, &lua_table_value(cx, m, true, 1)),
-        ),
-    ]
+        ));
+    }
+    out.push((
+        "roundtrips entries".into(),
+        roundtrip(&t, &lua_table_value(cx, m, true, 1)),
+    ));
+    out
 }
 
 /// A table with one entry.
 fn lua_table_value(cx: &Cx, m: &MapDef, explicit: bool, depth: usize) -> String {
-    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245).
-    if depth >= MAX_FIXTURE_DEPTH {
+    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245), if
+    // it may be (dgtlrift/cddlc#505).
+    if depth >= MAX_FIXTURE_DEPTH
+        && (cddlc_codegen::may_be_empty(&m.occurrence)
+            || cddlc_codegen::reaches_itself(&m.name, cx.module))
+    {
         return format!("M.{}.new({{}})", lua_type_name(&m.name));
     }
     let key = match scalar_choice_key(&m.key_ty, cx.module) {
@@ -2717,6 +2836,15 @@ fn lua_variant_value(cx: &Cx, e: &EnumDef, v: &EnumVariant, depth: usize) -> Str
 
 /// A valid test value: the literal a type is pinned to, a value inside its
 /// constraints, or a default/explicit value.
+/// Whether an array or a table may be empty (`*`, not `+`).
+fn container_may_be_empty(d: &TypeDef) -> bool {
+    match d {
+        TypeDef::Array(a) => cddlc_codegen::may_be_empty(&a.occurrence),
+        TypeDef::Map(m) => cddlc_codegen::may_be_empty(&m.occurrence),
+        _ => true,
+    }
+}
+
 fn lua_value(
     cx: &Cx,
     ty: &TypeRef,
@@ -2853,20 +2981,35 @@ fn lua_value(
             match cx.module.get(n) {
                 // Where the nesting stops, an array or table is empty, not
                 // nil: a required one must be there (dgtlrift/cddlc#245).
-                Some(TypeDef::Array(_) | TypeDef::Map(_)) if depth > MAX_FIXTURE_DEPTH => {
+                // One that can't be empty is built in full, or left out (an
+                // optional member's) if it holds itself (dgtlrift/cddlc#505).
+                Some(d @ (TypeDef::Array(_) | TypeDef::Map(_)))
+                    if depth > MAX_FIXTURE_DEPTH && container_may_be_empty(d) =>
+                {
                     format!("M.{t}.new({{}})")
+                }
+                Some(TypeDef::Array(_) | TypeDef::Map(_))
+                    if depth > MAX_FIXTURE_DEPTH
+                        && cddlc_codegen::reaches_itself(n, cx.module) =>
+                {
+                    "nil".into()
                 }
                 // An enum takes a variant that doesn't nest, if it has one
                 // (`link = next / null`; dgtlrift/cddlc#224).
+                // Not `null` if another doesn't nest: an optional member's
+                // `null` reads back as absent (dgtlrift/cddlc#505).
                 Some(TypeDef::Enum(e)) if depth >= MAX_FIXTURE_DEPTH => e
                     .variants
                     .iter()
-                    .find(|v| !matches!(v.ty, TypeRef::Named(_)))
+                    .find(|v| {
+                        !matches!(v.ty, TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null))
+                    })
                     .or_else(|| {
                         e.variants.iter().find(|v| {
                             matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, cx.module))
                         })
                     })
+                    .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                     .map(|v| lua_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "nil".into()),
                 // An alias doesn't nest by itself, and a struct goes a few
@@ -2887,13 +3030,30 @@ fn lua_value(
                     explicit,
                     depth + 1,
                 ),
-                _ if depth > MAX_FIXTURE_DEPTH => "nil".into(),
+                // Not an array or a table that needs items (dgtlrift/cddlc#505).
+                Some(d)
+                    if depth > MAX_FIXTURE_DEPTH
+                        && !matches!(d, TypeDef::Array(_) | TypeDef::Map(_)) =>
+                {
+                    "nil".into()
+                }
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .first()
                     .map(|v| lua_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "nil".into()),
-                Some(TypeDef::Array(_)) => format!("M.{t}.new({{}})"),
+                // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+                Some(TypeDef::Array(a)) => {
+                    let item =
+                        lua_value(cx, &a.element, &Occurrence::Required, &[], explicit, depth + 1);
+                    let count = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    // No item where the nesting stops: left out, as an
+                    // optional member is.
+                    if item == "nil" && count > 0 {
+                        return "nil".into();
+                    }
+                    format!("M.{t}.new({{ {} }})", vec![item; count].join(", "))
+                }
                 Some(TypeDef::Map(m)) => lua_table_value(cx, m, explicit, depth),
                 None => "nil".into(),
             }

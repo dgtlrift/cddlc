@@ -110,40 +110,40 @@ jobs:
       matrix:
         include:
         - lang: rust
-          tests: test_build_rust test_build_rust_no_std test_build_rust_json
+          tests: test_build_rust test_build_rust_no_std test_build_rust_json test_build_rust_dcbor
           corpus: corpus_rust
         - lang: c
-          tests: test_build_c test_build_c_json
+          tests: test_build_c test_build_c_json test_build_c_dcbor
           corpus: corpus_c
         - lang: cpp
-          tests: test_build_cpp test_build_cpp_json
+          tests: test_build_cpp test_build_cpp_json test_build_cpp_dcbor
           corpus: corpus_cpp
         - lang: csharp
-          tests: test_build_csharp test_build_csharp_json
+          tests: test_build_csharp test_build_csharp_json test_build_csharp_dcbor
           corpus: corpus_csharp
         - lang: nodejs
-          tests: test_build_nodejs test_build_zod
+          tests: test_build_nodejs test_build_zod test_build_nodejs_dcbor
           corpus: corpus_nodejs corpus_zod
         - lang: python
-          tests: test_build_python test_build_python_json
+          tests: test_build_python test_build_python_json test_build_python_dcbor
           corpus: corpus_python
         - lang: go
-          tests: test_build_go test_build_go_json
+          tests: test_build_go test_build_go_json test_build_go_dcbor
           corpus: corpus_go
         - lang: java
-          tests: test_build_java test_build_java_json test_build_java_ee test_build_java_ee_json
+          tests: test_build_java test_build_java_json test_build_java_ee test_build_java_ee_json test_build_java_dcbor
           corpus: corpus_java
         - lang: lua
-          tests: test_build_lua test_build_lua_json
+          tests: test_build_lua test_build_lua_json test_build_lua_dcbor
           corpus: corpus_lua
         - lang: dart
-          tests: test_build_dart test_build_dart_json
+          tests: test_build_dart test_build_dart_json test_build_dart_dcbor
           corpus: corpus_dart
         - lang: php
-          tests: test_build_php test_build_php_json
+          tests: test_build_php test_build_php_json test_build_php_dcbor
           corpus: corpus_php
         - lang: swift
-          tests: test_build_swift test_build_swift_json
+          tests: test_build_swift test_build_swift_json test_build_swift_dcbor
           corpus: corpus_swift
 
     env:

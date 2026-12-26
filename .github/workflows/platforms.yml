@@ -50,19 +50,19 @@ jobs:
         os: [ macos-latest, windows-latest ]
         lang: [ rust, c, cpp, csharp, nodejs, python, go, java, dart ]
         include:
-        - { lang: rust, tests: test_build_rust test_build_rust_no_std test_build_rust_json }
-        - { lang: c, tests: test_build_c test_build_c_json }
-        - { lang: cpp, tests: test_build_cpp test_build_cpp_json }
-        - { lang: csharp, tests: test_build_csharp test_build_csharp_json }
-        - { lang: nodejs, tests: test_build_nodejs test_build_zod }
-        - { lang: python, tests: test_build_python test_build_python_json }
-        - { lang: go, tests: test_build_go test_build_go_json }
-        - { lang: java, tests: test_build_java test_build_java_json test_build_java_ee test_build_java_ee_json }
-        - { lang: dart, tests: test_build_dart test_build_dart_json }
+        - { lang: rust, tests: test_build_rust test_build_rust_no_std test_build_rust_json test_build_rust_dcbor }
+        - { lang: c, tests: test_build_c test_build_c_json test_build_c_dcbor }
+        - { lang: cpp, tests: test_build_cpp test_build_cpp_json test_build_cpp_dcbor }
+        - { lang: csharp, tests: test_build_csharp test_build_csharp_json test_build_csharp_dcbor }
+        - { lang: nodejs, tests: test_build_nodejs test_build_zod test_build_nodejs_dcbor }
+        - { lang: python, tests: test_build_python test_build_python_json test_build_python_dcbor }
+        - { lang: go, tests: test_build_go test_build_go_json test_build_go_dcbor }
+        - { lang: java, tests: test_build_java test_build_java_json test_build_java_ee test_build_java_ee_json test_build_java_dcbor }
+        - { lang: dart, tests: test_build_dart test_build_dart_json test_build_dart_dcbor }
         # Swift and Lua on macOS only: Swift on Windows and busted there are
         # left out (#215).
-        - { os: macos-latest, lang: swift, tests: test_build_swift test_build_swift_json }
-        - { os: macos-latest, lang: lua, tests: test_build_lua test_build_lua_json }
+        - { os: macos-latest, lang: swift, tests: test_build_swift test_build_swift_json test_build_swift_dcbor }
+        - { os: macos-latest, lang: lua, tests: test_build_lua test_build_lua_json test_build_lua_dcbor }
     env:
       # The toolchain is installed below, so a missing one is a failure.
       CDDLC_REQUIRE_TOOLS: '1'

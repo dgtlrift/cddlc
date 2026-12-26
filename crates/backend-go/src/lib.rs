@@ -635,6 +635,46 @@ func isNull(r []byte) bool { return kindOf(r) == kindNull }"#;
 
 /// CBOR (fxamacker/cbor): maps and arrays are written by hand so members keep
 /// schema order; tags are kept raw.
+/// `encodeMap` in [`CBOR_HELPERS`]: the entries in the members' order.
+const CBOR_ENCODE_MAP: &str = r#"func encodeMap(keys []mapKey, vals [][]byte) ([]byte, error) {
+	out := head(5, uint64(len(keys)))
+	for i, k := range keys {
+		kb, err := marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, kb...)
+		out = append(out, vals[i]...)
+	}
+	return out, nil
+}"#;
+
+/// `encodeMap` with `--dcbor`: the entries in the order of their encoded keys.
+const CBOR_ENCODE_MAP_DCBOR: &str = r#"func encodeMap(keys []mapKey, vals [][]byte) ([]byte, error) {
+	kbs := make([][]byte, len(keys))
+	for i, k := range keys {
+		kb, err := marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		kbs[i] = kb
+	}
+	// dCBOR: in the order of the encoded keys (RFC 8949 §4.2.1).
+	order := make([]int, len(keys))
+	for i := range order {
+		order[i] = i
+		for j := i; j > 0 && string(kbs[order[j]]) < string(kbs[order[j-1]]); j-- {
+			order[j], order[j-1] = order[j-1], order[j]
+		}
+	}
+	out := head(5, uint64(len(keys)))
+	for _, i := range order {
+		out = append(out, kbs[i]...)
+		out = append(out, vals[i]...)
+	}
+	return out, nil
+}"#;
+
 const CBOR_HELPERS: &str = r#"type raw = cbor.RawMessage
 
 // mapKey is a map member's key: text, or an integer key as uint64 / int64
@@ -955,7 +995,14 @@ func located(d []byte, err error) error {
 }
 
 var encMode = func() cbor.EncMode {
-	m, err := cbor.EncOptions{NilContainers: cbor.NilContainerAsEmpty}.EncMode()
+	// A float32 or float64 member keeps its width for infinity and NaN too:
+	// the defaults write them as float16, which the schema's #7.26 or #7.27
+	// doesn't match (dgtlrift/cddlc#504).
+	m, err := cbor.EncOptions{
+		NilContainers: cbor.NilContainerAsEmpty,
+		InfConvert:    cbor.InfConvertNone,
+		NaNConvert:    cbor.NaNConvertNone,
+	}.EncMode()
 	if err != nil {
 		panic(err)
 	}
@@ -1416,9 +1463,16 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
     w.line("// ── Format helpers ──────────────────────────────────────────────────────────");
     w.blank();
     let helpers = if opts.is_json() {
-        JSON_HELPERS
+        JSON_HELPERS.to_owned()
+    } else if opts.dcbor {
+        // dCBOR: a map's entries in the order of their encoded keys, other
+        // entries' among the named members' too (dgtlrift/cddlc#506).
+        let plain = CBOR_HELPERS.find(CBOR_ENCODE_MAP).expect("encodeMap");
+        let mut h = CBOR_HELPERS.to_owned();
+        h.replace_range(plain..plain + CBOR_ENCODE_MAP.len(), CBOR_ENCODE_MAP_DCBOR);
+        h
     } else {
-        CBOR_HELPERS
+        CBOR_HELPERS.to_owned()
     };
     for line in helpers.lines().chain([""]).chain(COMMON_HELPERS.lines()) {
         if line.is_empty() {
@@ -2889,20 +2943,34 @@ fn emit_go_repeat_check(
     n: &str,
     ret: &str,
 ) {
-    let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
     let _ = name;
-    let what = go_str(&f.name);
+    emit_go_count_check(w, &f.occurrence, n, &f.name, "items of", ret);
+}
+
+/// Returns an error unless `n` items or entries are within `occ`'s bounds: a
+/// repeated member's, or an array's or a map's (`{ + tstr => tstr }`,
+/// dgtlrift/cddlc#505).
+fn emit_go_count_check(
+    w: &mut IndentWriter,
+    occ: &Occurrence,
+    n: &str,
+    name: &str,
+    of: &str,
+    ret: &str,
+) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    let what = go_str(name);
     if min > 0 {
         w.line(&format!("if {n} < {min} {{"));
         w.line(&format!(
-            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at least {min} items of \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
+            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at least {min} {of} \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
         ));
         w.line("}");
     }
     if let Some(max) = max {
         w.line(&format!("if {n} > {max} {{"));
         w.line(&format!(
-            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at most {max} items of \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
+            "    return {ret}&DecodeError{{Path: \"$\", Expected: \"at most {max} {of} \" + {what}, Found: fmt.Sprintf(\"%d\", {n}), Constraint: true}}"
         ));
         w.line("}");
     }
@@ -3731,6 +3799,7 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
     w.line("out = append(out, x)");
     w.dedent();
     w.line("}");
+    emit_go_count_check(w, &a.occurrence, "len(out)", &a.name, "items of", "");
     w.line("*v = out");
     w.line("return nil");
     w.dedent();
@@ -3800,6 +3869,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
     w.line("out[k] = x");
     w.dedent();
     w.line("}");
+    emit_go_count_check(w, &m.occurrence, "len(out)", &m.name, "entries of", "");
     w.line("*v = out");
     w.line("return nil");
     w.dedent();
@@ -4471,29 +4541,37 @@ fn emit_alias_tests(w: &mut IndentWriter, a: &AliasDef, module: &IrModule) {
 
 fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, module: &IrModule) {
     let name = go_type_name(&a.name);
-    test_fn(
-        w,
-        &format!("Test{name}RoundtripEmpty"),
-        &[format!("roundtrip(t, {name}{{}}, Decode{name})")],
-    );
+    // Not when it needs items (`[+ int]`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&a.occurrence) {
+        test_fn(
+            w,
+            &format!("Test{name}RoundtripEmpty"),
+            &[format!("roundtrip(t, {name}{{}}, Decode{name})")],
+        );
+    }
     let item = go_value(&a.element, &Occurrence::Required, &[], module, true, 1);
+    let items = vec![item; cddlc_codegen::fill_count(&a.occurrence, 2) as usize];
     test_fn(
         w,
         &format!("Test{name}RoundtripItems"),
         &[format!(
-            "{}(t, {name}{{{item}, {item}}}, Decode{name})",
-            roundtrip_check(&a.name, module)
+            "{}(t, {name}{{{}}}, Decode{name})",
+            roundtrip_check(&a.name, module),
+            items.join(", ")
         )],
     );
 }
 
 fn emit_map_tests(w: &mut IndentWriter, m: &MapDef, module: &IrModule) {
     let name = go_type_name(&m.name);
-    test_fn(
-        w,
-        &format!("Test{name}RoundtripEmpty"),
-        &[format!("roundtrip(t, {name}{{}}, Decode{name})")],
-    );
+    // Not when it needs entries (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&m.occurrence) {
+        test_fn(
+            w,
+            &format!("Test{name}RoundtripEmpty"),
+            &[format!("roundtrip(t, {name}{{}}, Decode{name})")],
+        );
+    }
     test_fn(
         w,
         &format!("Test{name}RoundtripEntries"),
@@ -4605,7 +4683,14 @@ fn go_minimal(
     seen: &mut Vec<String>,
 ) -> Option<String> {
     if is_repeated(occ) {
-        return Some(format!("{}{{}}", go_field_type(ty, occ)));
+        // The items it needs (dgtlrift/cddlc#505).
+        let min = cddlc_codegen::repeat_bounds(occ).0 as usize;
+        let item = go_minimal_item(ty, module, seen);
+        return Some(format!(
+            "{}{{{}}}",
+            go_field_type(ty, occ),
+            vec![item; min].join(", ")
+        ));
     }
     if matches!(occ, Occurrence::Optional) {
         return None;
@@ -4618,6 +4703,17 @@ fn go_minimal(
         TypeRef::Named(n) => {
             let tn = go_type_name(n);
             match module.get(n) {
+                // The items or the entry it needs (`[+ int]`; dgtlrift/cddlc#505).
+                Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                    let min = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    let item = go_minimal_item(&a.element, module, seen);
+                    Some(format!("{tn}{{{}}}", vec![item; min].join(", ")))
+                }
+                Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) => {
+                    let key = go_minimal_item(&m.key_ty, module, seen);
+                    let val = go_minimal_item(&m.val_ty, module, seen);
+                    Some(format!("{tn}{{{key}: {val}}}"))
+                }
                 Some(TypeDef::Array(_) | TypeDef::Map(_)) => Some(format!("{tn}{{}}")),
                 // A variant that doesn't nest (dgtlrift/cddlc#224).
                 Some(TypeDef::Enum(e)) => e
@@ -4637,8 +4733,15 @@ fn go_minimal(
                             // `.regexp` holds a value it allows, which
                             // doesn't nest (webdriver-bidi's `type: "node"`,
                             // dgtlrift/cddlc#443).
-                            let constrained = matches!(f.ty, TypeRef::Primitive(_))
+                            // So does one of an alias of a primitive with
+                            // one (RFC 8727's `IDtype`; dgtlrift/cddlc#505).
+                            let alias_constrained = matches!(&f.ty, TypeRef::Named(n)
+                                if matches!(module.get(n), Some(TypeDef::Alias(a))
+                                    if matches!(a.ty, TypeRef::Primitive(_))
+                                        && !a.constraints.is_empty()));
+                            let constrained = (matches!(f.ty, TypeRef::Primitive(_))
                                 && !f.constraints.is_empty()
+                                || alias_constrained)
                                 && matches!(f.occurrence, Occurrence::Required);
                             let v = if constrained {
                                 go_value(
@@ -4667,6 +4770,32 @@ fn go_minimal(
                 _ => None,
             }
         }
+    }
+}
+
+/// One item of a [`go_minimal`] slice or map: its least value, or the zero
+/// value of a type that doesn't nest.
+fn go_minimal_item(ty: &TypeRef, module: &IrModule, seen: &mut Vec<String>) -> String {
+    if let Some(v) = go_minimal(ty, &Occurrence::Required, module, seen) {
+        return v;
+    }
+    match ty {
+        TypeRef::Named(n)
+            if matches!(
+                module.get(n),
+                Some(TypeDef::Struct(_) | TypeDef::Enum(_) | TypeDef::Array(_) | TypeDef::Map(_))
+            ) =>
+        {
+            format!("{}{{}}", go_type_name(n))
+        }
+        _ => go_value(
+            ty,
+            &Occurrence::Required,
+            &[],
+            module,
+            false,
+            MAX_FIXTURE_DEPTH,
+        ),
     }
 }
 
@@ -5043,13 +5172,45 @@ fn go_value(
                 // Its first variant; where a named one would stop the
                 // nesting, one that doesn't nest, if it has one
                 // (`link = next / null`; dgtlrift/cddlc#224).
+                // Not `null` if another doesn't nest: an optional member's
+                // `null` reads back as absent (dgtlrift/cddlc#505).
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .iter()
-                    .find(|v| depth + 1 < MAX_FIXTURE_DEPTH || !matches!(v.ty, TypeRef::Named(_)))
+                    .find(|v| {
+                        depth + 1 < MAX_FIXTURE_DEPTH
+                            || !matches!(
+                                v.ty,
+                                TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null)
+                            )
+                    })
+                    .or_else(|| {
+                        e.variants.iter().find(|v| {
+                            matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, module))
+                        })
+                    })
+                    .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                     .or(e.variants.first())
                     .map(|v| go_variant_value(e, v, module, depth))
                     .unwrap_or_else(|| format!("{tn}{{}}")),
+                // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+                Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                    // An item of a choice of named types is an `any`, which
+                    // decodes to a Go map, in no fixed order: its least value
+                    // (RFC 8727's `iodef-Impact`).
+                    let any_item = matches!(&a.element, TypeRef::Choice(cs)
+                        if cs.iter().any(|c| matches!(c, TypeRef::Named(_))));
+                    let item = go_value(
+                        &a.element,
+                        &Occurrence::Required,
+                        &[],
+                        module,
+                        explicit && !any_item,
+                        depth + 1,
+                    );
+                    let n = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    format!("{tn}{{{}}}", vec![item; n].join(", "))
+                }
                 Some(TypeDef::Array(_)) => format!("{tn}{{}}"),
                 Some(TypeDef::Map(m)) => go_map_value(m, module, explicit, depth),
                 None => format!("{tn}{{}}"),

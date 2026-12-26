@@ -3,6 +3,9 @@
 // nothing after it.
 
 extension Cddl {
+    /// Bytes are base64url text, and a float may be written as an integer.
+    static let isJSON = true
+
     static let b64 = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
 
     /// Bytes are base64url text in JSON.

@@ -44,6 +44,26 @@ R.fail = fail
 --- A member's constraint broken by the item read last.
 function R.violated(at, desc) fail(at, desc, last, desc, true) end
 
+--- Fails unless `n` items or entries of `item` (an array or a map) are from
+--- `min` to `max` (nil: any), as `+` and `n*m` say (dgtlrift/cddlc#505).
+function R.count(item, n, min, max, at, of)
+  if n < min then
+    local want = "at least " .. min .. " " .. of
+    fail(at, want .. ", got " .. n, item, want)
+  end
+  if max and n > max then
+    local want = "at most " .. max .. " " .. of
+    fail(at, want .. ", got " .. n, item, want)
+  end
+end
+
+--- How many entries a table has.
+function R.size(t)
+  local n = 0
+  for _ in pairs(t) do n = n + 1 end
+  return n
+end
+
 --- Which items of a record each member takes, when the array's length doesn't
 --- say (dgtlrift/cddlc#134): in order, greedily, with backtracking, as CDDL
 --- matches a group. `bounds`: each member's { fewest, most } (most nil: no
@@ -95,10 +115,17 @@ function R.unknown(m, k, at) fail(at, "unknown member " .. k, m[k], "no other me
 
 function R.uint(n) return { k = "uint", v = n } end
 function R.int(n) if n < 0 then return { k = "nint", v = n } end return { k = "uint", v = n } end
-function R.f32(x) return { k = "float", v = x + 0.0, w = 32 } end
+-- A number as a float: an integer converted, a float kept (`x + 0.0` would
+-- make -0.0 into 0.0).
+function R.tofloat(x)
+  if math.type(x) == "integer" then return x + 0.0 end
+  return x
+end
+
+function R.f32(x) return { k = "float", v = R.tofloat(x), w = 32 } end
 -- A float16 (JSON: a number); CBOR's codec writes it at 16 bits.
-function R.f16(x) return { k = "float", v = x + 0.0, w = 32 } end
-function R.f64(x) return { k = "float", v = x + 0.0, w = 64 } end
+function R.f16(x) return { k = "float", v = R.tofloat(x), w = 32 } end
+function R.f64(x) return { k = "float", v = R.tofloat(x), w = 64 } end
 function R.bool(b) return { k = "bool", v = b } end
 function R.null() return { k = "null" } end
 function R.text(s) return { k = "text", v = s } end
@@ -116,6 +143,18 @@ function R.kind_name(item) return KINDS[item.k] or "an unknown value" end
 
 local function mismatch(at, want, item) fail(at, "expected " .. want .. ", got " .. R.kind_name(item), item, want) end
 R.mismatch = mismatch
+
+--- `item`, if its kind is one of `kinds` (a set): a choice of primitives
+--- (`int / float`) takes only their kinds (dgtlrift/cddlc#505).
+function R.of_kind(item, kinds, want, at)
+  last = item
+  local k = item.k
+  if kinds[k] then return item end
+  if R.is_json and ((kinds.bytes and k == "text") or (kinds.float and (k == "uint" or k == "nint"))) then
+    return item
+  end
+  mismatch(at, want, item)
+end
 
 -- ── Items to Lua values, each kind checked ─────────────────────────────────────
 
@@ -210,7 +249,9 @@ function R.as_map(item, at)
     -- Keys are read as text: an integer key as its decimal text (dgtlrift/cddlc#176).
     local kv
     if key.k == "text" then kv = key.v
-    elseif key.k == "uint" or key.k == "nint" then kv = string.format("%d", key.v)
+    -- A uint above 2^63 is its unsigned decimal, not its 64-bit pattern's.
+    elseif key.k == "uint" then kv = R.uint_text(key.v)
+    elseif key.k == "nint" then kv = string.format("%d", key.v)
     else fail(at, "map keys must be text or integers", key, "text or an integer") end
     if m[kv] ~= nil then fail(at, "duplicate key \"" .. kv .. "\"", item, "no duplicate keys") end
     m[kv] = p[2]
@@ -294,6 +335,14 @@ function R.from_lua_u(x)
   return R.from_lua(x)
 end
 
+--- As from_lua, an integer as a uint when `uint`, a string as bytes when
+--- `bytes`: a choice with `bstr` and no `tstr` (dgtlrift/cddlc#505).
+function R.from_lua_as(x, uint, bytes)
+  if uint and math.type(x) == "integer" then return R.uint(x) end
+  if bytes and type(x) == "string" then return R.bytes(x) end
+  return R.from_lua(x)
+end
+
 --- The first of `alts` (functions from an item to a value) that reads `item`:
 --- a choice of named types. Raises the last one's error if none does.
 function R.first_of(item, alts)
@@ -323,6 +372,20 @@ local function uint_text(n)
   if n >= 0 then return string.format("%d", n) end
   local q = (n >> 1) // 5 -- n / 10, unsigned
   return string.format("%d", q) .. string.format("%d", n - q * 10)
+end
+R.uint_text = uint_text
+
+--- A map key's text as the integer it is, or the text: a uint above 2^63 as
+--- its 64-bit pattern (dgtlrift/cddlc#500).
+function R.int_key(k)
+  if not k:match("^-?%d+$") then return k end
+  local n = math.tointeger(tonumber(k))
+  if n and string.format("%d", n) == k then return n end
+  if k:sub(1, 1) == "-" or #k > 20 then return k end
+  local v = 0
+  for i = 1, #k do v = v * 10 + (k:byte(i) - 48) end -- wraps, mod 2^64
+  if uint_text(v) == k then return v end
+  return k
 end
 
 local JSON_ESC = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t", ["\b"] = "\\b", ["\f"] = "\\f" }
@@ -449,6 +512,7 @@ end
 pub const CBOR: &str = r#"
 -- ── CBOR codec ────────────────────────────────────────────────────────────────
 
+R.is_json = false
 local spack, sunpack, schar = string.pack, string.unpack, string.char
 
 function R.tag(n, item) return { k = "tag", n = n, v = item } end
@@ -472,6 +536,15 @@ local function head(major, n)
   if math.ult(n, 0x10000) then return schar(m | 25) .. spack(">I2", n) end
   if math.ult(n, 0x100000000) then return schar(m | 26) .. spack(">I4", n) end
   return schar(m | 27) .. spack(">i8", n) -- the 64-bit pattern
+end
+
+-- Whether a's bytes come before b's (string comparison follows the locale).
+local function bytes_less(a, b)
+  for i = 1, math.min(#a, #b) do
+    local x, y = a:byte(i), b:byte(i)
+    if x ~= y then return x < y end
+  end
+  return #a < #b
 end
 
 local function enc(item, out)
@@ -499,15 +572,32 @@ local function enc(item, out)
     for _, x in ipairs(item.v) do enc(x, out) end
   elseif k == "map" then
     out[#out + 1] = head(5, #item.v)
+    -- dCBOR: the entries in the order of their encoded keys (dgtlrift/cddlc#506).
+    local es = R.dcbor and {} or nil
     for _, p in ipairs(item.v) do
+      local o = es and {} or out
       -- A key is text, or an integer key as an item (dgtlrift/cddlc#176).
       if type(p[1]) == "table" then
-        enc(p[1], out)
+        enc(p[1], o)
       else
-        out[#out + 1] = head(3, #p[1])
-        out[#out + 1] = p[1]
+        o[#o + 1] = head(3, #p[1])
+        o[#o + 1] = p[1]
       end
-      enc(p[2], out)
+      if es then
+        local key = table.concat(o)
+        o = {}
+        enc(p[2], o)
+        es[#es + 1] = { key, table.concat(o) }
+      else
+        enc(p[2], out)
+      end
+    end
+    if es then
+      table.sort(es, function(a, b) return bytes_less(a[1], b[1]) end)
+      for _, e in ipairs(es) do
+        out[#out + 1] = e[1]
+        out[#out + 1] = e[2]
+      end
     end
   elseif k == "tag" then
     out[#out + 1] = head(6, item.n)
@@ -571,7 +661,7 @@ end
 
 --- A float16 member: written as a CBOR float16 (dgtlrift/cddlc#137).
 function R.f16(x)
-  local b = half_bits(x + 0.0)
+  local b = half_bits(R.tofloat(x))
   return { k = "float", v = half(b), w = 16, bits = b }
 end
 
@@ -689,6 +779,8 @@ end
 pub const JSON: &str = r#"
 -- ── JSON codec ────────────────────────────────────────────────────────────────
 
+-- JSON's bytes are base64url text, and a float may be written as an integer.
+R.is_json = true
 local spack, sunpack = string.pack, string.unpack
 
 --- JSON has no tags: the item is written as is.

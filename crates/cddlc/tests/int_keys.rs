@@ -80,7 +80,7 @@ fn integer_keys_are_written_as_integers() {
             "e.put(\"field_1\")",
         ),
         ("java", &["m.put(1L,", "m.put(-1L,"], "m.put(\"field_1\""),
-        ("lua", &["R.int(1)", "R.int(-1)"], "{ \"field_1\","),
+        ("lua", &["R.uint(1)", "R.int(-1)"], "{ \"field_1\","),
         (
             "dart",
             &["CborSmallInt(1)", "CborSmallInt(-1)"],

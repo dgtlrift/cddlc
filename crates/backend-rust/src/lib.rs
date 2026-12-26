@@ -364,6 +364,68 @@ fn is_container(name: &str, module: Option<&IrModule>) -> bool {
 fn has_codec_fns(name: &str, module: Option<&IrModule>, opts: &CodegenOptions) -> bool {
     (opts.no_std && is_container(name, module))
         || matches!(module.and_then(|m| m.get(name)), Some(TypeDef::Array(a)) if a.flat)
+        || module.and_then(|m| m.get(name)).is_some_and(counted)
+}
+
+/// An array or a map whose items or entries are counted on decode (`[+ int]`,
+/// `{ + tstr => tstr }`; dgtlrift/cddlc#505): minicbor's blanket impls don't,
+/// so it has `decode_<name>`, which does, and `encode_<name>`.
+fn counted(def: &TypeDef) -> bool {
+    let bounded = |o: &Occurrence| {
+        let (min, max) = cddlc_codegen::repeat_bounds(o);
+        min > 0 || max.is_some()
+    };
+    match def {
+        TypeDef::Array(a) => !a.flat && bounded(&a.occurrence),
+        TypeDef::Map(m) => bounded(&m.occurrence),
+        _ => false,
+    }
+}
+
+/// Fails unless `n` items or entries are within `occ`'s bounds
+/// (dgtlrift/cddlc#505).
+fn emit_count_check(w: &mut IndentWriter, occ: &Occurrence, n: &str, of: &str) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    if min > 0 {
+        w.line(&format!(
+            "if {n} < {min} {{ return Err(DecodeError::message(\"at least {min} {of}\").at(_cddlc_p0)); }}"
+        ));
+    }
+    if let Some(max) = max {
+        w.line(&format!(
+            "if {n} > {max} {{ return Err(DecodeError::message(\"at most {max} {of}\").at(_cddlc_p0)); }}"
+        ));
+    }
+}
+
+/// `decode_<name>` and `encode_<name>` for a counted array or map with
+/// minicbor's blanket impls: the decoder checks the count (dgtlrift/cddlc#505).
+fn emit_counted_fns(w: &mut IndentWriter, name: &str, occ: &Occurrence, of: &str) {
+    let type_name = to_pascal_case(name);
+    let snake = to_snake_case(name);
+    w.blank();
+    w.line(&format!("/// Writes a `{type_name}`."));
+    w.line("#[allow(unused_variables)]");
+    w.line(&format!(
+        "pub fn encode_{snake}<CddlcC, CddlcW: Write>(val: &{type_name}, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {{"
+    ));
+    w.line("    e.encode_with(val, ctx)?;");
+    w.line("    Ok(())");
+    w.line("}");
+    w.blank();
+    w.line(&format!(
+        "/// Reads a `{type_name}`, checking how many {of} it has."
+    ));
+    w.line(&format!(
+        "pub fn decode_{snake}(d: &mut Decoder<'_>, ctx: &mut ()) -> Result<{type_name}, DecodeError> {{"
+    ));
+    w.indent();
+    w.line("let _cddlc_p0 = d.position();");
+    w.line(&format!("let out: {type_name} = d.decode_with(ctx)?;"));
+    emit_count_check(w, occ, "out.len()", of);
+    w.line("Ok(out)");
+    w.dedent();
+    w.line("}");
 }
 
 /// The integer of an integer-literal enum variant (the `2` in `1 / 2 / 3`).
@@ -615,6 +677,18 @@ fn emit_header(w: &mut IndentWriter, module: &IrModule, opts: &CodegenOptions) {
 
     if cddlc_codegen::module_uses_any(module) {
         emit_any_item(w, opts);
+    }
+
+    // dCBOR: maps in their keys' order (dgtlrift/cddlc#506).
+    if opts.dcbor && !opts.is_json() {
+        for l in RUST_DCBOR_SORT.lines() {
+            if l.is_empty() {
+                w.blank();
+            } else {
+                w.line(l);
+            }
+        }
+        w.blank();
     }
 
     if module_matches_records(module) {
@@ -1300,6 +1374,111 @@ fn emit_wire_order(
     w.line("}");
 }
 
+/// dCBOR (dgtlrift/cddlc#506): `dcbor_sort` puts every map's entries in the
+/// order of their encoded keys (RFC 8949 §4.2.1), in place: a `BTreeMap`
+/// table is in its keys' order, and other entries follow the named members.
+const RUST_DCBOR_SORT: &str = r#"/// Puts every map's entries in the CBOR item in `buf` in the order of their
+/// encoded keys, dCBOR's (RFC 8949 §4.2.1), in place. A map struct does it
+/// as it encodes (with `std`); a table encoded on its own (a `BTreeMap`) or
+/// with `no-std` needs it after encoding.
+pub fn dcbor_sort(buf: &mut [u8]) {
+    let _ = cddlc_dcbor_sort_at(buf, 0);
+}
+
+fn cddlc_dcbor_head(b: &[u8], i: usize) -> Option<(u8, u64, bool, usize)> {
+    let ib = *b.get(i)?;
+    let (mt, ai) = (ib >> 5, ib & 31);
+    let mut j = i + 1;
+    let mut v = u64::from(ai);
+    if (24..=27).contains(&ai) {
+        let n = 1usize << (ai - 24);
+        v = b.get(j..j + n)?.iter().fold(0u64, |a, &x| (a << 8) | u64::from(x));
+        j += n;
+    } else if (28..=30).contains(&ai) {
+        return None;
+    }
+    Some((mt, v, ai == 31, j))
+}
+
+fn cddlc_dcbor_end(b: &[u8], i: usize) -> Option<usize> {
+    let (mt, v, indef, j) = cddlc_dcbor_head(b, i)?;
+    if indef && mt != 7 {
+        let mut k = j;
+        while *b.get(k)? != 0xff {
+            k = cddlc_dcbor_end(b, k)?;
+        }
+        return Some(k + 1);
+    }
+    match mt {
+        2 | 3 => {
+            let e = j.checked_add(usize::try_from(v).ok()?)?;
+            (e <= b.len()).then_some(e)
+        }
+        4 | 5 => {
+            let mut k = j;
+            for _ in 0..if mt == 4 { v } else { v.checked_mul(2)? } {
+                k = cddlc_dcbor_end(b, k)?;
+            }
+            Some(k)
+        }
+        6 => cddlc_dcbor_end(b, j),
+        _ => Some(j),
+    }
+}
+
+fn cddlc_dcbor_sort_at(b: &mut [u8], i: usize) -> Option<usize> {
+    let end = cddlc_dcbor_end(b, i)?;
+    let (mt, v, indef, j) = cddlc_dcbor_head(b, i)?;
+    if mt == 6 {
+        cddlc_dcbor_sort_at(b, j)?;
+    } else if mt == 4 || mt == 5 {
+        let mut items = 0u64;
+        let mut k = j;
+        while if indef { b[k] != 0xff } else { items < if mt == 4 { v } else { v.saturating_mul(2) } } {
+            k = cddlc_dcbor_sort_at(b, k)?;
+            items += 1;
+        }
+        if mt == 5 {
+            // Bubble sort, an entry swapped with the next by rotating them.
+            let mut swapped = true;
+            while swapped {
+                swapped = false;
+                let mut a = j;
+                for _ in 1..items / 2 {
+                    let ak = cddlc_dcbor_end(b, a)?;
+                    let c = cddlc_dcbor_end(b, ak)?;
+                    let ck = cddlc_dcbor_end(b, c)?;
+                    let ce = cddlc_dcbor_end(b, ck)?;
+                    if b[a..ak] > b[c..ck] {
+                        b[a..ce].rotate_left(c - a);
+                        a += ce - c;
+                        swapped = true;
+                    } else {
+                        a = c;
+                    }
+                }
+            }
+        }
+    }
+    Some(end)
+}"#;
+
+/// Whether a member of this type holds a table (a `BTreeMap`, written in its
+/// keys' order, not dCBOR's): through aliases, arrays and choices.
+fn holds_table(ty: &TypeRef, module: &IrModule, depth: usize) -> bool {
+    match ty {
+        TypeRef::Named(n) if depth < 32 => match module.get(n) {
+            Some(TypeDef::Map(_)) => true,
+            Some(TypeDef::Alias(a)) => holds_table(&a.ty, module, depth + 1),
+            Some(TypeDef::Array(a)) => holds_table(&a.element, module, depth + 1),
+            _ => false,
+        },
+        TypeRef::Tagged(_, inner) => holds_table(inner, module, depth),
+        TypeRef::Choice(cs) => cs.iter().any(|c| holds_table(c, module, depth)),
+        _ => false,
+    }
+}
+
 fn emit_struct_encode(
     w: &mut IndentWriter,
     s: &StructDef,
@@ -1307,10 +1486,53 @@ fn emit_struct_encode(
     module: &IrModule,
 ) {
     let type_name = to_pascal_case(&s.name);
-    w.line("#[allow(unused_variables)]");
-    w.line(&format!("impl<CddlcC> Encode<CddlcC> for {} {{", type_name));
-    w.indent();
-    w.line("fn encode<CddlcW: Write>(&self, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {");
+    // dCBOR with `std`: other entries, or a table member, aren't in dCBOR's
+    // order; the struct is encoded to a buffer, sorted there and written
+    // (dgtlrift/cddlc#506). The body is `cddlc_encode_entries`.
+    let sorted = opts.dcbor
+        && !opts.no_std
+        && !opts.is_json()
+        && s.encoding == cddlc_ir::StructEncoding::Map
+        && (s.rest.is_some()
+            || !s.more_rests.is_empty()
+            || s.fields.iter().any(|f| holds_table(&f.ty, module, 0)));
+    if sorted {
+        w.line(&format!("impl<CddlcC> Encode<CddlcC> for {type_name} {{"));
+        w.indent();
+        w.line("fn encode<CddlcW: Write>(&self, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {");
+        w.indent();
+        w.line("#[allow(unexpected_cfgs)]");
+        w.line("#[cfg(not(feature = \"no-std\"))]");
+        w.line("{");
+        w.indent();
+        w.line("let mut buf = std::vec::Vec::new();");
+        w.line("self.cddlc_encode_entries(&mut Encoder::new(&mut buf), ctx)");
+        w.line(
+            "    .map_err(|err| EncodeError::message(std::string::ToString::to_string(&err)))?;",
+        );
+        w.line("dcbor_sort(&mut buf);");
+        w.line("e.writer_mut().write_all(&buf).map_err(EncodeError::write)?;");
+        w.line("Ok(())");
+        w.dedent();
+        w.line("}");
+        w.line("#[allow(unexpected_cfgs)]");
+        w.line("#[cfg(feature = \"no-std\")]");
+        w.line("self.cddlc_encode_entries(e, ctx)");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+        w.blank();
+        w.line("#[allow(unused_variables)]");
+        w.line(&format!("impl {type_name} {{"));
+        w.indent();
+        w.line("fn cddlc_encode_entries<CddlcC, CddlcW: Write>(&self, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {");
+    } else {
+        w.line("#[allow(unused_variables)]");
+        w.line(&format!("impl<CddlcC> Encode<CddlcC> for {} {{", type_name));
+        w.indent();
+        w.line("fn encode<CddlcW: Write>(&self, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {");
+    }
     w.indent();
 
     // Emit CBOR tag if present
@@ -2928,6 +3150,9 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions, module:
         "pub type {} = heapless::Vec<{}, {}>;",
         type_name, elem_ty, cap
     ));
+    if counted(&TypeDef::Array(a.clone())) {
+        emit_counted_fns(w, &a.name, &a.occurrence, "items");
+    }
 }
 
 /// `--no-std`: the array is always a fixed-capacity `heapless::Vec`, whatever the
@@ -2982,6 +3207,9 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions, module: &Ir
             plain(&m.key_ty),
             plain(&m.val_ty)
         ));
+        if counted(&TypeDef::Map(m.clone())) {
+            emit_counted_fns(w, &m.name, &m.occurrence, "entries");
+        }
         return;
     }
 
@@ -3042,6 +3270,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions, module: &Ir
     w.line("out.insert(key, value).map_err(|_| DecodeError::message(\"map larger than its capacity\"))?;");
     w.dedent();
     w.line("}");
+    emit_count_check(w, &m.occurrence, "out.len()", "entries");
     w.line("Ok(out)");
     w.dedent();
     w.line("}");
@@ -3165,6 +3394,7 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions, mo
     }
     w.dedent();
     w.line("}");
+    emit_count_check(w, &a.occurrence, "out.len()", "items");
     w.line("Ok(out)");
     w.dedent();
     w.line("}");
@@ -3234,6 +3464,7 @@ fn emit_array_no_std(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions, 
     );
     w.dedent();
     w.line("}");
+    emit_count_check(w, &a.occurrence, "out.len()", "items");
     w.line("Ok(out)");
     w.dedent();
     w.line("}");
@@ -3922,8 +4153,8 @@ fn emit_roundtrip_tests(module: &IrModule, opts: &CodegenOptions) -> String {
         match def {
             TypeDef::Struct(s) => emit_struct_roundtrip(&mut w, s, module, opts),
             TypeDef::Enum(e) => emit_enum_roundtrip(&mut w, e, module, opts),
-            TypeDef::Alias(a) => emit_alias_roundtrip(&mut w, a, opts),
-            TypeDef::Array(a) => emit_array_roundtrip(&mut w, a, opts),
+            TypeDef::Alias(a) => emit_alias_roundtrip(&mut w, a, module, opts),
+            TypeDef::Array(a) => emit_array_roundtrip(&mut w, a, module, opts),
             TypeDef::Map(m) => emit_map_roundtrip(&mut w, m, opts),
         }
         w.blank();
@@ -3943,7 +4174,9 @@ fn emit_struct_roundtrip(
 
     // Tier 1: default roundtrip, when the default encodes (a `+` member
     // needs an item).
-    if cddlc_codegen::default_is_encodable(s) {
+    // Nor when a required member is an array or a map that needs items
+    // (dgtlrift/cddlc#505).
+    if cddlc_codegen::default_is_encodable(s) && struct_default_ok(s, module, &mut Vec::new()) {
         w.line("#[test]");
         w.line(&format!("fn {test_name}_default() {{"));
         w.indent();
@@ -3960,8 +4193,24 @@ fn emit_struct_roundtrip(
         w.blank();
     }
 
-    // Tier 2: explicit values test
-    w.line("#[test]");
+    // Tier 2: explicit values test, when each member's value is valid: a
+    // `Default` holding an empty array or map that needs items isn't
+    // (dgtlrift/cddlc#505).
+    let explicit_ok = s
+        .fields
+        .iter()
+        .filter(|f| f.occurrence.is_required())
+        .all(|f| match &f.ty {
+            TypeRef::Named(n) if counted_value(&f.ty, module, opts).is_some() => {
+                counted_items_ok(n, module)
+            }
+            ty => default_ok(ty, module, &mut Vec::new()),
+        });
+    w.line(if explicit_ok {
+        "#[test]"
+    } else {
+        "#[cfg(any())]"
+    });
     w.line(&format!("fn {test_name}_explicit() {{"));
     w.indent();
     w.line(&format!("let original = {} {{", type_name));
@@ -3988,6 +4237,8 @@ fn emit_struct_roundtrip(
             }
             (Occurrence::Required, TypeRef::Named(n)) => {
                 if let Some(v) = tstr_test_value_for(n, module, opts) {
+                    v
+                } else if let Some(v) = counted_value(&f.ty, module, opts) {
                     v
                 } else {
                     default_value_expr(plain_alias(&f.ty, Some(module)), &f.occurrence, opts)
@@ -4065,6 +4316,93 @@ fn is_map_struct(name: &str, module: &IrModule) -> bool {
     matches!(module.get(name), Some(TypeDef::Struct(s)) if s.encoding == cddlc_ir::StructEncoding::Map)
 }
 
+/// Whether `ty`'s `Default` decodes back: it holds no empty array or map
+/// that needs items, down through its required members, its default variant
+/// and its aliases (dgtlrift/cddlc#505).
+fn default_ok(ty: &TypeRef, module: &IrModule, seen: &mut Vec<String>) -> bool {
+    match ty {
+        TypeRef::Named(n) => {
+            if seen.iter().any(|s| s == n.as_str()) {
+                return true;
+            }
+            seen.push(n.to_string());
+            let ok = match module.get(n) {
+                Some(TypeDef::Array(a)) => cddlc_codegen::may_be_empty(&a.occurrence),
+                Some(TypeDef::Map(m)) => cddlc_codegen::may_be_empty(&m.occurrence),
+                Some(TypeDef::Alias(a)) => default_ok(&a.ty, module, seen),
+                Some(TypeDef::Enum(e)) => {
+                    default_variant(e, module).is_none_or(|v| default_ok(&v.ty, module, seen))
+                }
+                Some(TypeDef::Struct(s)) => struct_default_ok(s, module, seen),
+                None => true,
+            };
+            seen.pop();
+            ok
+        }
+        TypeRef::Tagged(_, inner) => default_ok(inner, module, seen),
+        TypeRef::Choice(cs) => cs.first().is_none_or(|c| default_ok(c, module, seen)),
+        TypeRef::Primitive(_) => true,
+    }
+}
+
+/// [`default_ok`] for a struct: its required members' defaults, and no
+/// repeated member or computed key that needs an entry.
+fn struct_default_ok(s: &StructDef, module: &IrModule, seen: &mut Vec<String>) -> bool {
+    s.fields.iter().all(|f| {
+        if f.occurrence.is_repeated() {
+            cddlc_codegen::repeat_bounds(&f.occurrence).0 == 0
+        } else {
+            !f.occurrence.is_required() || default_ok(&f.ty, module, seen)
+        }
+    }) && s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .all(|r| cddlc_ir::member_bounds(&r.occurrence).0 == 0)
+}
+
+/// Whether [`counted_value`]'s items or entry, `Default`s, are valid.
+fn counted_items_ok(n: &str, module: &IrModule) -> bool {
+    match module.get(n) {
+        Some(TypeDef::Array(a)) => default_ok(&a.element, module, &mut Vec::new()),
+        Some(TypeDef::Map(m)) => {
+            default_ok(&m.key_ty, module, &mut Vec::new())
+                && default_ok(&m.val_ty, module, &mut Vec::new())
+        }
+        Some(TypeDef::Alias(a)) => match &a.ty {
+            TypeRef::Named(m) => counted_items_ok(m, module),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// A test value of a counted array or map: the fewest items, or one entry
+/// (dgtlrift/cddlc#505).
+fn counted_value(ty: &TypeRef, module: &IrModule, opts: &CodegenOptions) -> Option<String> {
+    let TypeRef::Named(n) = ty else { return None };
+    match module.get(n) {
+        Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+            let min = cddlc_codegen::fill_count(&a.occurrence, 0);
+            Some(format!(
+                "(0..{min}).map(|_| ({}).into()).collect::<{}>()",
+                primitive_default_expr(&a.element, opts),
+                to_pascal_case(n)
+            ))
+        }
+        Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) => Some(format!(
+            "{{ let mut m = {}::new(); let _ = m.insert(({}).into(), ({}).into()); m }}",
+            to_pascal_case(n),
+            primitive_default_expr(&m.key_ty, opts),
+            primitive_default_expr(&m.val_ty, opts)
+        )),
+        Some(TypeDef::Alias(a)) if a.constraints.is_empty() && a.tagged.is_none() => {
+            counted_value(&a.ty, module, opts)
+        }
+        _ => None,
+    }
+}
+
 fn emit_enum_roundtrip(
     w: &mut IndentWriter,
     e: &EnumDef,
@@ -4075,7 +4413,15 @@ fn emit_enum_roundtrip(
     let test_name = format!("roundtrip_{}", to_snake_case(&e.name));
     let mut used_tests = HashSet::from([format!("{test_name}_default")]);
 
-    w.line("#[test]");
+    // Its default is its default variant's, which may hold an empty array or
+    // map that needs items (dgtlrift/cddlc#505).
+    let default_valid =
+        default_variant(e, module).is_none_or(|v| default_ok(&v.ty, module, &mut Vec::new()));
+    w.line(if default_valid {
+        "#[test]"
+    } else {
+        "#[cfg(any())]"
+    });
     w.line(&format!("fn {test_name}_default() {{"));
     w.indent();
     w.line(&format!("let original = {}::default();", type_name));
@@ -4147,7 +4493,12 @@ fn emit_enum_roundtrip(
         let var_test = variant_test_name(&test_name, &v.name, &mut used_tests);
 
         w.blank();
-        w.line("#[test]");
+        // A map variant's `Default` may not be valid (dgtlrift/cddlc#505).
+        w.line(if default_ok(&v.ty, module, &mut Vec::new()) {
+            "#[test]"
+        } else {
+            "#[cfg(any())]"
+        });
         w.line(&format!("fn {var_test}() {{"));
         w.indent();
         w.line(&format!("let original = {construct};"));
@@ -4190,7 +4541,12 @@ fn variant_test_name(test_name: &str, variant: &str, used: &mut HashSet<String>)
     name
 }
 
-fn emit_alias_roundtrip(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
+fn emit_alias_roundtrip(
+    w: &mut IndentWriter,
+    a: &AliasDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
     if a.constraints.is_empty() && a.tagged.is_none() {
         return; // simple alias — no interesting test to write
     }
@@ -4198,8 +4554,13 @@ fn emit_alias_roundtrip(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOption
     let type_name = to_pascal_case(&a.name);
     let test_name = format!("roundtrip_{}", to_snake_case(&a.name));
 
-    // Tier 1: default roundtrip (constrained newtype)
-    w.line("#[test]");
+    // Tier 1: default roundtrip (constrained newtype), when its `Default` is
+    // valid (dgtlrift/cddlc#505).
+    w.line(if default_ok(&a.ty, module, &mut Vec::new()) {
+        "#[test]"
+    } else {
+        "#[cfg(any())]"
+    });
     w.line(&format!("fn {test_name}_default() {{"));
     w.indent();
     w.line(&format!("let original = {}::default();", type_name));
@@ -4345,10 +4706,29 @@ fn emit_map_roundtrip(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
     w.line("}");
 }
 
-fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
+fn emit_array_roundtrip(
+    w: &mut IndentWriter,
+    a: &ArrayDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
     // Arrays are type aliases — test via the element type directly
     let type_name = to_pascal_case(&a.name);
     let test_name = format!("roundtrip_{}", to_snake_case(&a.name));
+    // The fewest items it needs, when it can't be empty (dgtlrift/cddlc#505).
+    let fewest = (!cddlc_codegen::may_be_empty(&a.occurrence)).then(|| {
+        format!(
+            "(0..{}).map(|_| ({}).into()).collect()",
+            cddlc_codegen::fill_count(&a.occurrence, 0),
+            primitive_default_expr(&a.element, opts)
+        )
+    });
+    // Its items' `Default` may not be valid (dgtlrift/cddlc#505).
+    let test_attr = if fewest.is_none() || default_ok(&a.element, module, &mut Vec::new()) {
+        "#[test]"
+    } else {
+        "#[cfg(any())]"
+    };
     if a.flat {
         // A repeated group goes through its own encode/decode functions.
         let snake = to_snake_case(&a.name);
@@ -4356,10 +4736,13 @@ fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOption
             w.line("#[allow(unexpected_cfgs)]");
             w.line("#[cfg(not(feature = \"no-std\"))]");
         }
-        w.line("#[test]");
+        w.line(test_attr);
         w.line(&format!("fn {test_name}_empty() {{"));
         w.indent();
-        w.line(&format!("let original = {type_name}::new();"));
+        match &fewest {
+            Some(v) => w.line(&format!("let original: {type_name} = {v};")),
+            None => w.line(&format!("let original = {type_name}::new();")),
+        }
         w.line("let mut buf = Vec::new();");
         w.line(&format!("encode_{snake}(&original, &mut minicbor::Encoder::new(&mut buf), &mut ()).expect(\"encode\");"));
         w.line(&format!("let decoded = decode_{snake}(&mut minicbor::Decoder::new(&buf), &mut ()).expect(\"decode\");"));
@@ -4371,12 +4754,15 @@ fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOption
     if opts.no_std {
         // A heapless array goes through its own encode/decode functions.
         let snake = to_snake_case(&a.name);
-        w.line("#[test]");
+        w.line(test_attr);
         w.line(&format!("fn {test_name}_empty() {{"));
         w.indent();
-        w.line(&format!(
-            "let original: {type_name} = heapless::Vec::new();"
-        ));
+        match &fewest {
+            Some(v) => w.line(&format!("let original: {type_name} = {v};")),
+            None => w.line(&format!(
+                "let original: {type_name} = heapless::Vec::new();"
+            )),
+        }
         w.line("let mut buf = Vec::new();");
         w.line(&format!("encode_{snake}(&original, &mut minicbor::Encoder::new(&mut buf), &mut ()).expect(\"encode\");"));
         w.line(&format!("let decoded = decode_{snake}(&mut minicbor::Decoder::new(&buf), &mut ()).expect(\"decode\");"));
@@ -4388,10 +4774,13 @@ fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOption
 
     w.line("#[allow(unexpected_cfgs)]");
     w.line("#[cfg(not(feature = \"no-std\"))]");
-    w.line("#[test]");
+    w.line(test_attr);
     w.line(&format!("fn {test_name}_empty() {{"));
     w.indent();
-    w.line(&format!("let original: {} = Vec::new();", type_name));
+    match &fewest {
+        Some(v) => w.line(&format!("let original: {type_name} = {v};")),
+        None => w.line(&format!("let original: {type_name} = Vec::new();")),
+    }
     w.line("let mut buf = Vec::new();");
     w.line("minicbor::encode(&original, &mut buf).expect(\"encode\");");
     w.line(&format!(
@@ -6493,12 +6882,14 @@ fn sized_for(constraints: &[Constraint], opts: &CodegenOptions) -> CodegenOption
     out
 }
 
-/// Whether a type has a `float16`, which minicbor reads and writes with its
+/// Whether a type has a `float16` or a `float` (any width), which minicbor reads with its
 /// `half` feature (dgtlrift/cddlc#137).
 fn module_has_float16(module: &IrModule) -> bool {
     fn has(t: &TypeRef) -> bool {
         match t {
-            TypeRef::Primitive(Primitive::Float16) => true,
+            // `float` is any width: minicbor reads a float16 with `half`
+            // (dgtlrift/cddlc#504).
+            TypeRef::Primitive(Primitive::Float16 | Primitive::Float) => true,
             TypeRef::Tagged(_, i) => has(i),
             TypeRef::Choice(cs) => cs.iter().any(has),
             _ => false,

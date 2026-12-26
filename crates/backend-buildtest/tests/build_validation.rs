@@ -1128,3 +1128,226 @@ fn print_summary(lang: &str, outcomes: &[BuildOutcome]) {
         eprintln!("  (skip reason: {reason})");
     }
 }
+
+// ── dCBOR (`--dcbor`) build tests: the map schemas (dgtlrift/cddlc#506) ─────────
+
+/// The Rust build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_rust_dcbor() {
+    let tmp = work_dir("rust-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Rust dCBOR build test ===");
+    let outcomes = run_build_tests(
+        &RustBackend,
+        |d, f, n| build_rust(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("Rust dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The C build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_c_dcbor() {
+    let tmp = work_dir("c-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== C dCBOR build test ===");
+    let outcomes = run_build_tests(&CBackend, |d, f, n| build_c(d, f, n), &opts, tmp.path());
+    print_summary("C dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The C++ build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_cpp_dcbor() {
+    let tmp = work_dir("cpp-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== C++ dCBOR build test ===");
+    let outcomes = run_build_tests(&CppBackend, |d, f, n| build_cpp(d, f, n), &opts, tmp.path());
+    print_summary("C++ dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The C# build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_csharp_dcbor() {
+    let tmp = work_dir("csharp-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== C# dCBOR build test ===");
+    let outcomes = run_build_tests(
+        &CSharpBackend,
+        |d, f, n| build_csharp(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("C# dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The Node.js build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_nodejs_dcbor() {
+    let tmp = work_dir("nodejs-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Node.js dCBOR build test ===");
+    let outcomes = run_build_tests(
+        &NodeJsBackend,
+        |d, f, n| build_nodejs(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("Node.js dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The Python build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_python_dcbor() {
+    let tmp = work_dir("python-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Python dCBOR build test ===");
+    let outcomes = run_build_tests(
+        &PythonBackend,
+        |d, f, n| build_python(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("Python dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The Go build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_go_dcbor() {
+    let tmp = work_dir("go-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Go dCBOR build test ===");
+    let outcomes = run_build_tests(&GoBackend, |d, f, n| build_go(d, f, n), &opts, tmp.path());
+    print_summary("Go dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The Java build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_java_dcbor() {
+    let tmp = work_dir("java-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        format: cddlc_codegen::Format::Cbor,
+        java_flavor: cddlc_codegen::JavaFlavor::Se,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Java dCBOR build test ===");
+    let outcomes = run_build_tests(
+        &JavaBackend,
+        |d, f, n| build_java(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("Java dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The Lua build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_lua_dcbor() {
+    let tmp = work_dir("lua-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        format: cddlc_codegen::Format::Cbor,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Lua dCBOR build test ===");
+    let outcomes = run_build_tests(&LuaBackend, |d, f, n| build_lua(d, f, n), &opts, tmp.path());
+    print_summary("Lua dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The Dart build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_dart_dcbor() {
+    let tmp = work_dir("dart-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        format: cddlc_codegen::Format::Cbor,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Dart dCBOR build test ===");
+    let outcomes = run_build_tests(
+        &DartBackend,
+        |d, f, n| build_dart(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("Dart dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The PHP build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_php_dcbor() {
+    let tmp = work_dir("php-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        format: cddlc_codegen::Format::Cbor,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== PHP dCBOR build test ===");
+    let outcomes = run_build_tests(&PhpBackend, |d, f, n| build_php(d, f, n), &opts, tmp.path());
+    print_summary("PHP dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}
+
+/// The Swift build test with `--dcbor`, over the map schemas.
+#[test]
+#[ignore]
+fn test_build_swift_dcbor() {
+    let tmp = work_dir("swift-dcbor");
+    let opts = CodegenOptions {
+        dcbor: true,
+        format: cddlc_codegen::Format::Cbor,
+        ..CodegenOptions::default()
+    };
+    eprintln!("\n=== Swift dCBOR build test ===");
+    let outcomes = run_build_tests(
+        &SwiftBackend,
+        |d, f, n| build_swift(d, f, n),
+        &opts,
+        tmp.path(),
+    );
+    print_summary("Swift dCBOR", &outcomes);
+    assert_all_ok(&outcomes);
+}

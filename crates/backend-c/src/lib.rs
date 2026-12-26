@@ -50,7 +50,6 @@ impl Backend for CBackend {
                 }
             }
         }
-        DCBOR.with(|d| d.set(opts.dcbor));
         if let Some(msg) = unsupported_recursion(module) {
             return Err(CodegenError::new(msg));
         }
@@ -283,10 +282,11 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
     w.line("    return (int)len;");
     w.line("}");
     w.blank();
-    if !opts.dcbor {
+    {
         // nanocbor writes a float in the shortest form that keeps its value
         // (a float64 1.5 as a half); these keep the width the CDDL gives it,
-        // as the other languages do. dCBOR wants the shortest form.
+        // as the other languages do, with `--dcbor` too: a float64 member
+        // takes no shorter float (dgtlrift/cddlc#506).
         for (name, ty, bits, head, n) in [
             ("cddlc_fmt_float32", "float", "uint32_t", "0xfa", 4),
             ("cddlc_fmt_float64", "double", "uint64_t", "0xfb", 8),
@@ -723,6 +723,17 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         }
     }
     w.blank();
+    // dCBOR: maps in their keys' order (dgtlrift/cddlc#506).
+    if opts.dcbor && !opts.is_json() {
+        for l in cddlc_codegen::C_DCBOR_SORT.lines() {
+            if l.is_empty() {
+                w.blank();
+            } else {
+                w.line(l);
+            }
+        }
+        w.blank();
+    }
     if cddlc_codegen::module_uses_bits(module) {
         w.line("/* `.bits`: only the bits `m` has set may be set (bit n is bit n % 8 of byte n / 8). */");
         w.line(
@@ -1193,17 +1204,22 @@ fn flat_record<'m>(a: &ArrayDef, module: &'m IrModule) -> Option<&'m StructDef> 
 /// Fails (returns -1) unless a repeated member's item count, `n`, is within
 /// its bounds (dgtlrift/cddlc#134).
 fn emit_c_repeat_check(w: &mut IndentWriter, f: &cddlc_ir::FieldDef, n: &str) {
-    let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
+    emit_c_count_check(w, &f.occurrence, n, &f.name);
+}
+
+/// Fails (returns -1) unless `n` items or entries are within `occ`'s bounds:
+/// a repeated member's, or an array's or a map's (`{ + tstr => tstr }`,
+/// dgtlrift/cddlc#505).
+fn emit_c_count_check(w: &mut IndentWriter, occ: &Occurrence, n: &str, what: &str) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
     if min > 0 {
         w.line(&format!(
-            "if ({n} < {min}) return -1; /* too few '{}' items */",
-            f.name
+            "if ({n} < {min}) return -1; /* too few '{what}' items */"
         ));
     }
     if let Some(max) = max {
         w.line(&format!(
-            "if ({n} > {max}) return -1; /* too many '{}' items */",
-            f.name
+            "if ({n} > {max}) return -1; /* too many '{what}' items */"
         ));
     }
 }
@@ -1358,6 +1374,41 @@ fn emit_c_fill_value(
             }
         }
     }
+    // Past a few levels only a type that holds itself stops: one that
+    // doesn't is filled in full (dgtlrift/cddlc#505).
+    let depth_ok = depth < 4 || !cddlc_codegen::reaches_itself(resolve_named(n, module), module);
+    // An array or a map that can't be empty has its fewest items or
+    // entries, each like the first (`[+ int]`; dgtlrift/cddlc#505).
+    match module.get(resolve_named(n, module)) {
+        Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) && depth_ok => {
+            let min = cddlc_codegen::fill_count(&a.occurrence, 0);
+            emit_c_fill_value(w, &format!("{var}.items[0]"), &a.element, module, depth + 1);
+            w.line(&format!(
+                "for (size_t i = 1; i < {min}; i++) {var}.items[i] = {var}.items[0];"
+            ));
+            w.line(&format!("{var}.count = {min};"));
+            return;
+        }
+        Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) && depth_ok => {
+            emit_c_fill_value(
+                w,
+                &format!("{var}.entries[0].key"),
+                &m.key_ty,
+                module,
+                depth + 1,
+            );
+            emit_c_fill_value(
+                w,
+                &format!("{var}.entries[0].value"),
+                &m.val_ty,
+                module,
+                depth + 1,
+            );
+            w.line(&format!("{var}.count = 1;"));
+            return;
+        }
+        _ => {}
+    }
     let data = format!("_{}_data", var.replace(['.', '>', '-', '[', ']'], "_"));
     if let Some(k) = tstr_size_constraint_for(n, module) {
         w.line(&format!(
@@ -1376,7 +1427,7 @@ fn emit_c_fill_value(
     }
     // A record's required members pinned to a literal hold it, and its
     // choice and record members are filled the same way.
-    if let (Some(TypeDef::Struct(st)), true) = (module.get(resolve_named(n, module)), depth < 4) {
+    if let (Some(TypeDef::Struct(st)), true) = (module.get(resolve_named(n, module)), depth_ok) {
         for f in st.fields.iter() {
             // A repeated member that needs items has its fewest, each like
             // the first (RFC 8990's `divert-option = [O_DIVERT,
@@ -1414,7 +1465,7 @@ fn emit_c_fill_value(
         }
         return;
     }
-    if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth < 4) {
+    if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth_ok) {
         // The first alternative that holds its value in place: a pointer one
         // has nothing to point at here.
         let Some(v) = e
@@ -1927,9 +1978,49 @@ fn emit_encode_fn(
     let type_name = to_snake_case(def.name());
     let pfx = to_snake_case(mod_name);
 
-    w.line(&format!(
-        "int {pfx}_{type_name}_encode(nanocbor_encoder_t *enc, const {type_name}_t *val) {{"
-    ));
+    // dCBOR: a table's entries, and other entries among the named members,
+    // aren't in a fixed order. Written to a buffer, they're sorted there
+    // after; a stream encoder's aren't (dgtlrift/cddlc#506).
+    let sorted = opts.dcbor
+        && !opts.is_json()
+        && match def {
+            TypeDef::Map(_) => true,
+            TypeDef::Struct(s) => {
+                s.encoding == cddlc_ir::StructEncoding::Map
+                    && (s.rest.is_some() || !s.more_rests.is_empty())
+            }
+            _ => false,
+        };
+    if sorted {
+        w.line(&format!(
+            "static int {pfx}_{type_name}_encode_entries(nanocbor_encoder_t *enc, const {type_name}_t *val);"
+        ));
+        w.line(&format!(
+            "int {pfx}_{type_name}_encode(nanocbor_encoder_t *enc, const {type_name}_t *val) {{"
+        ));
+        w.indent();
+        w.line("size_t len0 = enc->len;");
+        w.line("uint8_t *p0 = enc->cur;");
+        w.line(&format!(
+            "int rc = {pfx}_{type_name}_encode_entries(enc, val);"
+        ));
+        w.line(
+            "if (rc == NANOCBOR_OK && p0 != NULL && (size_t)(enc->cur - p0) == enc->len - len0) {",
+        );
+        w.line("    cddlc_dcbor_sort(p0, enc->len - len0);");
+        w.line("}");
+        w.line("return rc;");
+        w.dedent();
+        w.line("}");
+        w.blank();
+        w.line(&format!(
+            "static int {pfx}_{type_name}_encode_entries(nanocbor_encoder_t *enc, const {type_name}_t *val) {{"
+        ));
+    } else {
+        w.line(&format!(
+            "int {pfx}_{type_name}_encode(nanocbor_encoder_t *enc, const {type_name}_t *val) {{"
+        ));
+    }
     w.indent();
 
     match def {
@@ -1938,8 +2029,9 @@ fn emit_encode_fn(
             if let Some(tag) = s.tagged {
                 w.line(&format!("nanocbor_fmt_tag(enc, {});", tag.0));
             }
-            // dCBOR: sort keys — for now emit in definition order
-            let fields: Vec<_> = if opts.dcbor {
+            // dCBOR: a map's members in their keys' order; a record's stay in
+            // the array's order.
+            let fields: Vec<_> = if opts.dcbor && s.encoding == cddlc_ir::StructEncoding::Map {
                 let mut fs: Vec<_> = s.fields.iter().collect();
                 fs.sort_by(|a, b| cddlc_codegen::dcbor_key_order(a, b));
                 fs
@@ -2342,12 +2434,6 @@ fn prim_choice_c(cs: &[TypeRef]) -> Option<Vec<Primitive>> {
     (alts.len() > 1).then_some(alts)
 }
 
-thread_local! {
-    /// Whether this generation is dCBOR (`--dcbor`): floats then take the
-    /// shortest form that keeps their value.
-    static DCBOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn c_encode_call(p: &Primitive, expr: &str) -> String {
     match p {
         Primitive::Bool => format!("nanocbor_fmt_bool(enc, {expr})"),
@@ -2356,10 +2442,6 @@ fn c_encode_call(p: &Primitive, expr: &str) -> String {
         Primitive::Int => format!("nanocbor_fmt_int(enc, {expr})"),
         // A float16 is written as nanocbor shortens it: a half when exact.
         Primitive::Float16 => format!("nanocbor_fmt_float(enc, {expr})"),
-        Primitive::Float32 if DCBOR.with(|d| d.get()) => format!("nanocbor_fmt_float(enc, {expr})"),
-        Primitive::Float64 | Primitive::Float if DCBOR.with(|d| d.get()) => {
-            format!("nanocbor_fmt_double(enc, {expr})")
-        }
         Primitive::Float32 => format!("cddlc_fmt_float32(enc, {expr})"),
         Primitive::Float64 | Primitive::Float => format!("cddlc_fmt_float64(enc, {expr})"),
         Primitive::Bstr => format!("nanocbor_put_bstr(enc, {expr}.ptr, {expr}.len)"),
@@ -2647,9 +2729,17 @@ fn emit_decode_fn(
             }
             w.line("const uint8_t *key_ptr = NULL; size_t key_len = 0;");
             if int_keys {
+                // A uint key past INT64_MAX is `key_uint`, `key_is_big`
+                // (dgtlrift/cddlc#503): RFC 9581's etime keys take any uint.
                 w.line("bool key_is_int = false; int64_t key_int = 0;");
+                w.line("bool key_is_big = false; uint64_t key_uint = 0;");
+                w.line("(void)key_is_big; (void)key_uint;");
                 w.line("if (nanocbor_get_type(&map) == NANOCBOR_TYPE_TSTR) {");
                 w.line("    if (nanocbor_get_tstr(&map, &key_ptr, &key_len) < 0) return -1;");
+                w.line("} else if (nanocbor_get_type(&map) == NANOCBOR_TYPE_UINT) {");
+                w.line("    if (nanocbor_get_uint64(&map, &key_uint) < 0) return -1;");
+                w.line("    if (key_uint > (uint64_t)INT64_MAX) key_is_big = true;");
+                w.line("    else { key_int = (int64_t)key_uint; key_is_int = true; }");
                 w.line("} else {");
                 w.line("    if (nanocbor_get_int64(&map, &key_int) < 0) return -1;");
                 w.line("    key_is_int = true;");
@@ -2670,15 +2760,16 @@ fn emit_decode_fn(
                             t.len()
                         );
                         if int_keys {
-                            format!("!key_is_int && {text}")
+                            format!("!key_is_int && !key_is_big && {text}")
                         } else {
                             text
                         }
                     }
                     cddlc_ir::FieldKey::Int(n) => format!("key_is_int && key_int == {n}LL"),
-                    cddlc_ir::FieldKey::Uint(n) => {
-                        format!("key_is_int && key_int == {}LL", (*n).min(i64::MAX as u64))
+                    cddlc_ir::FieldKey::Uint(n) if *n > i64::MAX as u64 => {
+                        format!("key_is_big && key_uint == {n}ULL")
                     }
+                    cddlc_ir::FieldKey::Uint(n) => format!("key_is_int && key_int == {n}LL"),
                 };
                 w.line(&format!("if ({cond}) {{"));
                 w.indent();
@@ -2718,7 +2809,7 @@ fn emit_decode_fn(
                 let cap = rest_cap(r, opts);
                 if int_keys && !typed_rest {
                     w.line(
-                        "if (key_is_int) return -1; /* the other entries have text keys */ else",
+                        "if (key_is_int || key_is_big) return -1; /* the other entries have text keys */ else",
                     );
                 }
                 w.line("{");
@@ -3068,6 +3159,7 @@ fn emit_decode_fn(
             w.line("out->count++;");
             w.dedent();
             w.line("}");
+            emit_c_count_check(w, &a.occurrence, "out->count", &a.name);
             w.line("nanocbor_leave_container(dec, &arr);");
             w.line("return NANOCBOR_OK;");
         }
@@ -3157,6 +3249,7 @@ fn emit_decode_fn(
             w.line("out->count++;");
             w.dedent();
             w.line("}");
+            emit_c_count_check(w, &m.occurrence, "out->count", &m.name);
             w.line("nanocbor_leave_container(dec, &map);");
             w.line("return NANOCBOR_OK;");
         }
@@ -3540,9 +3633,9 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
         match def {
             TypeDef::Struct(s) => emit_c_struct_test(&mut w, s, &pfx, module, opts),
             TypeDef::Alias(a) => emit_c_alias_test(&mut w, a, &pfx, module, opts),
-            TypeDef::Array(a) => emit_c_array_test(&mut w, a, &pfx, opts),
+            TypeDef::Array(a) => emit_c_array_test(&mut w, a, &pfx, module, opts),
             TypeDef::Enum(e) => emit_c_enum_test(&mut w, e, &e.name, &pfx, module, opts),
-            TypeDef::Map(m) => emit_c_map_test(&mut w, m, &pfx, opts),
+            TypeDef::Map(m) => emit_c_map_test(&mut w, m, &pfx, module, opts),
         }
         w.blank();
     }
@@ -3707,10 +3800,14 @@ fn emit_c_struct_test(
             // A choice or record member holds a value of it whose members
             // pinned to a literal hold it (RFC 9171's `destination: eid`,
             // an `[uri-code: 1, ...]`; dgtlrift/cddlc#441).
+            // An array or a map member has the items or entries it needs
+            // (dgtlrift/cddlc#505).
             if !indirect(&s.name, &f.ty, module)
                 && matches!(
                     module.get(resolve_named(n, module)),
-                    Some(TypeDef::Enum(_) | TypeDef::Struct(_))
+                    Some(
+                        TypeDef::Enum(_) | TypeDef::Struct(_) | TypeDef::Array(_) | TypeDef::Map(_)
+                    )
                 )
             {
                 emit_c_fill_value(w, &format!("original.{fname}"), &f.ty, module, 0);
@@ -4041,7 +4138,13 @@ fn emit_c_alias_test(
     w.line("}");
 }
 
-fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &CodegenOptions) {
+fn emit_c_array_test(
+    w: &mut IndentWriter,
+    a: &ArrayDef,
+    pfx: &str,
+    module: &IrModule,
+    _opts: &CodegenOptions,
+) {
     let type_name = to_snake_case(&a.name);
     w.line(&format!(
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
@@ -4049,6 +4152,8 @@ fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &Code
     w.indent();
     w.line(&format!("static {type_name}_t original = {{0}};"));
     w.line("original.count = 0;");
+    // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+    emit_c_fill_value(w, "original", &TypeRef::Named(a.name.clone()), module, 0);
     w.line("nanocbor_encoder_t enc;");
     w.line("nanocbor_encoder_init(&enc, buf, sizeof(buf));");
     w.line(&format!(
@@ -4069,7 +4174,13 @@ fn emit_c_array_test(w: &mut IndentWriter, a: &ArrayDef, pfx: &str, _opts: &Code
     w.line("}");
 }
 
-fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOptions) {
+fn emit_c_map_test(
+    w: &mut IndentWriter,
+    m: &MapDef,
+    pfx: &str,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
     let type_name = to_snake_case(&m.name);
     w.line(&format!(
         "static void test_{pfx}_{type_name}_roundtrip(void) {{"
@@ -4083,6 +4194,9 @@ fn emit_c_map_test(w: &mut IndentWriter, m: &MapDef, pfx: &str, opts: &CodegenOp
         w.line("original.entries[0].key = (cbor_str_t){ \"k\", 1 };");
         w.line(&format!("original.entries[0].value = {v};"));
         w.line("original.count = 1;");
+    } else {
+        // The entry it needs (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+        emit_c_fill_value(w, "original", &TypeRef::Named(m.name.clone()), module, 0);
     }
     w.line("nanocbor_encoder_t enc;");
     w.line("nanocbor_encoder_init(&enc, buf, sizeof(buf));");

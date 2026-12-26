@@ -3,6 +3,9 @@
 // valid UTF-8 text, and nothing after the item.
 
 extension Cddl {
+    /// Bytes are a byte string, and a float a float, in CBOR.
+    static let isJSON = false
+
     public static func bytes(_ b: [UInt8]) -> CddlItem {
         CddlItem(.bytes(b))
     }

@@ -47,7 +47,6 @@ impl Backend for CppBackend {
         }
         // The members and variants held in a `Box` (dgtlrift/cddlc#156).
         BOXED.with(|b| *b.borrow_mut() = boxed_items(module, opts));
-        DCBOR.with(|d| d.set(opts.dcbor));
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
         let crate_dir = format!("{name}-{fmt_tag}-cpp");
@@ -314,9 +313,11 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
         w.blank();
     }
 
-    if !opts.dcbor {
+    {
         // nanocbor writes a float in the shortest form that keeps its value;
-        // these keep the width the CDDL gives it, as the other languages do.
+        // these keep the width the CDDL gives it, as the other languages do,
+        // with `--dcbor` too: a float64 member takes no shorter float
+        // (dgtlrift/cddlc#506).
         for (name, ty, bits, head, n) in [
             ("cddlc_fmt_float32", "float", "uint32_t", "0xfa", 4),
             ("cddlc_fmt_float64", "double", "uint64_t", "0xfb", 8),
@@ -943,9 +944,24 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         w.line(&l);
     }
     w.line(&format!("#include \"{name}.hpp\""));
+    // dCBOR: maps in their keys' order (dgtlrift/cddlc#506).
+    let dcbor = opts.dcbor && !opts.is_json();
+    if dcbor {
+        w.line("#include <string.h>");
+    }
     w.blank();
     w.line(&format!("namespace {ns} {{"));
     w.blank();
+    if dcbor {
+        for l in cddlc_codegen::C_DCBOR_SORT.lines() {
+            if l.is_empty() {
+                w.blank();
+            } else {
+                w.line(l);
+            }
+        }
+        w.blank();
+    }
 
     for (_, def) in &module.types {
         w.blank();
@@ -1026,17 +1042,22 @@ fn repeat_len(f: &cddlc_ir::FieldDef, obj: &str, opts: &CodegenOptions) -> Strin
 /// Fails (returns -1) unless a repeated member's item count, `n`, is within
 /// its bounds (dgtlrift/cddlc#134).
 fn emit_cpp_repeat_check(w: &mut IndentWriter, f: &cddlc_ir::FieldDef, n: &str) {
-    let (min, max) = cddlc_codegen::repeat_bounds(&f.occurrence);
+    emit_cpp_count_check(w, &f.occurrence, n, &f.name, "items");
+}
+
+/// Fails unless `n` items or entries are within `occ`'s bounds: a repeated
+/// member's, or an array's or a map's (`{ + tstr => tstr }`,
+/// dgtlrift/cddlc#505).
+fn emit_cpp_count_check(w: &mut IndentWriter, occ: &Occurrence, n: &str, what: &str, of: &str) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
     if min > 0 {
         w.line(&format!(
-            "if ({n} < {min}) return detail::fail(\"at least {min} '{}' items\");",
-            f.name
+            "if ({n} < {min}) return detail::fail(\"at least {min} '{what}' {of}\");"
         ));
     }
     if let Some(max) = max {
         w.line(&format!(
-            "if ({n} > {max}) return detail::fail(\"at most {max} '{}' items\");",
-            f.name
+            "if ({n} > {max}) return detail::fail(\"at most {max} '{what}' {of}\");"
         ));
     }
 }
@@ -1583,9 +1604,6 @@ fn recursive_types(module: &IrModule) -> std::collections::HashSet<String> {
 thread_local! {
     /// The types in a cycle (`recursive_types`). Set for each `generate`.
     static RECURSIVE: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
-    /// `--dcbor`: floats in their shortest form, as nanocbor writes them;
-    /// otherwise at their CDDL width. Set for each `generate`.
-    static DCBOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The members and variants held in a `Box`, as (owner, item) names: set
     /// for each `generate`.
     static BOXED: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
@@ -1793,7 +1811,7 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             }
             // Every variant holds a named value: the first, filled, in its
             // `Box` when it's one (RFC 8927's mapping values).
-            if depth < 4 {
+            if depth < 4 || !cddlc_codegen::reaches_itself(name, module) {
                 if let Some((v, n)) = e.variants.iter().find_map(|v| match &v.ty {
                     TypeRef::Named(n) => Some((v, n)),
                     _ => None,
@@ -1809,7 +1827,70 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             }
             return format!("{t}{{}}");
         }
-        Some(TypeDef::Struct(_)) if depth < 4 => {}
+        // Past a few levels only a type that holds itself stops
+        // (dgtlrift/cddlc#505).
+        Some(TypeDef::Struct(_)) if depth < 4 || !cddlc_codegen::reaches_itself(name, module) => {}
+        // The fewest items it needs (`[+ int]`; dgtlrift/cddlc#505): a
+        // vector in JSON, a struct of them in CBOR.
+        Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+            let min = cddlc_codegen::fill_count(&a.occurrence, 0);
+            let mut set = if json {
+                format!("v.resize({min});")
+            } else if heap {
+                format!("v.items.resize({min});")
+            } else {
+                format!("v.count = {min};")
+            };
+            // Each item filled: an `any` is the null item, and a record's
+            // own items are there (dgtlrift/cddlc#505).
+            let item = match &a.element {
+                TypeRef::Primitive(Primitive::Any) if !json => Some(CPP_NULL_ITEM.to_owned()),
+                TypeRef::Named(n) if depth < 4 || !cddlc_codegen::reaches_itself(n, module) => {
+                    let x = cpp_filled_at(n, module, depth + 1, json, heap);
+                    (x != format!("{}{{}}", to_pascal_case(n))).then_some(x)
+                }
+                _ => None,
+            };
+            if let Some(x) = item {
+                let range = if json { "v" } else { "v.items" };
+                set.push_str(&if json || heap {
+                    format!(" for (auto &e : {range}) e = {x};")
+                } else {
+                    format!(" for (std::size_t i = 0; i < {min}; i++) v.items[i] = {x};")
+                });
+            }
+            return cpp_built(&t, &set);
+        }
+        // One default entry (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+        Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) && !json => {
+            let set = if heap {
+                "v.entries.push_back({});"
+            } else {
+                "v.count = 1;"
+            };
+            return cpp_built(&t, &set);
+        }
+        // Its value filled: an alias is a struct of it (`COSE_Sign_Tagged =
+        // #6.98(COSE_Sign)`; dgtlrift/cddlc#505).
+        Some(TypeDef::Alias(a)) if !json => {
+            let inner = match &a.ty {
+                TypeRef::Named(n) => Some(n),
+                TypeRef::Tagged(_, i) => match &**i {
+                    TypeRef::Named(n) => Some(n),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(n) = inner.filter(|n| depth < 4 || !cddlc_codegen::reaches_itself(n, module))
+            else {
+                return format!("{t}{{}}");
+            };
+            let x = cpp_filled_at(n, module, depth + 1, json, heap);
+            if x == format!("{}{{}}", to_pascal_case(n)) {
+                return format!("{t}{{}}");
+            }
+            return cpp_built(&t, &format!("v.value = {x};"));
+        }
         _ => return format!("{t}{{}}"),
     }
     let Some(TypeDef::Struct(s)) = module.get(name) else {
@@ -1851,11 +1932,18 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             }
         } else if f.occurrence.is_required() && !is_boxed(&s.name, &f.name) {
             if let TypeRef::Named(n) = &f.ty {
-                if matches!(module.get(n), Some(TypeDef::Struct(_))) && needs_items(n, module, 0) {
-                    sets.push(format!(
-                        "v.{m} = {};",
-                        cpp_filled_at(n, module, depth + 1, json, heap)
-                    ));
+                let counted = matches!(module.get(n),
+                    Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence));
+                let x = cpp_filled_at(n, module, depth + 1, json, heap);
+                // Any member that fills differently from its default too
+                // (dgtlrift/cddlc#505).
+                let differs = x != format!("{}{{}}", to_pascal_case(n));
+                if counted
+                    || matches!(module.get(n), Some(TypeDef::Struct(_)))
+                        && needs_items(n, module, 0)
+                    || differs
+                {
+                    sets.push(format!("v.{m} = {x};"));
                 }
             }
         }
@@ -1863,7 +1951,25 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
     if sets.is_empty() {
         format!("{t}{{}}")
     } else {
-        format!("[] {{ {t} v{{}}; {} return v; }}()", sets.join(" "))
+        cpp_built(&t, &sets.join(" "))
+    }
+}
+
+/// A test value of `t` that `body` fills in `v`: built once, on the heap, as
+/// a deep one (RFC 8727's `Indicator`) is too big for the stack.
+fn cpp_built(t: &str, body: &str) -> String {
+    format!(
+        "[]() -> const {t} & {{ static const std::unique_ptr<{t}> p = [] {{ \
+         auto q = std::make_unique<{t}>(); {t} &v = *q; {body} return q; }}(); return *p; }}()"
+    )
+}
+
+/// Whether `name` is an array or a map that can't be empty (dgtlrift/cddlc#505).
+fn counted(name: &str, module: &IrModule) -> bool {
+    match module.get(name) {
+        Some(TypeDef::Array(a)) => !cddlc_codegen::may_be_empty(&a.occurrence),
+        Some(TypeDef::Map(m)) => !cddlc_codegen::may_be_empty(&m.occurrence),
+        _ => false,
     }
 }
 
@@ -1877,7 +1983,9 @@ fn needs_items(name: &str, module: &IrModule, depth: usize) -> bool {
         && s.fields.iter().any(|f| {
             cddlc_codegen::repeat_bounds(&f.occurrence).0 > 0
                 || (f.occurrence.is_required()
-                    && matches!(&f.ty, TypeRef::Named(n) if needs_items(n, module, depth + 1)))
+                    && matches!(&f.ty, TypeRef::Named(n) if needs_items(n, module, depth + 1)
+                        || matches!(module.get(n), Some(TypeDef::Array(a))
+                            if !cddlc_codegen::may_be_empty(&a.occurrence))))
         })
 }
 
@@ -2020,13 +2128,34 @@ fn emit_encode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
         "int encode(nanocbor_encoder_t *enc, const {type_name} &val) {{"
     ));
     w.indent();
+    // dCBOR: a table's entries, and other entries among the named members,
+    // aren't in a fixed order. Written to a buffer, they're sorted there
+    // after; a stream encoder's aren't (dgtlrift/cddlc#506).
+    let sorted = opts.dcbor
+        && !opts.is_json()
+        && match def {
+            TypeDef::Map(_) => true,
+            TypeDef::Struct(s) => {
+                s.encoding == cddlc_ir::StructEncoding::Map
+                    && (s.rest.is_some() || !s.more_rests.is_empty())
+            }
+            _ => false,
+        };
+    if sorted {
+        w.line("const size_t len0 = enc->len;");
+        w.line("uint8_t *const p0 = enc->cur;");
+        w.line("const int rc = [&]() -> int {");
+        w.indent();
+    }
 
     match def {
         TypeDef::Struct(s) => {
             if let Some(tag) = s.tagged {
                 w.line(&format!("nanocbor_fmt_tag(enc, {});", tag.0));
             }
-            let fields: Vec<_> = if opts.dcbor {
+            // dCBOR: a map's members in their keys' order; a record's stay in
+            // the array's order.
+            let fields: Vec<_> = if opts.dcbor && s.encoding == cddlc_ir::StructEncoding::Map {
                 let mut fs: Vec<_> = s.fields.iter().collect();
                 fs.sort_by(|a, b| cddlc_codegen::dcbor_key_order(a, b));
                 fs
@@ -2322,6 +2451,14 @@ fn emit_encode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
         }
     }
 
+    if sorted {
+        w.dedent();
+        w.line("}();");
+        w.line("if (rc == NANOCBOR_OK && p0 != nullptr && static_cast<size_t>(enc->cur - p0) == enc->len - len0) {");
+        w.line("    cddlc_dcbor_sort(p0, enc->len - len0);");
+        w.line("}");
+        w.line("return rc;");
+    }
     w.dedent();
     w.line("}");
 }
@@ -2379,8 +2516,6 @@ fn cpp_encode_call(p: &Primitive, expr: &str) -> String {
         Primitive::Int       => format!("nanocbor_fmt_int(enc, {expr})"),
         // A float16 is written as nanocbor shortens it: a half when exact.
         Primitive::Float16 => format!("nanocbor_fmt_float(enc, {expr})"),
-        Primitive::Float32 if DCBOR.with(|d| d.get()) => format!("nanocbor_fmt_float(enc, {expr})"),
-        Primitive::Float64 | Primitive::Float if DCBOR.with(|d| d.get()) => format!("nanocbor_fmt_double(enc, {expr})"),
         Primitive::Float32 => format!("cddlc_fmt_float32(enc, {expr})"),
         Primitive::Float64 | Primitive::Float => format!("cddlc_fmt_float64(enc, {expr})"),
         Primitive::Tstr      => format!("nanocbor_put_tstrn(enc, {expr}.data(), {expr}.size())"),
@@ -2559,9 +2694,17 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             }
             w.line("const uint8_t *key_ptr = nullptr; size_t key_len = 0;");
             if int_keys {
+                // A uint key past INT64_MAX is `key_uint`, `key_is_big`
+                // (dgtlrift/cddlc#503): RFC 9581's etime keys take any uint.
                 w.line("bool key_is_int = false; int64_t key_int = 0;");
+                w.line("bool key_is_big = false; uint64_t key_uint = 0;");
+                w.line("(void)key_is_big; (void)key_uint;");
                 w.line("if (nanocbor_get_type(&map) == NANOCBOR_TYPE_TSTR) {");
                 w.line("    if (nanocbor_get_tstr(&map, &key_ptr, &key_len) < 0) return -1;");
+                w.line("} else if (nanocbor_get_type(&map) == NANOCBOR_TYPE_UINT) {");
+                w.line("    if (nanocbor_get_uint64(&map, &key_uint) < 0) return -1;");
+                w.line("    if (key_uint > static_cast<uint64_t>(INT64_MAX)) key_is_big = true;");
+                w.line("    else { key_int = static_cast<int64_t>(key_uint); key_is_int = true; }");
                 w.line("} else {");
                 w.line("    if (nanocbor_get_int64(&map, &key_int) < 0) return -1;");
                 w.line("    key_is_int = true;");
@@ -2575,13 +2718,17 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 let fkey = f.name.as_str();
                 let cond = match &f.key {
                     cddlc_ir::FieldKey::Text(t) if int_keys => {
-                        format!("!key_is_int && key == {}", q_lit(&t.as_str()))
+                        format!(
+                            "!key_is_int && !key_is_big && key == {}",
+                            q_lit(&t.as_str())
+                        )
                     }
                     cddlc_ir::FieldKey::Text(t) => format!("key == {}", q_lit(&t.as_str())),
                     cddlc_ir::FieldKey::Int(n) => format!("key_is_int && key_int == {n}LL"),
-                    cddlc_ir::FieldKey::Uint(n) => {
-                        format!("key_is_int && key_int == {}LL", (*n).min(i64::MAX as u64))
+                    cddlc_ir::FieldKey::Uint(n) if *n > i64::MAX as u64 => {
+                        format!("key_is_big && key_uint == {n}ULL")
                     }
+                    cddlc_ir::FieldKey::Uint(n) => format!("key_is_int && key_int == {n}LL"),
                 };
                 w.line(&format!("if ({cond}) {{"));
                 w.indent();
@@ -2655,7 +2802,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     } else {
                         if int_keys {
                             w.line(
-                                "if (key_is_int) return -1; // the other entries have text keys",
+                                "if (key_is_int || key_is_big) return -1; // the other entries have text keys",
                             );
                         }
                         w.line(&format!(
@@ -2774,6 +2921,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 w.line("out.items.push_back(item);");
                 w.dedent();
                 w.line("}");
+                emit_cpp_count_check(w, &a.occurrence, "out.items.size()", &a.name, "items");
                 w.line("nanocbor_leave_container(dec, &arr);");
                 w.line("return NANOCBOR_OK;");
                 w.dedent();
@@ -2794,6 +2942,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 "if (!nanocbor_at_end(&arr)) {}",
                 cpp_fail(&format!("at most {cap} items"))
             ));
+            emit_cpp_count_check(w, &a.occurrence, "out.count", &a.name, "items");
             w.line("nanocbor_leave_container(dec, &arr);");
             w.line("return NANOCBOR_OK;");
         }
@@ -2861,6 +3010,12 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             }
             w.dedent();
             w.line("}");
+            let n = if is_heap(opts) {
+                "out.entries.size()"
+            } else {
+                "out.count"
+            };
+            emit_cpp_count_check(w, &m.occurrence, n, &m.name, "entries");
             w.line("nanocbor_leave_container(dec, &map);");
             w.line("return NANOCBOR_OK;");
         }
@@ -3673,7 +3828,8 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
 
     w.line(&format!("using namespace {ns};"));
     w.blank();
-    w.line("static uint8_t buf[1024];");
+    // Room for a value filled several levels deep (RFC 8727's `Indicator`).
+    w.line("static uint8_t buf[65536];");
     w.blank();
     // A recursive member's memory, from the heap here; any allocator (a pool,
     // an arena) works (dgtlrift/cddlc#156).
@@ -3859,9 +4015,15 @@ fn emit_cpp_type_test(
                         // A choice variant: its own filled value
                         // (dgtlrift/cddlc#438).
                         (TypeRef::Named(n), Some(t)) => match module.get(n) {
-                            Some(TypeDef::Struct(_) | TypeDef::Enum(_)) => {
-                                cpp_filled(n, module, is_heap(_opts))
-                            }
+                            // An array or a map with the items or entries it
+                            // needs (dgtlrift/cddlc#505).
+                            Some(
+                                TypeDef::Struct(_)
+                                | TypeDef::Enum(_)
+                                | TypeDef::Array(_)
+                                | TypeDef::Map(_)
+                                | TypeDef::Alias(_),
+                            ) => cpp_filled(n, module, is_heap(_opts)),
                             _ => format!("{t}{{}}"),
                         },
                         (_, Some(t)) => format!("{t}{{}}"),
@@ -3869,11 +4031,22 @@ fn emit_cpp_type_test(
                     format!("{type_name}::make_{k}({arg})")
                 })
                 .collect();
+            // One value at a time, on the heap: a list of them all is on the
+            // stack, too big for large variants (RFC 8727's `Observable`).
             w.line(&format!(
-                "for (const {type_name} &original : {{ {} }}) {{",
-                values.join(", ")
+                "for (std::size_t k_ = 0; k_ < {}; k_++) {{",
+                values.len()
             ));
             w.indent();
+            w.line(&heap_local(&type_name, "original"));
+            w.line("switch (k_) {");
+            for (i, v) in values.iter().enumerate() {
+                // In a function of its own, so one case's temporaries are off
+                // the stack before the next.
+                w.line(&format!("case {i}: [&] {{ original = {v}; }}(); break;"));
+            }
+            w.line("default: break;");
+            w.line("}");
             enum_loop = true;
         }
         TypeDef::Struct(s) => {
@@ -3900,13 +4073,18 @@ fn emit_cpp_type_test(
                 .filter(|f| f.occurrence.is_required() && !is_boxed(&s.name, &f.name))
             {
                 if let TypeRef::Named(n) = &f.ty {
-                    if matches!(module.get(n), Some(TypeDef::Struct(_)))
-                        && needs_items(n, module, 0)
+                    // Any member that fills differently from its default too
+                    // (dgtlrift/cddlc#505).
+                    let x = cpp_filled(n, module, is_heap(_opts));
+                    let differs = x != format!("{}{{}}", to_pascal_case(n));
+                    if counted(n, module)
+                        || matches!(module.get(n), Some(TypeDef::Struct(_)))
+                            && needs_items(n, module, 0)
+                        || differs
                     {
                         w.line(&format!(
-                            "original.{} = {};",
+                            "original.{} = {x};",
                             cddlc_codegen::cpp_ident(&f.name),
-                            cpp_filled(n, module, is_heap(_opts))
                         ));
                     }
                 }
@@ -4128,6 +4306,23 @@ fn emit_cpp_type_test(
                     "original.entries[0] = {{std::string_view(\"k\"), {val}}};"
                 ));
                 w.line("original.count = 1;");
+            }
+        }
+        // The fewest items it needs (`[+ int]`; dgtlrift/cddlc#505).
+        // Each item filled as `cpp_filled` fills it.
+        TypeDef::Array(a) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+            w.line(&heap_local(&type_name, "original"));
+            w.line(&format!(
+                "original = {};",
+                cpp_filled(&a.name, module, is_heap(_opts))
+            ));
+        }
+        // An alias of a type that needs items has them (dgtlrift/cddlc#505).
+        TypeDef::Alias(_) => {
+            w.line(&heap_local(&type_name, "original"));
+            let x = cpp_filled(def.name(), module, is_heap(_opts));
+            if x != format!("{type_name}{{}}") {
+                w.line(&format!("original = {x};"));
             }
         }
         _ => {

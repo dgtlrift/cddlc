@@ -1498,10 +1498,12 @@ fn emit_map_raw(w: &mut IndentWriter, cx: &Cx, s: &StructDef, t: &str) {
             ));
         }
         w.line("}");
-        if cx.opts.dcbor {
-            w.line("$rest = R::sortPairs($rest);");
-        }
         w.line("array_push($m, ...$rest);");
+        // dCBOR: the other entries among the named members, all in the
+        // order of their encoded keys (dgtlrift/cddlc#506).
+        if cx.opts.dcbor {
+            w.line("$m = R::sortPairs($m);");
+        }
     }
     w.line(&format!("return {};", tagged(s.tagged, "R::map($m)")));
     w.dedent();

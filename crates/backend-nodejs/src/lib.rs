@@ -107,11 +107,61 @@ const CBOR_ENCODER_CLASS: &str = r#"class CborEncoder {
   writeBytes(b: Uint8Array): void { this._buf.push(b); }
 
   finish(): Uint8Array {
-    const len = this._buf.reduce((s, c) => s + c.length, 0);
-    const out = new Uint8Array(len); let off = 0;
-    for (const c of this._buf) { out.set(c, off); off += c.length; }
-    return out;
+    const out = $concat(this._buf);
+    return $DCBOR && out.length > 0 ? $dcborItem(out, 0)[0] : out;
   }
+}
+
+function $concat(parts: Uint8Array[]): Uint8Array {
+  const len = parts.reduce((s, c) => s + c.length, 0);
+  const out = new Uint8Array(len); let off = 0;
+  for (const c of parts) { out.set(c, off); off += c.length; }
+  return out;
+}
+
+/** Orders two encodings bytewise, a prefix first. */
+function $bytesCmp(a: Uint8Array, b: Uint8Array): number {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return a.length - b.length;
+}
+
+/** dCBOR (dgtlrift/cddlc#506): the item at b[i] with every map's entries in
+ *  the order of their encoded keys (RFC 8949 §4.2.1), and where it ends. */
+function $dcborItem(b: Uint8Array, i: number): [Uint8Array, number] {
+  const ib = b[i]!, mt = ib >> 5, ai = ib & 31, indef = ai === 31;
+  let j = i + 1, v = ai;
+  if (ai >= 24 && ai <= 27) {
+    const n = 1 << (ai - 24); v = 0;
+    for (let k = 0; k < n; k++) v = v * 256 + b[j + k]!;
+    j += n;
+  }
+  if (mt === 2 || mt === 3) {
+    if (!indef) return [b.subarray(i, j + v), j + v];
+    let k = j;
+    while (b[k] !== 0xff) k = $dcborItem(b, k)[1];
+    return [b.subarray(i, k + 1), k + 1];
+  }
+  if (mt === 4 || mt === 5) {
+    const parts: Uint8Array[] = [b.subarray(i, j)];
+    let k = j;
+    while (indef ? b[k] !== 0xff : parts.length - 1 < v * (mt - 3)) {
+      const [p, n] = $dcborItem(b, k); parts.push(p); k = n;
+    }
+    if (mt === 5) {
+      const es: [Uint8Array, Uint8Array][] = [];
+      for (let x = 1; x < parts.length; x += 2) es.push([parts[x]!, parts[x + 1]!]);
+      es.sort((x, y) => $bytesCmp(x[0], y[0]));
+      parts.length = 1;
+      for (const [x, y] of es) parts.push(x, y);
+    }
+    if (indef) { parts.push(b.subarray(k, k + 1)); k += 1; }
+    return [$concat(parts), k];
+  }
+  if (mt === 6) {
+    const [p, k] = $dcborItem(b, j);
+    return [$concat([b.subarray(i, j), p]), k];
+  }
+  return [b.subarray(i, j), j];
 }"#;
 
 pub struct NodeJsBackend;
@@ -647,6 +697,9 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         } else {
             w.line("import { encode as cborgEncode, decode as cborgDecode } from 'cborg';");
         }
+        w.blank();
+        // dCBOR: the encoder sorts every map's entries (dgtlrift/cddlc#506).
+        w.line(&format!("const $DCBOR = {};", opts.dcbor));
         w.blank();
         // Emit a self-contained streaming CBOR encoder — cborg v4 has no Encoder class.
         for line in CBOR_ENCODER_CLASS.lines() {
@@ -1641,6 +1694,45 @@ fn emit_ts_repeat_check(w: &mut IndentWriter, iname: &str, f: &cddlc_ir::FieldDe
             "if ({n} > {max}) throw new Error({:?});",
             format!("{iname}.{}: has more than {max} items", f.name)
         ));
+    }
+}
+
+/// Throws unless `n` items or entries of an array or a map are within
+/// `occ`'s bounds (`{ + tstr => tstr }`, dgtlrift/cddlc#505): a `DecodeError`
+/// at `at` with what `raw` holds when CBOR's decoder has one.
+fn emit_ts_count_check(
+    w: &mut IndentWriter,
+    occ: &cddlc_ir::Occurrence,
+    n: &str,
+    type_name: &str,
+    of: &str,
+    raw: Option<&str>,
+) {
+    let (min, max) = cddlc_codegen::repeat_bounds(occ);
+    let mut conds = Vec::new();
+    if min > 0 {
+        conds.push((
+            format!("{n} < {min}"),
+            format!("at least {min} {of} ({type_name})"),
+        ));
+    }
+    if let Some(max) = max {
+        conds.push((
+            format!("{n} > {max}"),
+            format!("at most {max} {of} ({type_name})"),
+        ));
+    }
+    for (cond, msg) in conds {
+        match raw {
+            Some(raw) => w.line(&format!(
+                "if ({cond}) throw new DecodeError(at, {}, $diag({raw}));",
+                lit(&msg)
+            )),
+            None => w.line(&format!(
+                "if ({cond}) throw new Error({});",
+                lit(&format!("{type_name}: {msg}"))
+            )),
+        }
     }
 }
 
@@ -3374,6 +3466,7 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
         w.line("const arr: unknown = JSON.parse(new TextDecoder().decode(data));");
         w.line("if (!Array.isArray(arr)) throw new Error('Expected JSON array');");
         emit_flat_chunks(w, flat, &type_name);
+        emit_ts_count_check(w, &a.occurrence, "items.length", &type_name, "items", None);
         let conv = ts_json_decode_expr(&a.element, "item", &format!("{type_name} item"), opts);
         w.line(&format!(
             "return (items as unknown[]).map(item => {conv}) as {type_name};"
@@ -3389,6 +3482,14 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, flat: Option<usize>, opts: &Co
             lit(&format!("an array ({type_name})"))
         ));
         emit_flat_chunks(w, flat, &type_name);
+        emit_ts_count_check(
+            w,
+            &a.occurrence,
+            "items.length",
+            &type_name,
+            "items",
+            Some("arr"),
+        );
         // A repeated group's items are its members, inline: each group is at
         // its first member's index, as the other languages count.
         let index = match flat {
@@ -3499,6 +3600,14 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
         w.line(&format!(
             "if ({is_object}) throw new Error('{type_name}: expected a JSON object');"
         ));
+        emit_ts_count_check(
+            w,
+            &m.occurrence,
+            "Object.keys(obj as object).length",
+            &type_name,
+            "entries",
+            None,
+        );
         let key = ts_json_decode_expr(&m.key_ty, "key", &format!("{type_name} key"), opts);
         let val = ts_json_decode_expr(&m.val_ty, "value", &format!("{type_name} value"), opts);
         // A JSON object's keys are text: an integer key is its digits, and
@@ -3521,6 +3630,14 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenO
             "if ({is_object}) throw new DecodeError(at, {}, $diag(obj));",
             lit(&format!("a map ({type_name})"))
         ));
+        emit_ts_count_check(
+            w,
+            &m.occurrence,
+            "$entries(obj as Record<string, unknown>).length",
+            &type_name,
+            "entries",
+            Some("obj"),
+        );
         let key = ts_convert_expr(&m.key_ty, "key", "at + $seg(key)", opts);
         let val = ts_convert_expr(&m.val_ty, "value", "at + $seg(key)", opts);
         // The keys as decoded: `Object.entries` makes an integer key text.
@@ -4390,7 +4507,7 @@ fn emit_type_tests(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts:
         TypeDef::Struct(s) => emit_struct_tests(w, s, module, opts),
         TypeDef::Enum(e) => emit_enum_tests(w, e, module, opts),
         TypeDef::Alias(a) => emit_alias_tests(w, a, module, opts),
-        TypeDef::Array(a) => emit_array_tests(w, a, opts),
+        TypeDef::Array(a) => emit_array_tests(w, a, module, opts),
         TypeDef::Map(m) => emit_map_tests(w, m, module, opts),
     }
 }
@@ -4746,7 +4863,7 @@ fn emit_alias_tests(w: &mut IndentWriter, a: &AliasDef, module: &IrModule, opts:
     w.line("});");
 }
 
-fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
+fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, module: &IrModule, opts: &CodegenOptions) {
     let type_name = to_pascal_case(&a.name);
     let fname = encode_fn_name(&a.name);
     let dname = decode_fn_name(&a.name);
@@ -4754,9 +4871,19 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
     w.line(&format!("describe('{type_name}', () => {{"));
     w.indent();
 
-    w.line("test('roundtrip empty array', () => {");
-    w.indent();
-    w.line(&format!("const original: {type_name} = [];"));
+    // The items it needs, when it can't be empty (`[+ int]`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&a.occurrence) {
+        w.line("test('roundtrip empty array', () => {");
+        w.indent();
+        w.line(&format!("const original: {type_name} = [];"));
+    } else {
+        w.line("test('roundtrip the items it needs', () => {");
+        w.indent();
+        w.line(&format!(
+            "const original: {type_name} = {};",
+            ts_needed_items(a, module, opts, 1)
+        ));
+    }
     w.line(&format!("const decoded = {dname}({fname}(original));"));
     w.line("expect(decoded).toEqual(original);");
     w.dedent();
@@ -4764,8 +4891,13 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
 
     w.dedent();
     w.line("});");
+}
 
-    let _ = opts; // suppress unused warning
+/// A test value of an array with the fewest items it needs.
+fn ts_needed_items(a: &ArrayDef, module: &IrModule, opts: &CodegenOptions, depth: usize) -> String {
+    let item = ts_valid_constrained_value(&[], &a.element, module, opts, depth + 1);
+    let count = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+    format!("[{}]", vec![item; count].join(", "))
 }
 
 fn emit_map_tests(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &CodegenOptions) {
@@ -4775,14 +4907,17 @@ fn emit_map_tests(w: &mut IndentWriter, m: &MapDef, module: &IrModule, opts: &Co
 
     w.line(&format!("describe('{type_name}', () => {{"));
     w.indent();
-    w.line("test('roundtrip empty map', () => {");
-    w.indent();
-    w.line(&format!("const original: {type_name} = new Map();"));
-    w.line(&format!("const decoded = {dname}({fname}(original));"));
-    w.line("expect(decoded).toEqual(original);");
-    w.dedent();
-    w.line("});");
-    w.blank();
+    // Not when it needs entries (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&m.occurrence) {
+        w.line("test('roundtrip empty map', () => {");
+        w.indent();
+        w.line(&format!("const original: {type_name} = new Map();"));
+        w.line(&format!("const decoded = {dname}({fname}(original));"));
+        w.line("expect(decoded).toEqual(original);");
+        w.dedent();
+        w.line("});");
+        w.blank();
+    }
     w.line("test('roundtrip one entry', () => {");
     w.indent();
     w.line(&format!(
@@ -5043,7 +5178,8 @@ fn ts_named_value(
                 inner
             }
         }
-        Some(TypeDef::Array(_)) => "[]".into(),
+        // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
+        Some(TypeDef::Array(a)) => ts_needed_items(a, module, opts, depth),
         Some(TypeDef::Map(m)) => ts_map_value(m, module, opts, explicit, depth),
         None => fallback,
     }
@@ -5089,7 +5225,13 @@ fn shallow_struct_value(
     depth: usize,
     levels: usize,
 ) -> Option<String> {
-    if !s.more_rests.is_empty() || s.rest.is_some() || levels == 0 {
+    // A computed member that may be empty is an empty `Map` (RFC 9052's
+    // `header_map`, `* label => values`; dgtlrift/cddlc#505).
+    let rest_empty = s
+        .rest
+        .iter()
+        .all(|r| cddlc_ir::member_bounds(&r.occurrence).0 == 0);
+    if !s.more_rests.is_empty() || !rest_empty || levels == 0 {
         return None;
     }
     let mut members = Vec::new();
@@ -5135,6 +5277,9 @@ fn shallow_struct_value(
             }
         };
         members.push(format!("{}: {value}", to_snake_case(&f.name)));
+    }
+    if let Some(r) = &s.rest {
+        members.push(format!("{}: new Map()", to_snake_case(&r.name)));
     }
     Some(format!(
         "{{ {} }} as {}",
