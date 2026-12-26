@@ -6493,12 +6493,14 @@ fn sized_for(constraints: &[Constraint], opts: &CodegenOptions) -> CodegenOption
     out
 }
 
-/// Whether a type has a `float16`, which minicbor reads and writes with its
+/// Whether a type has a `float16` or a `float` (any width), which minicbor reads with its
 /// `half` feature (dgtlrift/cddlc#137).
 fn module_has_float16(module: &IrModule) -> bool {
     fn has(t: &TypeRef) -> bool {
         match t {
-            TypeRef::Primitive(Primitive::Float16) => true,
+            // `float` is any width: minicbor reads a float16 with `half`
+            // (dgtlrift/cddlc#504).
+            TypeRef::Primitive(Primitive::Float16 | Primitive::Float) => true,
             TypeRef::Tagged(_, i) => has(i),
             TypeRef::Choice(cs) => cs.iter().any(has),
             _ => false,

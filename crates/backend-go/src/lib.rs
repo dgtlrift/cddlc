@@ -955,7 +955,14 @@ func located(d []byte, err error) error {
 }
 
 var encMode = func() cbor.EncMode {
-	m, err := cbor.EncOptions{NilContainers: cbor.NilContainerAsEmpty}.EncMode()
+	// A float32 or float64 member keeps its width for infinity and NaN too:
+	// the defaults write them as float16, which the schema's #7.26 or #7.27
+	// doesn't match (dgtlrift/cddlc#504).
+	m, err := cbor.EncOptions{
+		NilContainers: cbor.NilContainerAsEmpty,
+		InfConvert:    cbor.InfConvertNone,
+		NaNConvert:    cbor.NaNConvertNone,
+	}.EncMode()
 	if err != nil {
 		panic(err)
 	}
