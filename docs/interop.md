@@ -179,6 +179,35 @@ and entry is read inside `Cddl.step`, which adds its step, and `T.decode` finds 
 offset (`Cddl.decodeAs`). Node.js's JSON
 decoder doesn't either: its errors name the member, as before.
 
+## Test instances
+
+`scripts/instances.py` writes a stored set of values for every type of a
+schema, valid and invalid, that any language's application can decode on any
+machine (dgtlrift/cddlc#165):
+
+```bash
+scripts/instances.py crates/backend-buildtest/schemas/records.cddl --out target/instances/records \
+    [--types shape,point] [--seed 1] [--count 10] [--negatives 5]
+# instances: records.cddl: 7 types, 75 valid, 35 invalid: target/instances/records/instances.json
+```
+
+- **Valid instances:** the minimal value (`cddlc sample --minimal`), then one from each seed,
+  `--seed` to `--seed + --count - 1` (`cddlc sample --seed`). These cover each choice
+  alternative, optional members present and absent, repeat counts past the minimum, and numbers
+  and text at their edges. Each distinct value is kept once.
+- **Invalid instances:** valid ones broken one way each. A leaf or container gets an item of
+  another type, a map member is left out, or an unknown member is added
+  (`scripts/decode-errors.py`'s breakages). Each is kept only if `cddlc validate` rejects it.
+  At most two come from any one valid value. Every decoder must reject them.
+- **Each instance** has its CBOR (hex), its diagnostic notation, and, where JSON can hold it,
+  `cddlc sample --format json`'s description. The JSON drops tags, so the CBOR is what's
+  compared. Each instance also has the seed it came from (null for the minimal value).
+- **The set** records the schema's path (with `/`), its SHA-256 and size, and the cddlc that
+  made it. The same schema, seeds and cddlc give the same file on every platform.
+
+A type `cddlc sample` has no value of (a group rule, say) is listed under `skipped`, with
+the reason.
+
 ## The matrix
 
 `scripts/refapp-matrix.py` builds each language's application for one schema
