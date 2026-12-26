@@ -1,8 +1,8 @@
 //! The contract's client requests against one server URI, on coap-rs.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use coap::client::{CoAPClient, ObserveMessage, UdpCoAPClient};
 use coap::dtls::{DtlsConnection, UdpDtlsConfig};
@@ -69,6 +69,17 @@ pub struct Client {
     /// Tokens: a random base, and a count of requests.
     token_base: u64,
     tokens: AtomicU64,
+    /// How long coap-rs waits for a response.
+    timeout: Duration,
+}
+
+/// Prints one of the first few diagnostics (to stderr, the load test's log):
+/// enough to show what went wrong without a line per request under load.
+fn diagnose(what: std::fmt::Arguments) {
+    static PRINTED: AtomicUsize = AtomicUsize::new(0);
+    if PRINTED.fetch_add(1, Ordering::Relaxed) < 10 {
+        eprintln!("{what}");
+    }
 }
 
 /// Stops an observation that `observe_start` began.
@@ -126,6 +137,7 @@ impl Client {
                     .finish()
             },
             tokens: AtomicU64::new(0),
+            timeout,
         })
     }
 
@@ -165,10 +177,27 @@ impl Client {
             req.message = protected;
             ex
         });
+        let token = req.message.get_token().to_vec();
+        let t0 = Instant::now();
         let r = match &self.inner {
             Inner::Udp(c) => c.send(req).await,
             Inner::Dtls(c) => c.send(req).await,
         };
+        // coap-rs reports TimedOut also when the exchange's channel closes
+        // before any response (its synchronizer dropped the sender): that's
+        // no timeout, and it answers at once.
+        if let Err(e) = &r {
+            let took = t0.elapsed();
+            if e.kind() == std::io::ErrorKind::TimedOut && took < self.timeout / 2 {
+                let why = format!(
+                    "no response after {} ms (token {}): the exchange ended early, not a timeout",
+                    took.as_millis(),
+                    hex(&token)
+                );
+                diagnose(format_args!("{why}"));
+                return Err(Reply::failed(why));
+            }
+        }
         match r {
             Ok(resp) => match (&self.oscore, ex) {
                 (Some(o), Some(ex)) => o
@@ -345,11 +374,19 @@ impl Client {
 fn handler_of(
     mut on: impl FnMut(Reply) + Send + 'static,
 ) -> impl FnMut(std::io::Result<Packet>) + Send + 'static {
-    move |m| {
-        if let Ok(p) = m {
+    move |m| match m {
+        Ok(p) => {
             if matches!(p.header.code, MessageClass::Response(_)) {
                 on(Reply::of(&p));
             }
         }
+        // The observation's channel failed: coap-rs's receive loop ended,
+        // or a notification's Block2 transfer did.
+        Err(e) => diagnose(format_args!("observe: {e}")),
     }
+}
+
+/// Bytes as lower-case hex.
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
