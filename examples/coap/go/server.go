@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -275,6 +276,10 @@ func (d *Device) notify(key string, o *observer) {
 		}
 		d.mu.Lock()
 		if err != nil {
+			if o.conn.Context().Err() == nil {
+				// The connection is still up: not a client that has gone.
+				logNotifyFailure(key, len(payload), err)
+			}
 			if d.observers[key] == o {
 				delete(d.observers, key)
 			}
@@ -288,6 +293,18 @@ func (d *Device) notify(key string, o *observer) {
 			return
 		}
 		d.mu.Unlock()
+	}
+}
+
+// notifyFailures counts failed notifications on connections still open, so
+// the log shows the first few (why an observer stopped hearing) without one
+// line per change under load. A client that left without deregistering
+// fails its notifications too, and isn't logged.
+var notifyFailures atomic.Int64
+
+func logNotifyFailure(key string, size int, err error) {
+	if n := notifyFailures.Add(1); n <= 50 {
+		fmt.Fprintf(os.Stderr, "notify %s (%d bytes): %v; observer dropped\n", key, size, err)
 	}
 }
 

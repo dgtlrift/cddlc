@@ -255,12 +255,20 @@ jobs:
       # Each app's load test against every app's server, 2 s per transport:
       # that it holds up and every response decodes, not how fast (shared
       # runners). On a failure, the failing phases' full LOAD lines (with
-      # first_error), which the summary leaves out, and the log of any load
-      # test that printed no result.
+      # first_error), which the summary leaves out, with the end of the
+      # client's and the server's logs; and the log of any load test that
+      # printed no result.
       if: matrix.lang == 'java'
       run: |
         examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 -o "$RUNNER_TEMP/load-run" java python go c rust \
           || { grep -h 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv"
+               # load.tsv: scenario, server, client, phase (transport/feature).
+               grep 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv" | awk -F'\t' '{ split($4, p, "[/ ]"); print $2, $3, p[1] }' | sort -u |
+                 while read -r sv cl t; do
+                   for log in "$RUNNER_TEMP/load-run/logs/load-$sv-$cl-$t.log" "$RUNNER_TEMP/load-run/logs/load-$sv-server.log"; do
+                     echo "== $log"; tail -n 200 "$log"
+                   done
+                 done
                # A load test that printed nothing (a hang, stopped by run.sh's
                # timeout, or a crash): the end of its log.
                grep -ho 'no result (see [^)]*)' "$RUNNER_TEMP/load-run/summary.txt" | sed 's/.*see //; s/)$//' |
