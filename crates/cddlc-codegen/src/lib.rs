@@ -46,7 +46,7 @@ pub use emit::{
     reaches_itself, record_backtracks, record_member_bounds, record_optionals_before,
     record_repeated, rename_types, repeat_bounds, reserved_renames, rest_keys_are_text,
     rust_field_ident, rust_reserved_renames, same_map_shape, to_pascal_case, to_screaming_snake,
-    to_snake_case, unclash_type_names, with_source_docs, DocStyle, IndentWriter,
+    to_snake_case, unclash_type_names, with_source_docs, DocStyle, IndentWriter, C_DCBOR_SORT,
 };
 pub use regexp::{
     constrained_sample, regexp_for_javascript, regexp_sample, regexp_text_mismatch,

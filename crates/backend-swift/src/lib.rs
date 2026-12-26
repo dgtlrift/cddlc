@@ -1821,10 +1821,12 @@ fn emit_map_items(
         ));
     }
     if !rests.is_empty() {
-        if cx.opts.dcbor {
-            w.line("rest = try Cddl.sortPairs(rest)");
-        }
         w.line("m += rest");
+        // dCBOR: the other entries among the named members, all in the
+        // order of their encoded keys (dgtlrift/cddlc#506).
+        if cx.opts.dcbor {
+            w.line("m = try Cddl.sortPairs(m)");
+        }
     }
     w.line(&format!("return {}", tagged(s.tagged, "Cddl.map(m)")));
     w.dedent();

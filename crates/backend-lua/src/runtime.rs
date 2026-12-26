@@ -115,10 +115,17 @@ function R.unknown(m, k, at) fail(at, "unknown member " .. k, m[k], "no other me
 
 function R.uint(n) return { k = "uint", v = n } end
 function R.int(n) if n < 0 then return { k = "nint", v = n } end return { k = "uint", v = n } end
-function R.f32(x) return { k = "float", v = x + 0.0, w = 32 } end
+-- A number as a float: an integer converted, a float kept (`x + 0.0` would
+-- make -0.0 into 0.0).
+function R.tofloat(x)
+  if math.type(x) == "integer" then return x + 0.0 end
+  return x
+end
+
+function R.f32(x) return { k = "float", v = R.tofloat(x), w = 32 } end
 -- A float16 (JSON: a number); CBOR's codec writes it at 16 bits.
-function R.f16(x) return { k = "float", v = x + 0.0, w = 32 } end
-function R.f64(x) return { k = "float", v = x + 0.0, w = 64 } end
+function R.f16(x) return { k = "float", v = R.tofloat(x), w = 32 } end
+function R.f64(x) return { k = "float", v = R.tofloat(x), w = 64 } end
 function R.bool(b) return { k = "bool", v = b } end
 function R.null() return { k = "null" } end
 function R.text(s) return { k = "text", v = s } end
@@ -531,6 +538,15 @@ local function head(major, n)
   return schar(m | 27) .. spack(">i8", n) -- the 64-bit pattern
 end
 
+-- Whether a's bytes come before b's (string comparison follows the locale).
+local function bytes_less(a, b)
+  for i = 1, math.min(#a, #b) do
+    local x, y = a:byte(i), b:byte(i)
+    if x ~= y then return x < y end
+  end
+  return #a < #b
+end
+
 local function enc(item, out)
   local k = item.k
   if k == "uint" then
@@ -556,15 +572,32 @@ local function enc(item, out)
     for _, x in ipairs(item.v) do enc(x, out) end
   elseif k == "map" then
     out[#out + 1] = head(5, #item.v)
+    -- dCBOR: the entries in the order of their encoded keys (dgtlrift/cddlc#506).
+    local es = R.dcbor and {} or nil
     for _, p in ipairs(item.v) do
+      local o = es and {} or out
       -- A key is text, or an integer key as an item (dgtlrift/cddlc#176).
       if type(p[1]) == "table" then
-        enc(p[1], out)
+        enc(p[1], o)
       else
-        out[#out + 1] = head(3, #p[1])
-        out[#out + 1] = p[1]
+        o[#o + 1] = head(3, #p[1])
+        o[#o + 1] = p[1]
       end
-      enc(p[2], out)
+      if es then
+        local key = table.concat(o)
+        o = {}
+        enc(p[2], o)
+        es[#es + 1] = { key, table.concat(o) }
+      else
+        enc(p[2], out)
+      end
+    end
+    if es then
+      table.sort(es, function(a, b) return bytes_less(a[1], b[1]) end)
+      for _, e in ipairs(es) do
+        out[#out + 1] = e[1]
+        out[#out + 1] = e[2]
+      end
     end
   elseif k == "tag" then
     out[#out + 1] = head(6, item.n)
@@ -628,7 +661,7 @@ end
 
 --- A float16 member: written as a CBOR float16 (dgtlrift/cddlc#137).
 function R.f16(x)
-  local b = half_bits(x + 0.0)
+  local b = half_bits(R.tofloat(x))
   return { k = "float", v = half(b), w = 16, bits = b }
 end
 

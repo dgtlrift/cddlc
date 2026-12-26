@@ -1,5 +1,5 @@
 //! A float is written at the width its CDDL gives it, as the other languages
-//! write it, not in nanocbor's shortest form; `--dcbor` keeps the shortest.
+//! write it, not in nanocbor's shortest form, with `--dcbor` too.
 
 use std::path::PathBuf;
 
@@ -30,9 +30,11 @@ fn floats_keep_their_width() {
     assert!(all.contains("nanocbor_fmt_float(enc, "), "{all}");
 }
 
+/// With `--dcbor` too: a float64 member takes no shorter float
+/// (dgtlrift/cddlc#506).
 #[test]
-fn dcbor_floats_are_shortest() {
+fn dcbor_floats_keep_their_width() {
     let all = generate(true);
-    assert!(!all.contains("cddlc_fmt_float32"), "{all}");
-    assert!(all.contains("nanocbor_fmt_double(enc, "), "{all}");
+    assert!(all.contains("cddlc_fmt_float32(enc, "), "{all}");
+    assert!(!all.contains("nanocbor_fmt_double(enc, "), "{all}");
 }

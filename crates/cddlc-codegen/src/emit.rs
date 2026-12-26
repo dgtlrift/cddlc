@@ -1911,3 +1911,127 @@ pub fn csharp_variant_name(name: &str) -> String {
         p
     }
 }
+
+/// C (and C++) that puts every map's entries in an encoded item in the order
+/// of their encoded keys, in place and without allocating: dCBOR's order
+/// (RFC 8949 §4.2.1; dgtlrift/cddlc#506). nanocbor writes a map's entries as
+/// they're given, so the C and C++ backends sort what a table or a struct with
+/// other entries wrote. `cddlc_dcbor_sort(buf, len)` sorts the item in `buf`.
+pub const C_DCBOR_SORT: &str = r#"/* dCBOR (dgtlrift/cddlc#506): an item's head, its argument and where its
+ * content starts; false past len or on a reserved head. */
+static inline bool cddlc_dcbor_head(const uint8_t *b, size_t i, size_t len,
+                                    uint8_t *mt, uint64_t *v, bool *indef, size_t *j)
+{
+    if (i >= len) return false;
+    uint8_t ai = (uint8_t)(b[i] & 31);
+    *mt = (uint8_t)(b[i] >> 5);
+    *indef = ai == 31;
+    *v = ai;
+    *j = i + 1;
+    if (ai >= 24 && ai <= 27) {
+        size_t n = (size_t)1 << (ai - 24);
+        if (n > len - *j) return false;
+        *v = 0;
+        for (size_t k = 0; k < n; k++) *v = (*v << 8) | b[*j + k];
+        *j += n;
+    } else if (ai > 27 && ai < 31) {
+        return false;
+    }
+    return true;
+}
+
+/* Where the item at b[i] ends, or 0 if it isn't whole. */
+static inline size_t cddlc_dcbor_end(const uint8_t *b, size_t i, size_t len)
+{
+    uint8_t mt; uint64_t v; bool indef; size_t j;
+    if (!cddlc_dcbor_head(b, i, len, &mt, &v, &indef, &j)) return 0;
+    if (indef && mt != 7) {
+        size_t k = j;
+        while (k < len && b[k] != 0xff) {
+            k = cddlc_dcbor_end(b, k, len);
+            if (k == 0) return 0;
+        }
+        return k < len ? k + 1 : 0;
+    }
+    switch (mt) {
+    case 2: case 3:
+        return v <= len - j ? j + (size_t)v : 0;
+    case 4: case 5: {
+        size_t k = j;
+        for (uint64_t x = 0; x < (mt == 4 ? v : 2 * v); x++) {
+            k = cddlc_dcbor_end(b, k, len);
+            if (k == 0) return 0;
+        }
+        return k;
+    }
+    case 6:
+        return cddlc_dcbor_end(b, j, len);
+    default:
+        return j;
+    }
+}
+
+static inline void cddlc_dcbor_reverse(uint8_t *b, size_t lo, size_t hi)
+{
+    while (hi > lo + 1) {
+        hi--;
+        uint8_t t = b[lo]; b[lo] = b[hi]; b[hi] = t;
+        lo++;
+    }
+}
+
+/* Whether the key in [a, ae) comes after the one in [c, ce). */
+static inline bool cddlc_dcbor_after(const uint8_t *b, size_t a, size_t ae, size_t c, size_t ce)
+{
+    size_t n = ae - a < ce - c ? ae - a : ce - c;
+    int d = memcmp(b + a, b + c, n);
+    return d > 0 || (d == 0 && ae - a > ce - c);
+}
+
+/* Sorts the maps in the item at b[i], nested ones first; returns its end,
+ * or 0 if it isn't whole. */
+static inline size_t cddlc_dcbor_sort_at(uint8_t *b, size_t i, size_t len)
+{
+    uint8_t mt; uint64_t v; bool indef; size_t j;
+    size_t end = cddlc_dcbor_end(b, i, len);
+    if (end == 0 || !cddlc_dcbor_head(b, i, len, &mt, &v, &indef, &j)) return 0;
+    if (mt == 6) {
+        (void)cddlc_dcbor_sort_at(b, j, len);
+    } else if (mt == 4 || mt == 5) {
+        /* The items, each sorted, and how many entries there are. */
+        uint64_t items = 0;
+        for (size_t k = j; indef ? b[k] != 0xff : items < (mt == 4 ? v : 2 * v); items++) {
+            k = cddlc_dcbor_sort_at(b, k, len);
+        }
+        if (mt == 5) {
+            /* Bubble sort, an entry swapped with the next by rotating them. */
+            bool swapped = true;
+            while (swapped) {
+                swapped = false;
+                size_t a = j;
+                for (uint64_t x = 0; x + 1 < items / 2; x++) {
+                    size_t ak = cddlc_dcbor_end(b, a, len);
+                    size_t c = cddlc_dcbor_end(b, ak, len);
+                    size_t ck = cddlc_dcbor_end(b, c, len);
+                    size_t ce = cddlc_dcbor_end(b, ck, len);
+                    if (cddlc_dcbor_after(b, a, ak, c, ck)) {
+                        cddlc_dcbor_reverse(b, a, c);
+                        cddlc_dcbor_reverse(b, c, ce);
+                        cddlc_dcbor_reverse(b, a, ce);
+                        a += ce - c;
+                        swapped = true;
+                    } else {
+                        a = c;
+                    }
+                }
+            }
+        }
+    }
+    return end;
+}
+
+/* Puts every map's entries in the item in buf in dCBOR's order. */
+static inline void cddlc_dcbor_sort(uint8_t *buf, size_t len)
+{
+    if (buf != NULL && len > 0) (void)cddlc_dcbor_sort_at(buf, 0, len);
+}"#;

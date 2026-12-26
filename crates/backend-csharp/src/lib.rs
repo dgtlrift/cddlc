@@ -1560,6 +1560,26 @@ fn emit_record_json_converter(
     w.line("}");
 }
 
+/// `Encode` for a map whose entries aren't in a fixed order (a table, other
+/// entries): with `--dcbor`, it writes them to its own writer and passes them
+/// on sorted (dgtlrift/cddlc#506). The body that follows is `EncodeEntries`.
+fn emit_cs_encode_head(w: &mut IndentWriter, sorted: bool) {
+    if sorted {
+        w.line("public void Encode(CborWriter writer)");
+        w.line("{");
+        w.indent();
+        w.line("var inner = new CborWriter(CborConformanceMode.Lax);");
+        w.line("EncodeEntries(inner);");
+        w.line("writer.WriteEncodedValue(Cddl_.DcborSorted(inner.Encode()));");
+        w.dedent();
+        w.line("}");
+        w.blank();
+        w.line("private void EncodeEntries(CborWriter writer)");
+    } else {
+        w.line("public void Encode(CborWriter writer)");
+    }
+}
+
 fn emit_struct_encode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions) {
     if opts.is_json() {
         w.line("public byte[] ToJson()");
@@ -1581,7 +1601,10 @@ fn emit_struct_encode(w: &mut IndentWriter, s: &StructDef, opts: &CodegenOptions
         .map(|f| format!(" + (this.{} is not null ? 1 : 0)", to_pascal_case(&f.name)))
         .collect();
 
-    w.line("public void Encode(CborWriter writer)");
+    emit_cs_encode_head(
+        w,
+        opts.dcbor && (s.rest.is_some() || !s.more_rests.is_empty()),
+    );
     w.line("{");
     w.indent();
 
@@ -3333,7 +3356,7 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         w.dedent();
         w.line("}");
     } else {
-        w.line("public void Encode(CborWriter writer)");
+        emit_cs_encode_head(w, opts.dcbor);
         w.line("{");
         w.indent();
         if let Some(tag) = m.tagged {
@@ -3766,12 +3789,12 @@ fn cs_base(ty: &TypeRef) -> &TypeRef {
 }
 
 /// Floats are written at their CDDL width (`float32` as four bytes), as the
-/// other backends write them; CborWriter alone would write the shortest
-/// form, which only dCBOR asks for.
-fn cs_encode_call(p: &Primitive, expr: &str, opts: &CodegenOptions) -> String {
+/// other backends write them, in dCBOR too: a `float64` member takes no
+/// shorter float (dgtlrift/cddlc#506). CborWriter alone writes the shortest.
+fn cs_encode_call(p: &Primitive, expr: &str, _opts: &CodegenOptions) -> String {
     match p {
-        Primitive::Float32 if !opts.dcbor => format!("Cddl_.WriteFloat32(writer, {expr})"),
-        Primitive::Float64 | Primitive::Float if !opts.dcbor => {
+        Primitive::Float32 => format!("Cddl_.WriteFloat32(writer, {expr})"),
+        Primitive::Float64 | Primitive::Float => {
             format!("Cddl_.WriteFloat64(writer, {expr})")
         }
         Primitive::Bool => format!("writer.WriteBoolean({expr})"),
@@ -3780,8 +3803,6 @@ fn cs_encode_call(p: &Primitive, expr: &str, opts: &CodegenOptions) -> String {
         Primitive::Uint => format!("writer.WriteUInt64({expr})"),
         Primitive::Int => format!("writer.WriteInt64({expr})"),
         Primitive::Float16 => format!("writer.WriteHalf((Half){expr})"),
-        Primitive::Float32 => format!("writer.WriteSingle({expr})"),
-        Primitive::Float64 | Primitive::Float => format!("writer.WriteDouble({expr})"),
         Primitive::Tstr => format!("writer.WriteTextString({expr})"),
         Primitive::Bstr => format!("writer.WriteByteString({expr})"),
         // The encoded item, written back unchanged (dgtlrift/cddlc#178).
@@ -3839,6 +3860,78 @@ fn emit_cbor_helpers(w: &mut IndentWriter, matched: bool) {
         "        var w = new CborWriter(CborConformanceMode.Lax);",
         "        encode(w);",
         "        return w.Encode();",
+        "    }",
+        "",
+        "    /// <summary>dCBOR (dgtlrift/cddlc#506): the item with every map's entries",
+        "    /// in the order of their encoded keys (RFC 8949 §4.2.1).</summary>",
+        "    public static byte[] DcborSorted(byte[] b) => DcborItem(b, 0, out _);",
+        "",
+        "    static byte[] DcborItem(byte[] b, int i, out int end)",
+        "    {",
+        "        int mt = b[i] >> 5, ai = b[i] & 31, j = i + 1;",
+        "        bool indef = ai == 31;",
+        "        ulong v = (ulong)ai;",
+        "        if (ai >= 24 && ai <= 27)",
+        "        {",
+        "            int n = 1 << (ai - 24);",
+        "            v = 0;",
+        "            for (int x = 0; x < n; x++) v = (v << 8) | b[j + x];",
+        "            j += n;",
+        "        }",
+        "        if (mt == 2 || mt == 3)",
+        "        {",
+        "            int k = j;",
+        "            if (indef)",
+        "            {",
+        "                while (b[k] != 0xff) { DcborItem(b, k, out int next); k = next; }",
+        "                k++;",
+        "            }",
+        "            else",
+        "            {",
+        "                k = j + (int)v;",
+        "            }",
+        "            end = k;",
+        "            return b[i..k];",
+        "        }",
+        "        if (mt == 4 || mt == 5)",
+        "        {",
+        "            var parts = new List<byte[]>();",
+        "            int k = j;",
+        "            while (indef ? b[k] != 0xff : (ulong)parts.Count < v * (ulong)(mt - 3))",
+        "            {",
+        "                parts.Add(DcborItem(b, k, out int next));",
+        "                k = next;",
+        "            }",
+        "            if (mt == 5)",
+        "            {",
+        "                var es = new List<(byte[] Key, byte[] Value)>();",
+        "                for (int x = 0; x < parts.Count; x += 2) es.Add((parts[x], parts[x + 1]));",
+        "                es.Sort((x, y) => x.Key.AsSpan().SequenceCompareTo(y.Key));",
+        "                parts.Clear();",
+        "                foreach (var e in es) { parts.Add(e.Key); parts.Add(e.Value); }",
+        "            }",
+        "            if (indef) { parts.Add(new byte[] { 0xff }); k++; }",
+        "            parts.Insert(0, b[i..j]);",
+        "            end = k;",
+        "            return Concat(parts);",
+        "        }",
+        "        if (mt == 6)",
+        "        {",
+        "            var inner = DcborItem(b, j, out end);",
+        "            return Concat(new List<byte[]> { b[i..j], inner });",
+        "        }",
+        "        end = j;",
+        "        return b[i..j];",
+        "    }",
+        "",
+        "    static byte[] Concat(List<byte[]> parts)",
+        "    {",
+        "        int len = 0;",
+        "        foreach (var p in parts) len += p.Length;",
+        "        var o = new byte[len];",
+        "        int off = 0;",
+        "        foreach (var p in parts) { p.CopyTo(o, off); off += p.Length; }",
+        "        return o;",
         "    }",
         "",
         "    /// <summary>Whether two encodings are the same: a choice's equality, as",

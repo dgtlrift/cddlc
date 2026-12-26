@@ -1,6 +1,6 @@
 //! A `float64` / `float` is written at 8 bytes, as C++ and C# write it: cbor2
-//! shortens +-inf and NaN to a half, so `_f64` writes those itself. dCBOR
-//! keeps the shortest form.
+//! shortens +-inf and NaN to a half, so `_f64` writes those itself, with
+//! `--dcbor` too (dgtlrift/cddlc#506).
 
 use std::path::PathBuf;
 
@@ -33,8 +33,10 @@ fn float64_keeps_its_width() {
     assert!(py.contains("m[\"d\"] = _f32(self.d)"), "{py}");
 }
 
+/// With `--dcbor` too: a float64 member takes no shorter float, which cbor2
+/// writes for infinity and NaN (dgtlrift/cddlc#506).
 #[test]
-fn dcbor_keeps_the_shortest_form() {
+fn dcbor_keeps_the_width() {
     let py = source(true);
-    assert!(py.contains("m[\"a\"] = self.a"), "{py}");
+    assert!(py.contains("m[\"a\"] = _f64(self.a)"), "{py}");
 }

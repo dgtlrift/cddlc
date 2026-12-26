@@ -47,7 +47,6 @@ impl Backend for CppBackend {
         }
         // The members and variants held in a `Box` (dgtlrift/cddlc#156).
         BOXED.with(|b| *b.borrow_mut() = boxed_items(module, opts));
-        DCBOR.with(|d| d.set(opts.dcbor));
         let name = module.name.as_str();
         let fmt_tag = if opts.is_json() { "json" } else { "cbor" };
         let crate_dir = format!("{name}-{fmt_tag}-cpp");
@@ -314,9 +313,11 @@ fn emit_header(module: &IrModule, opts: &CodegenOptions) -> String {
         w.blank();
     }
 
-    if !opts.dcbor {
+    {
         // nanocbor writes a float in the shortest form that keeps its value;
-        // these keep the width the CDDL gives it, as the other languages do.
+        // these keep the width the CDDL gives it, as the other languages do,
+        // with `--dcbor` too: a float64 member takes no shorter float
+        // (dgtlrift/cddlc#506).
         for (name, ty, bits, head, n) in [
             ("cddlc_fmt_float32", "float", "uint32_t", "0xfa", 4),
             ("cddlc_fmt_float64", "double", "uint64_t", "0xfb", 8),
@@ -943,9 +944,24 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         w.line(&l);
     }
     w.line(&format!("#include \"{name}.hpp\""));
+    // dCBOR: maps in their keys' order (dgtlrift/cddlc#506).
+    let dcbor = opts.dcbor && !opts.is_json();
+    if dcbor {
+        w.line("#include <string.h>");
+    }
     w.blank();
     w.line(&format!("namespace {ns} {{"));
     w.blank();
+    if dcbor {
+        for l in cddlc_codegen::C_DCBOR_SORT.lines() {
+            if l.is_empty() {
+                w.blank();
+            } else {
+                w.line(l);
+            }
+        }
+        w.blank();
+    }
 
     for (_, def) in &module.types {
         w.blank();
@@ -1588,9 +1604,6 @@ fn recursive_types(module: &IrModule) -> std::collections::HashSet<String> {
 thread_local! {
     /// The types in a cycle (`recursive_types`). Set for each `generate`.
     static RECURSIVE: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
-    /// `--dcbor`: floats in their shortest form, as nanocbor writes them;
-    /// otherwise at their CDDL width. Set for each `generate`.
-    static DCBOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The members and variants held in a `Box`, as (owner, item) names: set
     /// for each `generate`.
     static BOXED: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
@@ -2115,13 +2128,34 @@ fn emit_encode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
         "int encode(nanocbor_encoder_t *enc, const {type_name} &val) {{"
     ));
     w.indent();
+    // dCBOR: a table's entries, and other entries among the named members,
+    // aren't in a fixed order. Written to a buffer, they're sorted there
+    // after; a stream encoder's aren't (dgtlrift/cddlc#506).
+    let sorted = opts.dcbor
+        && !opts.is_json()
+        && match def {
+            TypeDef::Map(_) => true,
+            TypeDef::Struct(s) => {
+                s.encoding == cddlc_ir::StructEncoding::Map
+                    && (s.rest.is_some() || !s.more_rests.is_empty())
+            }
+            _ => false,
+        };
+    if sorted {
+        w.line("const size_t len0 = enc->len;");
+        w.line("uint8_t *const p0 = enc->cur;");
+        w.line("const int rc = [&]() -> int {");
+        w.indent();
+    }
 
     match def {
         TypeDef::Struct(s) => {
             if let Some(tag) = s.tagged {
                 w.line(&format!("nanocbor_fmt_tag(enc, {});", tag.0));
             }
-            let fields: Vec<_> = if opts.dcbor {
+            // dCBOR: a map's members in their keys' order; a record's stay in
+            // the array's order.
+            let fields: Vec<_> = if opts.dcbor && s.encoding == cddlc_ir::StructEncoding::Map {
                 let mut fs: Vec<_> = s.fields.iter().collect();
                 fs.sort_by(|a, b| cddlc_codegen::dcbor_key_order(a, b));
                 fs
@@ -2417,6 +2451,14 @@ fn emit_encode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
         }
     }
 
+    if sorted {
+        w.dedent();
+        w.line("}();");
+        w.line("if (rc == NANOCBOR_OK && p0 != nullptr && static_cast<size_t>(enc->cur - p0) == enc->len - len0) {");
+        w.line("    cddlc_dcbor_sort(p0, enc->len - len0);");
+        w.line("}");
+        w.line("return rc;");
+    }
     w.dedent();
     w.line("}");
 }
@@ -2474,8 +2516,6 @@ fn cpp_encode_call(p: &Primitive, expr: &str) -> String {
         Primitive::Int       => format!("nanocbor_fmt_int(enc, {expr})"),
         // A float16 is written as nanocbor shortens it: a half when exact.
         Primitive::Float16 => format!("nanocbor_fmt_float(enc, {expr})"),
-        Primitive::Float32 if DCBOR.with(|d| d.get()) => format!("nanocbor_fmt_float(enc, {expr})"),
-        Primitive::Float64 | Primitive::Float if DCBOR.with(|d| d.get()) => format!("nanocbor_fmt_double(enc, {expr})"),
         Primitive::Float32 => format!("cddlc_fmt_float32(enc, {expr})"),
         Primitive::Float64 | Primitive::Float => format!("cddlc_fmt_float64(enc, {expr})"),
         Primitive::Tstr      => format!("nanocbor_put_tstrn(enc, {expr}.data(), {expr}.size())"),

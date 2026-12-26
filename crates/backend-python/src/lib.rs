@@ -106,6 +106,47 @@ where = ["src"]
 // and validation). `encode()` / `decode()` only add the format, so nested types,
 // tags and JSON's base64url bytes are handled in one place (dgtlrift/cddlc#48).
 
+/// dCBOR (`--dcbor`; dgtlrift/cddlc#506): every map's entries in the order of
+/// their encoded keys (RFC 8949 §4.2.1), a table's and other entries' too,
+/// which cbor2 writes in the dict's order. It replaces `_dumps`.
+const DCBOR_HELPERS: &str = r#"def _dcbor_item(b: bytes, i: int) -> tuple[bytes, int]:
+    """The item at b[i] with its maps' entries sorted, and where it ends."""
+    ib = b[i]
+    mt, ai, j = ib >> 5, ib & 31, i + 1
+    v: Optional[int] = ai
+    if 24 <= ai <= 27:
+        n = 1 << (ai - 24)
+        v = int.from_bytes(b[j:j + n], "big")
+        j += n
+    elif ai == 31:
+        v = None
+    if mt in (2, 3):
+        if v is None:
+            k = j
+            while b[k] != 0xFF:
+                k = _dcbor_item(b, k)[1]
+            return b[i:k + 1], k + 1
+        return b[i:j + v], j + v
+    if mt in (4, 5):
+        parts, k = [], j
+        while (b[k] != 0xFF) if v is None else (len(parts) < v * (mt - 3)):
+            p, k = _dcbor_item(b, k)
+            parts.append(p)
+        if mt == 5:
+            pairs = sorted(zip(parts[0::2], parts[1::2]), key=lambda e: e[0])
+            parts = [x for e in pairs for x in e]
+        if v is None:
+            return b[i:j] + b"".join(parts) + b"\xff", k + 1
+        return b[i:j] + b"".join(parts), k
+    if mt == 6:
+        p, k = _dcbor_item(b, j)
+        return b[i:j] + p, k
+    return b[i:j], j
+
+
+def _dumps(value: Any) -> bytes:
+    return _dcbor_item(cbor2.dumps(value, default=_default), 0)[0]"#;
+
 /// CBOR helpers. cbor2 turns some tags into its own objects (tag 1 into a
 /// `datetime`); `semantic_decoders` (cbor2 >= 6) keeps every tag the module uses
 /// as a raw `CBORTag`.
@@ -524,9 +565,24 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     } else {
         CBOR_HELPERS
     };
+    let dcbor = if opts.dcbor && !opts.is_json() {
+        DCBOR_HELPERS
+    } else {
+        ""
+    };
     for line in helpers
         .lines()
         .chain(["", "", ""])
+        .chain(dcbor.lines())
+        .chain(
+            if dcbor.is_empty() {
+                &[][..]
+            } else {
+                &["", "", ""][..]
+            }
+            .iter()
+            .copied(),
+        )
         .chain(CHECK_HELPERS.lines())
     {
         if line.is_empty() {
@@ -2365,10 +2421,9 @@ fn py_to_raw(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> String {
         TypeRef::Primitive(Primitive::Null | Primitive::Undefined) => "None".into(),
         TypeRef::Primitive(Primitive::Float16) if !opts.is_json() => format!("_f16({expr})"),
         TypeRef::Primitive(Primitive::Float32) if !opts.is_json() => format!("_f32({expr})"),
-        // dCBOR writes the shortest form, as cbor2's canonical mode does.
-        TypeRef::Primitive(Primitive::Float64 | Primitive::Float)
-            if !opts.is_json() && !opts.dcbor =>
-        {
+        // At its width in dCBOR too: a float64 member takes no shorter float
+        // (dgtlrift/cddlc#506).
+        TypeRef::Primitive(Primitive::Float64 | Primitive::Float) if !opts.is_json() => {
             format!("_f64({expr})")
         }
         TypeRef::Primitive(_) => expr.to_owned(),

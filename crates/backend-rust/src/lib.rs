@@ -679,6 +679,18 @@ fn emit_header(w: &mut IndentWriter, module: &IrModule, opts: &CodegenOptions) {
         emit_any_item(w, opts);
     }
 
+    // dCBOR: maps in their keys' order (dgtlrift/cddlc#506).
+    if opts.dcbor && !opts.is_json() {
+        for l in RUST_DCBOR_SORT.lines() {
+            if l.is_empty() {
+                w.blank();
+            } else {
+                w.line(l);
+            }
+        }
+        w.blank();
+    }
+
     if module_matches_records(module) {
         emit_match_fn(w);
     }
@@ -1362,6 +1374,111 @@ fn emit_wire_order(
     w.line("}");
 }
 
+/// dCBOR (dgtlrift/cddlc#506): `dcbor_sort` puts every map's entries in the
+/// order of their encoded keys (RFC 8949 §4.2.1), in place: a `BTreeMap`
+/// table is in its keys' order, and other entries follow the named members.
+const RUST_DCBOR_SORT: &str = r#"/// Puts every map's entries in the CBOR item in `buf` in the order of their
+/// encoded keys, dCBOR's (RFC 8949 §4.2.1), in place. A map struct does it
+/// as it encodes (with `std`); a table encoded on its own (a `BTreeMap`) or
+/// with `no-std` needs it after encoding.
+pub fn dcbor_sort(buf: &mut [u8]) {
+    let _ = cddlc_dcbor_sort_at(buf, 0);
+}
+
+fn cddlc_dcbor_head(b: &[u8], i: usize) -> Option<(u8, u64, bool, usize)> {
+    let ib = *b.get(i)?;
+    let (mt, ai) = (ib >> 5, ib & 31);
+    let mut j = i + 1;
+    let mut v = u64::from(ai);
+    if (24..=27).contains(&ai) {
+        let n = 1usize << (ai - 24);
+        v = b.get(j..j + n)?.iter().fold(0u64, |a, &x| (a << 8) | u64::from(x));
+        j += n;
+    } else if (28..=30).contains(&ai) {
+        return None;
+    }
+    Some((mt, v, ai == 31, j))
+}
+
+fn cddlc_dcbor_end(b: &[u8], i: usize) -> Option<usize> {
+    let (mt, v, indef, j) = cddlc_dcbor_head(b, i)?;
+    if indef && mt != 7 {
+        let mut k = j;
+        while *b.get(k)? != 0xff {
+            k = cddlc_dcbor_end(b, k)?;
+        }
+        return Some(k + 1);
+    }
+    match mt {
+        2 | 3 => {
+            let e = j.checked_add(usize::try_from(v).ok()?)?;
+            (e <= b.len()).then_some(e)
+        }
+        4 | 5 => {
+            let mut k = j;
+            for _ in 0..if mt == 4 { v } else { v.checked_mul(2)? } {
+                k = cddlc_dcbor_end(b, k)?;
+            }
+            Some(k)
+        }
+        6 => cddlc_dcbor_end(b, j),
+        _ => Some(j),
+    }
+}
+
+fn cddlc_dcbor_sort_at(b: &mut [u8], i: usize) -> Option<usize> {
+    let end = cddlc_dcbor_end(b, i)?;
+    let (mt, v, indef, j) = cddlc_dcbor_head(b, i)?;
+    if mt == 6 {
+        cddlc_dcbor_sort_at(b, j)?;
+    } else if mt == 4 || mt == 5 {
+        let mut items = 0u64;
+        let mut k = j;
+        while if indef { b[k] != 0xff } else { items < if mt == 4 { v } else { v.saturating_mul(2) } } {
+            k = cddlc_dcbor_sort_at(b, k)?;
+            items += 1;
+        }
+        if mt == 5 {
+            // Bubble sort, an entry swapped with the next by rotating them.
+            let mut swapped = true;
+            while swapped {
+                swapped = false;
+                let mut a = j;
+                for _ in 1..items / 2 {
+                    let ak = cddlc_dcbor_end(b, a)?;
+                    let c = cddlc_dcbor_end(b, ak)?;
+                    let ck = cddlc_dcbor_end(b, c)?;
+                    let ce = cddlc_dcbor_end(b, ck)?;
+                    if b[a..ak] > b[c..ck] {
+                        b[a..ce].rotate_left(c - a);
+                        a += ce - c;
+                        swapped = true;
+                    } else {
+                        a = c;
+                    }
+                }
+            }
+        }
+    }
+    Some(end)
+}"#;
+
+/// Whether a member of this type holds a table (a `BTreeMap`, written in its
+/// keys' order, not dCBOR's): through aliases, arrays and choices.
+fn holds_table(ty: &TypeRef, module: &IrModule, depth: usize) -> bool {
+    match ty {
+        TypeRef::Named(n) if depth < 32 => match module.get(n) {
+            Some(TypeDef::Map(_)) => true,
+            Some(TypeDef::Alias(a)) => holds_table(&a.ty, module, depth + 1),
+            Some(TypeDef::Array(a)) => holds_table(&a.element, module, depth + 1),
+            _ => false,
+        },
+        TypeRef::Tagged(_, inner) => holds_table(inner, module, depth),
+        TypeRef::Choice(cs) => cs.iter().any(|c| holds_table(c, module, depth)),
+        _ => false,
+    }
+}
+
 fn emit_struct_encode(
     w: &mut IndentWriter,
     s: &StructDef,
@@ -1369,10 +1486,53 @@ fn emit_struct_encode(
     module: &IrModule,
 ) {
     let type_name = to_pascal_case(&s.name);
-    w.line("#[allow(unused_variables)]");
-    w.line(&format!("impl<CddlcC> Encode<CddlcC> for {} {{", type_name));
-    w.indent();
-    w.line("fn encode<CddlcW: Write>(&self, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {");
+    // dCBOR with `std`: other entries, or a table member, aren't in dCBOR's
+    // order; the struct is encoded to a buffer, sorted there and written
+    // (dgtlrift/cddlc#506). The body is `cddlc_encode_entries`.
+    let sorted = opts.dcbor
+        && !opts.no_std
+        && !opts.is_json()
+        && s.encoding == cddlc_ir::StructEncoding::Map
+        && (s.rest.is_some()
+            || !s.more_rests.is_empty()
+            || s.fields.iter().any(|f| holds_table(&f.ty, module, 0)));
+    if sorted {
+        w.line(&format!("impl<CddlcC> Encode<CddlcC> for {type_name} {{"));
+        w.indent();
+        w.line("fn encode<CddlcW: Write>(&self, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {");
+        w.indent();
+        w.line("#[allow(unexpected_cfgs)]");
+        w.line("#[cfg(not(feature = \"no-std\"))]");
+        w.line("{");
+        w.indent();
+        w.line("let mut buf = std::vec::Vec::new();");
+        w.line("self.cddlc_encode_entries(&mut Encoder::new(&mut buf), ctx)");
+        w.line(
+            "    .map_err(|err| EncodeError::message(std::string::ToString::to_string(&err)))?;",
+        );
+        w.line("dcbor_sort(&mut buf);");
+        w.line("e.writer_mut().write_all(&buf).map_err(EncodeError::write)?;");
+        w.line("Ok(())");
+        w.dedent();
+        w.line("}");
+        w.line("#[allow(unexpected_cfgs)]");
+        w.line("#[cfg(feature = \"no-std\")]");
+        w.line("self.cddlc_encode_entries(e, ctx)");
+        w.dedent();
+        w.line("}");
+        w.dedent();
+        w.line("}");
+        w.blank();
+        w.line("#[allow(unused_variables)]");
+        w.line(&format!("impl {type_name} {{"));
+        w.indent();
+        w.line("fn cddlc_encode_entries<CddlcC, CddlcW: Write>(&self, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {");
+    } else {
+        w.line("#[allow(unused_variables)]");
+        w.line(&format!("impl<CddlcC> Encode<CddlcC> for {} {{", type_name));
+        w.indent();
+        w.line("fn encode<CddlcW: Write>(&self, e: &mut Encoder<CddlcW>, ctx: &mut CddlcC) -> Result<(), EncodeError<CddlcW::Error>> {");
+    }
     w.indent();
 
     // Emit CBOR tag if present

@@ -556,9 +556,17 @@ how). A choice's `any` alternative takes any item the others don't.
 | Optional fields | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Roundtrip tests | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Inline constraint validation | ✓ | ✓ | ✓ | ✓ | partial | partial | — | ✓ | ✓ | ✓ | ✓ | ✓ |
-| dCBOR deterministic encoding | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
+| dCBOR deterministic encoding | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `#![no_std]` support | ✓ | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A |
 | Interop test harness | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+With `--dcbor`, every map is written with its entries in the order of their encoded keys
+(RFC 8949 §4.2.1): a table's, and other entries among the named members (`{ id: uint, * tstr
+=> V }`). Floats keep the width the CDDL gives them, as without `--dcbor`: a `float64` member
+is always 8 bytes, since CDDL's `float64` (`#7.27`) takes no shorter float. In C and C++, the
+entries are sorted in the buffer they're encoded to (`nanocbor_encoder_init`); a stream encoder
+(`nanocbor_encoder_stream_init`) gets them unsorted. In Rust, a map struct sorts itself; a table
+encoded on its own (a `BTreeMap`) and `--no-std` code need `dcbor_sort(&mut buf)` after encoding.
 
 In CBOR, Rust, Python, Go, C, C++ and C# tables take integer or text keys. JSON objects
 have text keys, and the TypeScript, Java and Lua value models read a map's keys as text, so
@@ -832,7 +840,7 @@ starts passing fails the test.
 
 ### Per-backend gaps
 
-- **Dart**: missing dCBOR deterministic encoding. A `uint` above 2^63 − 1 is held as its
+- **Dart**: a `uint` above 2^63 − 1 is held as its
   64-bit pattern, a negative `int` (`BigInt.from(n).toUnsigned(64)` gives its value), and written
   back unsigned, as Java holds one in a `long`.
 - **Go**: `float16` is written at float32 width.

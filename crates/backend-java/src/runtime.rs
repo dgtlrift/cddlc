@@ -524,6 +524,9 @@ pub const CBOR_JACKSON: &str = r#"
      * integer item for it up to 2^64 - 1 and down to -2^64, and takes a tag
      * number as an int.
      */
+    /** Whether maps are written in dCBOR's key order ({@code --dcbor}). */
+    private static final boolean DCBOR = @@DCBOR@@;
+
     public static byte[] encode(Object raw) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         write(out, raw);
@@ -598,6 +601,19 @@ pub const CBOR_JACKSON: &str = r#"
         } else if (v instanceof Tagged t) {
             head(out, 6, t.tag());
             write(out, t.value());
+        } else if (v instanceof Map<?, ?> m && DCBOR) {
+            // dCBOR: the entries in the order of their encoded keys
+            // (dgtlrift/cddlc#506).
+            head(out, 5, m.size());
+            List<byte[][]> es = new java.util.ArrayList<>();
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                es.add(new byte[][] {encode(e.getKey()), encode(e.getValue())});
+            }
+            es.sort((x, y) -> java.util.Arrays.compareUnsigned(x[0], y[0]));
+            for (byte[][] e : es) {
+                out.write(e[0], 0, e[0].length);
+                out.write(e[1], 0, e[1].length);
+            }
         } else if (v instanceof Map<?, ?> m) {
             head(out, 5, m.size());
             for (Map.Entry<?, ?> e : m.entrySet()) {

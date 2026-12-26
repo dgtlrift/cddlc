@@ -107,11 +107,61 @@ const CBOR_ENCODER_CLASS: &str = r#"class CborEncoder {
   writeBytes(b: Uint8Array): void { this._buf.push(b); }
 
   finish(): Uint8Array {
-    const len = this._buf.reduce((s, c) => s + c.length, 0);
-    const out = new Uint8Array(len); let off = 0;
-    for (const c of this._buf) { out.set(c, off); off += c.length; }
-    return out;
+    const out = $concat(this._buf);
+    return $DCBOR && out.length > 0 ? $dcborItem(out, 0)[0] : out;
   }
+}
+
+function $concat(parts: Uint8Array[]): Uint8Array {
+  const len = parts.reduce((s, c) => s + c.length, 0);
+  const out = new Uint8Array(len); let off = 0;
+  for (const c of parts) { out.set(c, off); off += c.length; }
+  return out;
+}
+
+/** Orders two encodings bytewise, a prefix first. */
+function $bytesCmp(a: Uint8Array, b: Uint8Array): number {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return a.length - b.length;
+}
+
+/** dCBOR (dgtlrift/cddlc#506): the item at b[i] with every map's entries in
+ *  the order of their encoded keys (RFC 8949 §4.2.1), and where it ends. */
+function $dcborItem(b: Uint8Array, i: number): [Uint8Array, number] {
+  const ib = b[i]!, mt = ib >> 5, ai = ib & 31, indef = ai === 31;
+  let j = i + 1, v = ai;
+  if (ai >= 24 && ai <= 27) {
+    const n = 1 << (ai - 24); v = 0;
+    for (let k = 0; k < n; k++) v = v * 256 + b[j + k]!;
+    j += n;
+  }
+  if (mt === 2 || mt === 3) {
+    if (!indef) return [b.subarray(i, j + v), j + v];
+    let k = j;
+    while (b[k] !== 0xff) k = $dcborItem(b, k)[1];
+    return [b.subarray(i, k + 1), k + 1];
+  }
+  if (mt === 4 || mt === 5) {
+    const parts: Uint8Array[] = [b.subarray(i, j)];
+    let k = j;
+    while (indef ? b[k] !== 0xff : parts.length - 1 < v * (mt - 3)) {
+      const [p, n] = $dcborItem(b, k); parts.push(p); k = n;
+    }
+    if (mt === 5) {
+      const es: [Uint8Array, Uint8Array][] = [];
+      for (let x = 1; x < parts.length; x += 2) es.push([parts[x]!, parts[x + 1]!]);
+      es.sort((x, y) => $bytesCmp(x[0], y[0]));
+      parts.length = 1;
+      for (const [x, y] of es) parts.push(x, y);
+    }
+    if (indef) { parts.push(b.subarray(k, k + 1)); k += 1; }
+    return [$concat(parts), k];
+  }
+  if (mt === 6) {
+    const [p, k] = $dcborItem(b, j);
+    return [$concat([b.subarray(i, j), p]), k];
+  }
+  return [b.subarray(i, j), j];
 }"#;
 
 pub struct NodeJsBackend;
@@ -647,6 +697,9 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
         } else {
             w.line("import { encode as cborgEncode, decode as cborgDecode } from 'cborg';");
         }
+        w.blank();
+        // dCBOR: the encoder sorts every map's entries (dgtlrift/cddlc#506).
+        w.line(&format!("const $DCBOR = {};", opts.dcbor));
         w.blank();
         // Emit a self-contained streaming CBOR encoder — cborg v4 has no Encoder class.
         for line in CBOR_ENCODER_CLASS.lines() {

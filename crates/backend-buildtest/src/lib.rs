@@ -868,6 +868,9 @@ pub fn build_swift(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) 
 ///
 /// Returns a vec of outcomes, one per schema.
 /// Prints progress to stderr as tests run.
+/// The schemas the `--dcbor` build tests build.
+pub const DCBOR_SCHEMAS: &[&str] = &["maps", "int-keys", "other-keys", "records"];
+
 pub fn run_build_tests<B, F>(
     backend: &B,
     build_fn: F,
@@ -890,6 +893,11 @@ where
             .as_ref()
             .is_some_and(|o| !o.iter().any(|n| n == schema_name))
         {
+            continue;
+        }
+        // `--dcbor` changes how maps are written: the schemas with maps of
+        // every kind of key (dgtlrift/cddlc#506).
+        if opts.dcbor && !DCBOR_SCHEMAS.contains(schema_name) {
             continue;
         }
         if !schema_applies(schema_name, backend, opts) {

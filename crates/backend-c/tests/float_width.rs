@@ -1,7 +1,7 @@
 //! A float is written at the width the CDDL gives it, as the other languages
 //! write it: NanoCBOR's own float writers shorten a value that fits (a float64
-//! 1.5 becomes a half), which `float64` doesn't allow. dCBOR wants the
-//! shortest form, so it keeps NanoCBOR's.
+//! 1.5 becomes a half), which `float64` doesn't allow, with `--dcbor` too
+//! (dgtlrift/cddlc#506).
 
 use std::path::PathBuf;
 
@@ -42,13 +42,15 @@ fn floats_keep_their_width() {
     assert!(!g.contains("nanocbor_fmt_double"), "{g}");
 }
 
+/// With `--dcbor` too: a float64 member takes no shorter float, so a float16
+/// there failed to decode in Rust (dgtlrift/cddlc#506).
 #[test]
-fn dcbor_keeps_the_shortest_form() {
+fn dcbor_keeps_the_width() {
     let opts = CodegenOptions {
         dcbor: true,
         ..CodegenOptions::default()
     };
     let g = generate(SRC, &opts);
-    assert!(g.contains("nanocbor_fmt_double(enc, val->a)"), "{g}");
-    assert!(!g.contains("cddlc_fmt_float64"), "{g}");
+    assert!(g.contains("cddlc_fmt_float64(enc, val->a)"), "{g}");
+    assert!(!g.contains("nanocbor_fmt_double"), "{g}");
 }

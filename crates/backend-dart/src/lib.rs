@@ -116,7 +116,8 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
     }
     w.blank();
     if !opts.is_json() {
-        for l in DECODE_ERRORS.lines() {
+        let encode = if opts.dcbor { DCBOR_ENCODE } else { ENCODE };
+        for l in DECODE_ERRORS.lines().chain([""]).chain(encode.lines()) {
             if l.is_empty() {
                 w.blank()
             } else {
@@ -169,6 +170,75 @@ fn emit_source(module: &IrModule, opts: &CodegenOptions) -> String {
 
     w.finish()
 }
+
+/// A value's CBOR.
+const ENCODE: &str = r#"/// [v] as CBOR.
+Uint8List _encode(CborValue v) => Uint8List.fromList(cbor.encode(v));"#;
+
+/// With `--dcbor`: every map's entries in the order of their encoded keys
+/// (RFC 8949 §4.2.1), which package:cbor writes in the map's order
+/// (dgtlrift/cddlc#506).
+const DCBOR_ENCODE: &str = r#"/// [v] as CBOR, every map's entries in the order of their encoded keys.
+Uint8List _encode(CborValue v) => Uint8List.fromList(_dcborItem(cbor.encode(v), 0).$1);
+
+int _bytesCmp(List<int> a, List<int> b) {
+  final n = a.length < b.length ? a.length : b.length;
+  for (var i = 0; i < n; i++) {
+    if (a[i] != b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
+}
+
+/// The item at [i] with its maps' entries sorted, and where it ends.
+(List<int>, int) _dcborItem(List<int> b, int i) {
+  final mt = b[i] >> 5, ai = b[i] & 31, indef = ai == 31;
+  var j = i + 1, v = ai;
+  if (ai >= 24 && ai <= 27) {
+    final n = 1 << (ai - 24);
+    v = 0;
+    for (var k = 0; k < n; k++) {
+      v = v * 256 + b[j + k];
+    }
+    j += n;
+  }
+  if (mt == 2 || mt == 3) {
+    if (!indef) return (b.sublist(i, j + v), j + v);
+    var k = j;
+    while (b[k] != 0xff) {
+      k = _dcborItem(b, k).$2;
+    }
+    return (b.sublist(i, k + 1), k + 1);
+  }
+  if (mt == 4 || mt == 5) {
+    final parts = <List<int>>[];
+    var k = j;
+    while (indef ? b[k] != 0xff : parts.length < v * (mt - 3)) {
+      final (p, n) = _dcborItem(b, k);
+      parts.add(p);
+      k = n;
+    }
+    if (mt == 5) {
+      final es = <(List<int>, List<int>)>[
+        for (var x = 0; x < parts.length; x += 2) (parts[x], parts[x + 1])
+      ];
+      es.sort((x, y) => _bytesCmp(x.$1, y.$1));
+      parts
+        ..clear()
+        ..addAll([for (final e in es) ...[e.$1, e.$2]]);
+    }
+    final out = <int>[...b.sublist(i, j), for (final p in parts) ...p];
+    if (indef) {
+      out.add(0xff);
+      k++;
+    }
+    return (out, k);
+  }
+  if (mt == 6) {
+    final (p, k) = _dcborItem(b, j);
+    return (<int>[...b.sublist(i, j), ...p], k);
+  }
+  return (b.sublist(i, j), j);
+}"#;
 
 /// Decode errors that say where and why (dgtlrift/cddlc#164): `DecodeError`,
 /// the checked reads, and the offset of a path in the bytes.
@@ -373,7 +443,7 @@ fn emit_typedef_codec(w: &mut IndentWriter, module: &IrModule, name: &str, opts:
     w.blank();
     w.line(&format!("/// Encodes a [{t}] as CBOR."));
     w.line(&format!(
-        "Uint8List encode{t}({t} value) => Uint8List.fromList(cbor.encode({}));",
+        "Uint8List encode{t}({t} value) => _encode({});",
         cbor_to_expr(&ty, "value", module, opts)
     ));
 }
@@ -858,7 +928,7 @@ fn emit_record_codec_matched(
     if json {
         w.line("String encode() => jsonEncode(toJson());");
     } else {
-        w.line("Uint8List encode() => Uint8List.fromList(cbor.encode(_toCborValue()));");
+        w.line("Uint8List encode() => _encode(_toCborValue());");
     }
     w.blank();
     w.line(&format!("{method} {{"));
@@ -1011,7 +1081,7 @@ fn emit_record_codec_repeated(
     if json {
         w.line("String encode() => jsonEncode(toJson());");
     } else {
-        w.line("Uint8List encode() => Uint8List.fromList(cbor.encode(_toCborValue()));");
+        w.line("Uint8List encode() => _encode(_toCborValue());");
     }
     w.blank();
     w.line(&format!("{method} {{"));
@@ -1179,7 +1249,7 @@ fn emit_record_codec(
     if json {
         w.line("String encode() => jsonEncode(toJson());");
     } else {
-        w.line("Uint8List encode() => Uint8List.fromList(cbor.encode(_toCborValue()));");
+        w.line("Uint8List encode() => _encode(_toCborValue());");
     }
     w.blank();
     w.line(&format!("{method} {{"));
@@ -1677,7 +1747,7 @@ fn emit_struct_to_cbor(
     s: &StructDef,
     opts: &CodegenOptions,
 ) {
-    w.line("Uint8List encode() => Uint8List.fromList(cbor.encode(_toCborValue()));");
+    w.line("Uint8List encode() => _encode(_toCborValue());");
     w.blank();
     w.line("CborValue _toCborValue([List<int> tags$ = const []]) {");
     w.indent();
@@ -2100,7 +2170,7 @@ fn emit_enum_cbor(
     class_name: &str,
     opts: &CodegenOptions,
 ) {
-    w.line("Uint8List encode() => Uint8List.fromList(cbor.encode(_toCborValue()));");
+    w.line("Uint8List encode() => _encode(_toCborValue());");
     w.blank();
     w.line("CborValue _toCborValue([List<int> tags$ = const []]) {");
     w.indent();

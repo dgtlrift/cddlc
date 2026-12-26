@@ -1634,14 +1634,21 @@ fn rust_app(module: &IrModule, opts: &CodegenOptions) -> String {
             cddlc_ir::TypeDef::Map(m) => counted(&m.occurrence),
             _ => false,
         };
+        // dCBOR: a table on its own is a `BTreeMap`, in its keys' order
+        // (dgtlrift/cddlc#506).
+        let sorted = if opts.dcbor {
+            format!(".map(|mut b| {{ {krate}::dcbor_sort(&mut b); b }})")
+        } else {
+            String::new()
+        };
         if flat {
             let snake = cddlc_codegen::to_snake_case(name);
             s.push_str(&format!(
-                "        {name:?} => {{\n            let mut d = minicbor::Decoder::new(data);\n            match {krate}::decode_{snake}(&mut d, &mut ()) {{\n                Ok(v) if d.position() == data.len() => Ok(encode_with(|e| {krate}::encode_{snake}(&v, e, &mut ()))),\n                Ok(_) => Err(DecodeFailure {{ path: \"$\".into(), offset: Some(d.position()), found: None, expected: \"the end of the input\".into(), constraint: false }}),\n                Err(e) => Err(errors::explain(data, &e)),\n            }}\n        }}\n"
+                "        {name:?} => {{\n            let mut d = minicbor::Decoder::new(data);\n            match {krate}::decode_{snake}(&mut d, &mut ()) {{\n                Ok(v) if d.position() == data.len() => Ok(encode_with(|e| {krate}::encode_{snake}(&v, e, &mut ())){sorted}),\n                Ok(_) => Err(DecodeFailure {{ path: \"$\".into(), offset: Some(d.position()), found: None, expected: \"the end of the input\".into(), constraint: false }}),\n                Err(e) => Err(errors::explain(data, &e)),\n            }}\n        }}\n"
             ));
         } else {
             s.push_str(&format!(
-                "        {name:?} => errors::decode::<{krate}::{ty}>(data).map(|v| minicbor::to_vec(&v).map_err(|e| e.to_string())),\n"
+                "        {name:?} => errors::decode::<{krate}::{ty}>(data).map(|v| minicbor::to_vec(&v).map_err(|e| e.to_string()){sorted}),\n"
             ));
         }
     }

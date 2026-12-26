@@ -635,6 +635,46 @@ func isNull(r []byte) bool { return kindOf(r) == kindNull }"#;
 
 /// CBOR (fxamacker/cbor): maps and arrays are written by hand so members keep
 /// schema order; tags are kept raw.
+/// `encodeMap` in [`CBOR_HELPERS`]: the entries in the members' order.
+const CBOR_ENCODE_MAP: &str = r#"func encodeMap(keys []mapKey, vals [][]byte) ([]byte, error) {
+	out := head(5, uint64(len(keys)))
+	for i, k := range keys {
+		kb, err := marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, kb...)
+		out = append(out, vals[i]...)
+	}
+	return out, nil
+}"#;
+
+/// `encodeMap` with `--dcbor`: the entries in the order of their encoded keys.
+const CBOR_ENCODE_MAP_DCBOR: &str = r#"func encodeMap(keys []mapKey, vals [][]byte) ([]byte, error) {
+	kbs := make([][]byte, len(keys))
+	for i, k := range keys {
+		kb, err := marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		kbs[i] = kb
+	}
+	// dCBOR: in the order of the encoded keys (RFC 8949 §4.2.1).
+	order := make([]int, len(keys))
+	for i := range order {
+		order[i] = i
+		for j := i; j > 0 && string(kbs[order[j]]) < string(kbs[order[j-1]]); j-- {
+			order[j], order[j-1] = order[j-1], order[j]
+		}
+	}
+	out := head(5, uint64(len(keys)))
+	for _, i := range order {
+		out = append(out, kbs[i]...)
+		out = append(out, vals[i]...)
+	}
+	return out, nil
+}"#;
+
 const CBOR_HELPERS: &str = r#"type raw = cbor.RawMessage
 
 // mapKey is a map member's key: text, or an integer key as uint64 / int64
@@ -1423,9 +1463,16 @@ fn emit_source(module: &IrModule, pkg: &str, opts: &CodegenOptions) -> String {
     w.line("// ── Format helpers ──────────────────────────────────────────────────────────");
     w.blank();
     let helpers = if opts.is_json() {
-        JSON_HELPERS
+        JSON_HELPERS.to_owned()
+    } else if opts.dcbor {
+        // dCBOR: a map's entries in the order of their encoded keys, other
+        // entries' among the named members' too (dgtlrift/cddlc#506).
+        let plain = CBOR_HELPERS.find(CBOR_ENCODE_MAP).expect("encodeMap");
+        let mut h = CBOR_HELPERS.to_owned();
+        h.replace_range(plain..plain + CBOR_ENCODE_MAP.len(), CBOR_ENCODE_MAP_DCBOR);
+        h
     } else {
-        CBOR_HELPERS
+        CBOR_HELPERS.to_owned()
     };
     for line in helpers.lines().chain([""]).chain(COMMON_HELPERS.lines()) {
         if line.is_empty() {

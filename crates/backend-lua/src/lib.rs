@@ -308,6 +308,9 @@ fn emit_module(cx: &Cx) -> String {
     } else {
         runtime::CBOR
     });
+    if cx.opts.dcbor && !cx.json() {
+        s.push_str("\nR.dcbor = true\n");
+    }
     s.push_str(&regexps(cx.module));
     let mut w = IndentWriter::new(2);
     w.blank();
@@ -2072,7 +2075,7 @@ fn emit_enum(w: &mut IndentWriter, cx: &Cx, e: &EnumDef) {
         if let Some(v) = int {
             w.line(&format!("return {}", ctor(v, Some("item.v"))));
         } else if let Some(v) = float {
-            w.line(&format!("return {}", ctor(v, Some("item.v + 0.0"))));
+            w.line(&format!("return {}", ctor(v, Some("R.tofloat(item.v)"))));
         }
         w.dedent();
         w.line("end");

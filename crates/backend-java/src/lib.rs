@@ -549,7 +549,8 @@ fn emit_runtime(cx: &Cx) -> String {
     header(&mut w, cx);
     let (codec, imports): (String, &[&str]) = if !cx.json() {
         (
-            runtime::CBOR_JACKSON.to_owned(),
+            runtime::CBOR_JACKSON
+                .replace("@@DCBOR@@", if cx.opts.dcbor { "true" } else { "false" }),
             runtime::CBOR_JACKSON_IMPORTS,
         )
     } else if cx.ee() {
