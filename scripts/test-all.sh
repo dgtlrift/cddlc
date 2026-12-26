@@ -72,7 +72,10 @@
 # architecture, and the toolchain versions it used. The summary then has a
 # matrix of each step against each platform (linux-x86_64, macos-arm64,
 # windows-x86_64, ...), and lists each failure with its platform's log.
-# schema-fuzz runs here only.
+# With the workspace group, it also compares each platform's snapshot (every
+# file cddlc generates, and the interop vectors' bytes; scripts/snapshot.sh,
+# dgtlrift/cddlc#217) with this machine's: a file that differs is a failure,
+# and the summary names it. schema-fuzz runs here only.
 #
 # schema-fuzz (dgtlrift/cddlc#281) runs scripts/schema-fuzz.py on each schema
 # in CDDLC_EXTERNAL_SCHEMAS (paths separated by `:`; a schema kept outside
@@ -228,11 +231,13 @@ cddlc="$root/target/debug/cddlc$exe"
 
 # The steps of a group: `build <test>`, `interop <lang>`, `fmt` (rustfmt's
 # check: cddlc's sources are formatted; dgtlrift/cddlc#231), `typos` (the
-# spelling check, when typos is installed; dgtlrift/cddlc#334) or `workspace`.
+# spelling check, when typos is installed; dgtlrift/cddlc#334), `workspace`,
+# or `snapshot` (scripts/snapshot.sh: every file cddlc generates, hashed, for
+# comparing platforms; dgtlrift/cddlc#217).
 steps_of() {
     local i=$interop
     case "$1" in
-        workspace) echo "fmt"; echo "typos"; echo "workspace" ;;
+        workspace) echo "fmt"; echo "typos"; echo "workspace"; echo "snapshot" ;;
         rust)    echo "build rust"; echo "build rust_json"; echo "build rust_no_std"; (( i )) && echo "interop rust" ;;
         c)       echo "build c"; echo "build c_json"; (( i )) && echo "interop c" ;;
         cpp)     echo "build cpp"; echo "build cpp_json"; (( i )) && echo "interop cpp" ;;
@@ -277,6 +282,10 @@ run_group() {
             typos)     if command -v typos >/dev/null 2>&1; then typos >"$log" 2>&1
                        else echo "typos: skipped, not installed (cargo install typos-cli)" >"$log"; fi ;;
             workspace) TMPDIR="$tmp" cargo test -q --workspace --no-fail-fast >"$log" 2>&1 ;;
+            # The list, and the files packed (~10 MB), in the run's logs.
+            snapshot)  { scripts/snapshot.sh -c "$cddlc" "$tmp/snapshot" \
+                           && mkdir -p "$dir/snapshot" \
+                           && cp "$tmp/snapshot/manifest.txt" "$tmp/snapshot/tree.tar.gz" "$dir/snapshot/"; } >"$log" 2>&1 ;;
             # The scripts' own unit tests (scripts/tests).
             scripts)   "${CDDLC_PYTHON:-python3}" -m unittest discover -s scripts/tests >"$log" 2>&1 ;;
             build)     (cd crates/backend-buildtest && TMPDIR="$tmp" "$buildtests" --ignored --exact "test_build_$arg") >"$log" 2>&1 ;;
@@ -319,7 +328,7 @@ rcmd() {
 }
 remote_root="${CDDLC_TEST_REMOTE_DIR:-~/cddlc-dist-build}"
 branch="$(git rev-parse --abbrev-ref HEAD)"
-branch_dir="$(echo "$branch" | tr -c 'A-Za-z0-9._-' '_')"
+branch_dir="$(printf '%s' "$branch" | tr -c 'A-Za-z0-9._-' '_')"
 
 # This branch's commit the hosts can fetch: its upstream when that's pushed
 # and behind it, else where it left origin/main.
@@ -601,6 +610,28 @@ if (( ${#platforms[@]} )); then
             echo
             echo "failures:"
             printf '  %s\n' "${problems[@]}"
+        fi
+        # The same bytes everywhere (dgtlrift/cddlc#217): each platform's
+        # snapshot against this machine's.
+        if [[ " ${want[*]} " == *" workspace "* ]]; then
+            echo
+            echo "same bytes (scripts/snapshot.sh), against ${labels[0]}:"
+            for (( i = 1; i < ${#cols[@]}; i++ )); do
+                if [[ ! -s "$out/workspace/snapshot/manifest.txt" ]]; then
+                    echo "  ${labels[i]}: not compared, no snapshot here"
+                    failed=1
+                elif [[ ! -s "${cols[i]}/workspace/snapshot/manifest.txt" ]]; then
+                    echo "  ${labels[i]}: not compared, no snapshot there"
+                    failed=1
+                elif cmp -s "$out/workspace/snapshot/manifest.txt" "${cols[i]}/workspace/snapshot/manifest.txt"; then
+                    echo "  ${labels[i]}: same ($(wc -l <"$out/workspace/snapshot/manifest.txt" | tr -d ' ') files)"
+                else
+                    failed=1
+                    echo "  ${labels[i]}: DIFFERENT; each side's files are in <dir>/workspace/snapshot/tree.tar.gz"
+                    scripts/snapshot.sh --compare "$out/workspace/snapshot" "${cols[i]}/workspace/snapshot" \
+                        | sed 's/^/    /'
+                fi
+            done
         fi
     } >>"$summary"
 fi

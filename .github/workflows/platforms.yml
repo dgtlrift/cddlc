@@ -2,7 +2,8 @@ name: Platforms
 
 # macOS (arm64) and Windows (x86_64) runners (dgtlrift/cddlc#219): the
 # workspace tests, each language's build tests, and scripts/test-all.sh
-# itself (dgtlrift/cddlc#215). rust.yml covers Linux.
+# itself (dgtlrift/cddlc#215). rust.yml covers Linux. The snapshot jobs run
+# on Linux too, and same-bytes compares them (dgtlrift/cddlc#217).
 #
 # It runs on every PR into main, and its jobs are required checks there (a
 # ruleset on main): a required check that never ran would block the merge. It
@@ -135,3 +136,47 @@ jobs:
           || { for f in "$RUNNER_TEMP"/test-all/*/*.log "$RUNNER_TEMP"/test-all/prep.log; do
                  [[ -f "$f" ]] && { echo "== $f"; tail -n 60 "$f"; }
                done; exit 1; }
+
+  # The same bytes on every OS (#217): every file cddlc generates for the
+  # reference schemas, in every language and format, and the interop vectors
+  # (the encodings every language's harness re-encodes byte for byte), hashed
+  # on each runner and compared.
+  snapshot:
+    name: snapshot (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest, windows-latest ]
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - name: Build
+      run: cargo build --bin cddlc
+    - name: Snapshot
+      run: scripts/snapshot.sh "$RUNNER_TEMP/snapshot"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: snapshot-${{ matrix.os }}
+        path: |
+          ${{ runner.temp }}/snapshot/manifest.txt
+          ${{ runner.temp }}/snapshot/tree.tar.gz
+        retention-days: 7
+
+  same-bytes:
+    name: same bytes on every OS
+    needs: snapshot
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v8
+      with:
+        pattern: snapshot-*
+        path: snapshots
+    - name: Compare with Linux
+      run: |
+        for d in snapshots/*/; do (cd "$d" && tar -xzf tree.tar.gz); done
+        scripts/snapshot.sh --compare snapshots/snapshot-ubuntu-latest \
+          snapshots/snapshot-macos-latest snapshots/snapshot-windows-latest
