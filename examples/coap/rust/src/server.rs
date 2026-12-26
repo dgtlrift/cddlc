@@ -619,8 +619,19 @@ pub async fn start(
                         let d = d.clone();
                         tokio::spawn(async move {
                             let mut buf = vec![0u8; 2048];
-                            while let Ok(n) = conn.recv(&mut buf).await {
-                                serve_packet(&d, &buf[..n], Peer::Dtls(conn.clone(), from)).await;
+                            loop {
+                                match conn.recv(&mut buf).await {
+                                    Ok(n) => {
+                                        serve_packet(&d, &buf[..n], Peer::Dtls(conn.clone(), from))
+                                            .await
+                                    }
+                                    // Why the session ended, for the log: a
+                                    // client closing, or an error.
+                                    Err(e) => {
+                                        eprintln!("dtls {from}: session ended: {e}");
+                                        break;
+                                    }
+                                }
                             }
                             d.lock().unwrap().observers.retain(|(a, _), _| *a != from);
                         });

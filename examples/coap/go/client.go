@@ -147,6 +147,11 @@ func (c *Client) do(req *pool.Message, err error) (Reply, error) {
 	defer c.cc.ReleaseMessage(req)
 	resp, err := c.cc.Do(req)
 	if errors.Is(err, context.DeadlineExceeded) {
+		// A connection that has closed fails each request at once, with the
+		// same error as a timeout: say which it was.
+		if c.closed() {
+			return Reply{}, errors.New("connection closed")
+		}
 		return Reply{Code: "timeout", Format: -1}, nil
 	}
 	if err != nil {
