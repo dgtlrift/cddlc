@@ -2559,9 +2559,17 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
             }
             w.line("const uint8_t *key_ptr = nullptr; size_t key_len = 0;");
             if int_keys {
+                // A uint key past INT64_MAX is `key_uint`, `key_is_big`
+                // (dgtlrift/cddlc#503): RFC 9581's etime keys take any uint.
                 w.line("bool key_is_int = false; int64_t key_int = 0;");
+                w.line("bool key_is_big = false; uint64_t key_uint = 0;");
+                w.line("(void)key_is_big; (void)key_uint;");
                 w.line("if (nanocbor_get_type(&map) == NANOCBOR_TYPE_TSTR) {");
                 w.line("    if (nanocbor_get_tstr(&map, &key_ptr, &key_len) < 0) return -1;");
+                w.line("} else if (nanocbor_get_type(&map) == NANOCBOR_TYPE_UINT) {");
+                w.line("    if (nanocbor_get_uint64(&map, &key_uint) < 0) return -1;");
+                w.line("    if (key_uint > static_cast<uint64_t>(INT64_MAX)) key_is_big = true;");
+                w.line("    else { key_int = static_cast<int64_t>(key_uint); key_is_int = true; }");
                 w.line("} else {");
                 w.line("    if (nanocbor_get_int64(&map, &key_int) < 0) return -1;");
                 w.line("    key_is_int = true;");
@@ -2575,13 +2583,17 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                 let fkey = f.name.as_str();
                 let cond = match &f.key {
                     cddlc_ir::FieldKey::Text(t) if int_keys => {
-                        format!("!key_is_int && key == {}", q_lit(&t.as_str()))
+                        format!(
+                            "!key_is_int && !key_is_big && key == {}",
+                            q_lit(&t.as_str())
+                        )
                     }
                     cddlc_ir::FieldKey::Text(t) => format!("key == {}", q_lit(&t.as_str())),
                     cddlc_ir::FieldKey::Int(n) => format!("key_is_int && key_int == {n}LL"),
-                    cddlc_ir::FieldKey::Uint(n) => {
-                        format!("key_is_int && key_int == {}LL", (*n).min(i64::MAX as u64))
+                    cddlc_ir::FieldKey::Uint(n) if *n > i64::MAX as u64 => {
+                        format!("key_is_big && key_uint == {n}ULL")
                     }
+                    cddlc_ir::FieldKey::Uint(n) => format!("key_is_int && key_int == {n}LL"),
                 };
                 w.line(&format!("if ({cond}) {{"));
                 w.indent();
@@ -2655,7 +2667,7 @@ fn emit_decode_fn(w: &mut IndentWriter, def: &TypeDef, module: &IrModule, opts: 
                     } else {
                         if int_keys {
                             w.line(
-                                "if (key_is_int) return -1; // the other entries have text keys",
+                                "if (key_is_int || key_is_big) return -1; // the other entries have text keys",
                             );
                         }
                         w.line(&format!(
