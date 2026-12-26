@@ -115,13 +115,14 @@ def base_lang(lang):
     return VARIANTS.get(lang, (lang, []))[0]
 
 
-def build(lang, schema, work, cddlc, python, include_dirs=()):
-    """Generates and builds one language's application; returns how to run it."""
+def build(lang, schema, work, cddlc, python, include_dirs=(), extra=()):
+    """Generates and builds one language's application; returns how to run it.
+    `extra`: more `cddlc generate` options (`--dcbor`)."""
     out = work / lang
     includes = [a for d in include_dirs for a in ("--include-dir", str(d))]
     variant, (lang, options) = lang, VARIANTS.get(lang, (lang, []))
     r = run([cddlc, "generate", str(schema), "-l", lang, "--interop", "--interop-langs", lang, "-o", str(out)]
-            + options + includes)
+            + options + list(extra) + includes)
     if r.returncode:
         raise SystemExit(f"{variant}: generate failed\n{r.stderr}")
     name = schema.stem
