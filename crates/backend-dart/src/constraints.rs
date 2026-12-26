@@ -68,6 +68,22 @@ pub(crate) fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<Strin
     let numeric = matches!(p, Primitive::Uint | Primitive::Int) || is_float(p);
     let lt = |inclusive: bool| if inclusive { "<=" } else { "<" };
     let join = |parts: Vec<String>| (!parts.is_empty()).then(|| parts.join(" && "));
+    // A uint past i64::MAX is held as its bit pattern, a negative int
+    // (dgtlrift/cddlc#499): compared unsigned, as these spell out.
+    let uge = |lo: u64| {
+        if lo <= i64::MAX as u64 {
+            format!("({v} < 0 || {v} >= {lo})")
+        } else {
+            format!("({v} < 0 && {v} >= {})", lo as i64)
+        }
+    };
+    let ule = |hi: u64, inclusive: bool| {
+        if hi <= i64::MAX as u64 {
+            format!("({v} >= 0 && {v} {} {hi})", lt(inclusive))
+        } else {
+            format!("({v} >= 0 || {v} {} {})", lt(inclusive), hi as i64)
+        }
+    };
     match c {
         Constraint::SizeExact(n) => len.map(|l| format!("{l} == {n}")),
         Constraint::SizeRange { min, max } => {
@@ -88,11 +104,17 @@ pub(crate) fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<Strin
         } if numeric => {
             let mut parts = Vec::new();
             if let Some(lo) = min.filter(|lo| !(is_uint && *lo <= 0)) {
-                parts.push(format!("{v} >= {lo}"));
+                parts.push(if is_uint {
+                    uge(lo as u64)
+                } else {
+                    format!("{v} >= {lo}")
+                });
             }
             match max {
                 // No uint is at or below a negative bound.
                 Some(hi) if is_uint && *hi < 0 => return Some("false".into()),
+                // A uint past i64::MAX is a negative int: compared unsigned.
+                Some(hi) if is_uint => parts.push(ule(*hi as u64, *inclusive)),
                 Some(hi) => parts.push(format!("{v} {} {hi}", lt(*inclusive))),
                 None => {}
             }
@@ -103,8 +125,20 @@ pub(crate) fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<Strin
             max,
             inclusive,
         } if numeric => {
-            // A Dart int holds up to i64::MAX: no int reaches a lower bound
-            // past it, and every one is below an upper bound past it.
+            // A uint is compared unsigned, its bound as a 64-bit pattern
+            // (dgtlrift/cddlc#499). A Dart int (an `int` member) holds up
+            // to i64::MAX: no int reaches a lower bound past it, and every
+            // one is below an upper bound past it.
+            if is_uint {
+                let mut parts = Vec::new();
+                if let Some(lo) = min.filter(|lo| *lo > 0) {
+                    parts.push(uge(lo));
+                }
+                if let Some(hi) = max {
+                    parts.push(ule(*hi, *inclusive));
+                }
+                return join(parts);
+            }
             if min.is_some_and(|lo| lo > i64::MAX as u64) && !is_float(p) {
                 return Some("false".into());
             }
@@ -133,8 +167,8 @@ pub(crate) fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<Strin
             }
             join(parts)
         }
-        Constraint::Eq(l) if literal_fits(l, p) => Some(equals(l, v)),
-        Constraint::Ne(l) if literal_fits(l, p) => Some(format!("!({})", equals(l, v))),
+        Constraint::Eq(l) if literal_fits(l, p) => Some(equals(l, v, is_uint)),
+        Constraint::Ne(l) if literal_fits(l, p) => Some(format!("!({})", equals(l, v, is_uint))),
         // `.bits`: no bit outside the mask is set; the mask's bit 63 is the
         // sign bit of a Dart int.
         Constraint::Bits(bits) if is_uint => Some(format!(
@@ -160,10 +194,12 @@ pub(crate) fn dart_check(c: &Constraint, p: &Primitive, v: &str) -> Option<Strin
     }
 }
 
-fn equals(l: &LiteralValue, v: &str) -> String {
+/// `is_uint`: a uint past i64::MAX is held as its bit pattern (dgtlrift/cddlc#499).
+fn equals(l: &LiteralValue, v: &str, is_uint: bool) -> String {
     match l {
         LiteralValue::Bool(b) => format!("{v} == {b}"),
         LiteralValue::Text(s) => format!("{v} == {}", dart_str(s)),
+        LiteralValue::Uint(n) if *n > i64::MAX as u64 && is_uint => format!("{v} == {}", *n as i64),
         LiteralValue::Uint(n) if *n > i64::MAX as u64 => "false".into(),
         LiteralValue::Uint(n) => format!("{v} == {n}"),
         LiteralValue::Int(n) => format!("{v} == {n}"),

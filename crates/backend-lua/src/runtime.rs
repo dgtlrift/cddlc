@@ -287,6 +287,13 @@ function R.from_lua(x)
   fail("value", "cannot encode " .. lua_kind(x))
 end
 
+--- As from_lua, for a choice whose only integers are uints: a negative
+--- integer is one above 2^63, as its 64-bit pattern (dgtlrift/cddlc#500).
+function R.from_lua_u(x)
+  if math.type(x) == "integer" then return R.uint(x) end
+  return R.from_lua(x)
+end
+
 --- The first of `alts` (functions from an item to a value) that reads `item`:
 --- a choice of named types. Raises the last one's error if none does.
 function R.first_of(item, alts)

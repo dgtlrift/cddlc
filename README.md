@@ -832,7 +832,9 @@ starts passing fails the test.
 
 ### Per-backend gaps
 
-- **Dart**: missing dCBOR deterministic encoding, constraint validation, and interop harness generation.
+- **Dart**: missing dCBOR deterministic encoding. A `uint` above 2^63 − 1 is held as its
+  64-bit pattern, a negative `int` (`BigInt.from(n).toUnsigned(64)` gives its value), and written
+  back unsigned, as Java holds one in a `long`.
 - **Go**: `float16` is written at float32 width.
 - **Java**: `float16` is written at float32 width; Jakarta EE `@Size` on text counts UTF-16 chars, not UTF-8 bytes.
 - **Lua**: `float16` is written at float32 width; Lua 5.3+ only (no LuaJIT).

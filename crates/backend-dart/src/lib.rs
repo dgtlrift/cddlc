@@ -261,7 +261,8 @@ CborValue _withTags(List<int> tags, CborValue v) {
       }
     }
   }
-  return cbor.decode([...head, ...cbor.encode(v)]);
+  final b = Uint8List.fromList([...head, ...cbor.encode(v)]);
+  return _retag(b, 0, cbor.decode(b)).$1;
 }"#;
 
 fn module_uses_tags(module: &IrModule) -> bool {
@@ -1698,7 +1699,7 @@ fn emit_struct_to_cbor(
         } else if f.occurrence.is_repeated() {
             let item_val = cbor_to_expr(&f.ty, "e", module, opts);
             w.line(&format!(
-                "{cbor_key}: CborList({fname}.map((e) => {item_val}).toList()),"
+                "{cbor_key}: CborList({fname}.map<CborValue>((e) => {item_val}).toList()),"
             ));
         } else {
             let val = cbor_to_expr(&f.ty, &fname, module, opts);
@@ -2120,12 +2121,12 @@ fn emit_enum_cbor(
             TypeRef::Primitive(Primitive::Tstr) => {
                 format!("CborString({kind_str:?}, tags: {tags})")
             }
-            TypeRef::Primitive(Primitive::Uint | Primitive::Int) => {
+            TypeRef::Primitive(p @ (Primitive::Uint | Primitive::Int)) => {
                 if let Some(lit) = variant_int_literal(&v.name) {
                     format!("CborSmallInt({lit}, tags: {tags})")
                 } else {
                     cbor_to_expr_tagged(
-                        &TypeRef::Primitive(Primitive::Int),
+                        &TypeRef::Primitive(p.clone()),
                         "value as int",
                         module,
                         opts,
@@ -3072,7 +3073,10 @@ fn cbor_to_expr_tagged(
         TypeRef::Primitive(p) => match p {
             Primitive::Bool => format!("CborBool({field}{t})"),
             Primitive::Null => format!("CborNull({t_only})"),
-            Primitive::Uint | Primitive::Int => format!("CborSmallInt({field}{t})"),
+            // A uint past i64::MAX is held as its bit pattern, a negative
+            // int, and written back unsigned (dgtlrift/cddlc#499).
+            Primitive::Uint => format!("_cborUint({field}{})", t.replacen("tags:", "tags$:", 1)),
+            Primitive::Int => format!("CborSmallInt({field}{t})"),
             // package:cbor writes the shortest lossless width unless told; the
             // other backends write float16 at 2 bytes (dgtlrift/cddlc#347),
             // float32 at 4 and float64 at 8.
@@ -3113,7 +3117,9 @@ fn cbor_to_expr_tagged(
                         "CborList([for (final e in {field}) ...({item} as CborList)]{t})"
                     );
                 }
-                format!("CborList({field}.map((e) => {item}).toList(){t})")
+                // Typed: `{field}` is `dynamic` in a choice's variant, and an
+                // untyped map makes a `List<dynamic>` (dgtlrift/cddlc#501).
+                format!("CborList({field}.map<CborValue>((e) => {item}).toList(){t})")
             }
             Some(TypeDef::Map(m)) => {
                 let tags = match m.tagged {
@@ -3147,6 +3153,7 @@ fn cbor_map_key(key: &FieldKey) -> String {
     match key {
         FieldKey::Text(s) => format!("CborString('{s}')"),
         FieldKey::Int(n) => format!("CborSmallInt({n})"),
+        FieldKey::Uint(n) if *n > i64::MAX as u64 => format!("CborInt(BigInt.parse('{n}'))"),
         FieldKey::Uint(n) => format!("CborSmallInt({n})"),
     }
 }

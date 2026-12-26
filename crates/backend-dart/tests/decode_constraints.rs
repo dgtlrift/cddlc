@@ -45,7 +45,7 @@ fn library() -> String {
 fn a_members_constraints_are_checked_with_its_read() {
     let s = library();
     assert!(
-        s.contains("(x) => _checked<int>(x, (c) => _uint(c), [(v) => v <= 9 ? null : 'value must be <= 9'])"),
+        s.contains("(x) => _checked<int>(x, (c) => _uint(c), [(v) => (v >= 0 && v <= 9) ? null : 'value must be <= 9'])"),
         "{s}"
     );
     // Text's size is its length in UTF-8.
@@ -74,7 +74,7 @@ fn an_aliass_constraints_are_checked_where_it_is_read() {
         "{s}"
     );
     assert!(
-        s.contains("_checked<int>(_untag(1, v, 'Stamp'), (c) => _uint(c), [(v) => v <= 5 ? null : 'value must be <= 5'])"),
+        s.contains("_checked<int>(_untag(1, v, 'Stamp'), (c) => _uint(c), [(v) => (v >= 0 && v <= 5) ? null : 'value must be <= 5'])"),
         "{s}"
     );
 }

@@ -15,7 +15,10 @@ const SCHEMA: &str = "readings = [* reading]\n\
                       reading = { id: uint, ? unit: tstr, level: uint }\n\
                       stamp = #6.1(uint)\n\
                       pairs = [* (a: int, b: tstr)]\n\
-                      when = { at: int / float }";
+                      when = { at: int / float }\n\
+                      answer = #6.9(42)\n\
+                      limit = uint .le 10\n\
+                      big = uint .ge 9223372036854775808";
 
 fn files() -> Vec<(String, String)> {
     let parsed = parse_cddl(SCHEMA, PathBuf::from("errs.cddl")).expect("parse");
@@ -93,6 +96,33 @@ const CASES: &[(&str, &str, &str)] = &[
     // A tag's content is at the tag; a wrong tag is the whole item.
     ("decodeStamp", "c16178", "\\$|0|\"x\"|an unsigned integer"),
     ("decodeStamp", "c201", "\\$|0|2(1)|tag 1"),
+    // An integer keeps its tag: package:cbor drops it, the runtime puts it
+    // back (dgtlrift/cddlc#502).
+    ("decodeAnswer", "c9182a", "decoded c9182a"),
+    ("decodeAnswer", "c8182a", "\\$|0|8(42)|tag 9"),
+    ("decodeAnswer", "c9182b", "\\$|0|43|must equal 42"),
+    // A uint past 2^63 - 1 is held as its bit pattern and compared unsigned
+    // (dgtlrift/cddlc#499): 2^64 - 1 isn't at most 10, and is at least 2^63.
+    (
+        "decodeStamp",
+        "c11bffffffffffffffff",
+        "decoded c11bffffffffffffffff",
+    ),
+    (
+        "decodeLimit",
+        "1bffffffffffffffff",
+        "\\$|0|18446744073709551615|value must be <= 10",
+    ),
+    (
+        "decodeBig",
+        "1bffffffffffffffff",
+        "decoded 1bffffffffffffffff",
+    ),
+    (
+        "decodeBig",
+        "1b7fffffffffffffff",
+        "\\$|0|9223372036854775807|value must be >= 9223372036854775808",
+    ),
     // A repeated group's members are the array's items.
     ("decodePairs", "840161610203", "\\$[3]|5|3|text"),
     (
