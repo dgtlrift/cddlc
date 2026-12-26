@@ -1033,6 +1033,8 @@ fn emit_struct(w: &mut IndentWriter, cx: &Cx, s: &StructDef) {
         let key = match &f.key {
             cddlc_ir::FieldKey::Text(t) => lua_str(t),
             _ if cx.json() => lua_str(&cddlc_codegen::field_key_json(&f.key)),
+            // Above 2^63, its 64-bit pattern as a uint (dgtlrift/cddlc#500).
+            cddlc_ir::FieldKey::Uint(n) => format!("R.uint({})", lua_int(*n as i128)),
             other => format!("R.int({})", cddlc_codegen::field_key_json(other)),
         };
         match &f.occurrence {
@@ -2244,7 +2246,11 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     // decimal text in JSON (RFC 8727).
     let int_key =
         cddlc_codegen::key_is_integer(&m.key_ty, cx.module) || matches!(scalar, Some((true, _)));
+    // A uint key above 2^63 is held as its 64-bit pattern (dgtlrift/cddlc#500).
+    let uint_key = key_is_uint(&m.key_ty, cx.module);
     let key = match (int_key, scalar) {
+        (true, _) if uint_key && cx.json() => "R.uint_text(k)".to_string(),
+        (true, _) if uint_key => "R.uint(k)".to_string(),
         (true, Some((_, true))) if cx.json() => {
             "(math.type(k) == \"integer\" and string.format(\"%d\", k) or k)".to_string()
         }
@@ -2280,11 +2286,7 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     w.line(&format!(
         "for k, x in pairs(R.as_map({raw}, {})) do v[{}] = {} end",
         lua_str(&t),
-        if int_key {
-            "(k:match(\"^-?%d+$\") and math.tointeger(tonumber(k))) or k"
-        } else {
-            "k"
-        },
+        if int_key { "R.int_key(k)" } else { "k" },
         from_raw(&m.val_ty, "x", &format!("{t} value"))
     ));
     // Its keys checked too, so a choice of one-entry maps takes the right
@@ -2294,6 +2296,23 @@ fn emit_table(w: &mut IndentWriter, cx: &Cx, m: &MapDef) {
     w.dedent();
     w.line("end");
     emit_encode_decode(w, cx, &t);
+}
+
+/// Whether a map's keys are all `uint`, through aliases and tags.
+fn key_is_uint(ty: &TypeRef, module: &IrModule) -> bool {
+    fn go(ty: &TypeRef, module: &IrModule, depth: usize) -> bool {
+        match ty {
+            TypeRef::Primitive(p) => matches!(p, Primitive::Uint),
+            TypeRef::Named(n) if depth < 32 => match module.get(n) {
+                Some(TypeDef::Alias(a)) => go(&a.ty, module, depth + 1),
+                _ => false,
+            },
+            TypeRef::Tagged(_, inner) => go(inner, module, depth),
+            TypeRef::Choice(cs) => !cs.is_empty() && cs.iter().all(|c| go(c, module, depth)),
+            _ => false,
+        }
+    }
+    go(ty, module, 0)
 }
 
 // ── Alias ─────────────────────────────────────────────────────────────────────

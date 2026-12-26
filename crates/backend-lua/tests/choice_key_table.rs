@@ -50,8 +50,5 @@ fn a_choice_key_is_the_plain_value() {
         json.contains("(math.type(k) == \"integer\" and string.format(\"%d\", k) or k)"),
         "{json}"
     );
-    assert!(
-        json.contains("(k:match(\"^-?%d+$\") and math.tointeger(tonumber(k))) or k"),
-        "{json}"
-    );
+    assert!(json.contains("v[R.int_key(k)] = "), "{json}");
 }

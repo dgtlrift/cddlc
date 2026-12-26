@@ -210,7 +210,9 @@ function R.as_map(item, at)
     -- Keys are read as text: an integer key as its decimal text (dgtlrift/cddlc#176).
     local kv
     if key.k == "text" then kv = key.v
-    elseif key.k == "uint" or key.k == "nint" then kv = string.format("%d", key.v)
+    -- A uint above 2^63 is its unsigned decimal, not its 64-bit pattern's.
+    elseif key.k == "uint" then kv = R.uint_text(key.v)
+    elseif key.k == "nint" then kv = string.format("%d", key.v)
     else fail(at, "map keys must be text or integers", key, "text or an integer") end
     if m[kv] ~= nil then fail(at, "duplicate key \"" .. kv .. "\"", item, "no duplicate keys") end
     m[kv] = p[2]
@@ -323,6 +325,20 @@ local function uint_text(n)
   if n >= 0 then return string.format("%d", n) end
   local q = (n >> 1) // 5 -- n / 10, unsigned
   return string.format("%d", q) .. string.format("%d", n - q * 10)
+end
+R.uint_text = uint_text
+
+--- A map key's text as the integer it is, or the text: a uint above 2^63 as
+--- its 64-bit pattern (dgtlrift/cddlc#500).
+function R.int_key(k)
+  if not k:match("^-?%d+$") then return k end
+  local n = math.tointeger(tonumber(k))
+  if n and string.format("%d", n) == k then return n end
+  if k:sub(1, 1) == "-" or #k > 20 then return k end
+  local v = 0
+  for i = 1, #k do v = v * 10 + (k:byte(i) - 48) end -- wraps, mod 2^64
+  if uint_text(v) == k then return v end
+  return k
 end
 
 local JSON_ESC = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t", ["\b"] = "\\b", ["\f"] = "\\f" }
