@@ -380,7 +380,7 @@ reading = {
 ```
 
 - **One `source` line per input file,** with its path as given on the command line, and the SHA-256 and size of its contents.
-- **The release** is the tag of the commit cddlc was built from, else `v` and the crate version. The commit, branch and remote come from the checkout it was built in: `unknown` outside one, or set with `CDDLC_BUILD_RELEASE`, `_COMMIT`, `_BRANCH` and `_REMOTE`. `cddlc --version` prints the same.
+- **The release** is the tag of the commit cddlc was built from, else `v` and the crate version. The commit, branch and remote come from the checkout it was built in: `unknown` outside one, or set with `CDDLC_BUILD_RELEASE`, `_COMMIT`, `_BRANCH` and `_REMOTE`. `cddlc --version` prints the same. With `CDDLC_REPRODUCIBLE=1` in the environment they are `<commit>`, `<branch>` and `<remote>`, so any build of the same release writes the same bytes (what `scripts/snapshot.sh` compares across platforms).
 - **No timestamp,** so the output depends only on the inputs and the cddlc.
 
 **The schema's boilerplate is carried over.** The comment block at the top of a `.cddl` file (a copyright or license notice, say) is repeated below the header in every generated file, with the `;` replaced by the target's comment syntax:
@@ -761,8 +761,30 @@ CDDLC_TEST_PLATFORMS="me@winbox" CDDLC_TEST_HOSTS="me@build1" scripts/test-all.s
   `swift`, `dart`).
 - **Summary:** `summary.txt` adds a matrix of each step against each platform (`linux-x86_64`,
   `macos-arm64`, `windows-x86_64`, ...), and lists each failure with its log.
+- **Same bytes:** with the `workspace` group, the summary also compares each platform's
+  snapshot with this machine's (below). A file that differs counts as a failure.
 - **Exit status:** nonzero if any step fails on any platform.
 - **schema-fuzz** runs on this machine only, where the external schemas are.
+
+**The same bytes on every platform** (dgtlrift/cddlc#217). `scripts/snapshot.sh DIR` generates
+every reference schema in every language, format and option set that changes the output (C and
+Rust runtimes, `--no-std`, `--dcbor`, Java EE, `--interop`). It writes the SHA-256 of every file to
+`DIR/manifest.txt`, and keeps the files in `DIR/tree/` and packed in `DIR/tree.tar.gz`. `scripts/snapshot.sh --compare A B ...`
+lists the files in which `B` and the others differ from `A`, with the first lines that differ.
+
+- **Generated code:** path separators, line endings and hash-map iteration order would show here.
+- **Encodings:** the interop vectors (`vectors.cbor` and `vectors.json`) are in the snapshot, and
+  each language's interop harness re-encodes every vector byte for byte. When the vectors match
+  across platforms and the harnesses pass on each, every language encodes alike everywhere:
+  float formatting, integer widths, `char` signedness and dCBOR's key order included.
+- **The header:** `CDDLC_REPRODUCIBLE` is set, so the header names no commit, branch or remote,
+  and the schemas are given by their path from the repository's root.
+- **A failure, or a schema a backend can't hold,** is kept as the variant's `status.txt` and
+  `messages.txt`, so one that fails on a single platform shows up too.
+- **In test-all.sh,** the `workspace` group's `snapshot` step keeps the list and the files
+  (packed, about 10 MB) in `<run>/workspace/snapshot/`.
+- **In CI,** the `snapshot` jobs run on Linux, macOS and Windows, and `same bytes on every OS`
+  compares them.
 
 A Windows host runs under Git for Windows's bash, reached through the OpenSSH server with bash as
 its default shell. WSL runs Linux toolchains, so it doesn't test Windows.

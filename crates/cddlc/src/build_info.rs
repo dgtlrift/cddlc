@@ -25,10 +25,21 @@ pub const LONG_VERSION: &str = concat!(
 /// The lines after `@generated` in every generated file's header: which cddlc made
 /// it, and from which sources. No timestamp, so the output depends only on the
 /// inputs and this cddlc.
+///
+/// With `CDDLC_REPRODUCIBLE` set (to anything but empty or `0`), the commit, branch
+/// and remote are `<commit>`, `<branch>` and `<remote>`, so every build of the same
+/// release writes the same bytes: what scripts/snapshot.sh compares across
+/// platforms (dgtlrift/cddlc#217), each with its own checkout.
 pub fn provenance(inputs: &[std::path::PathBuf]) -> Vec<String> {
+    let reproducible = std::env::var("CDDLC_REPRODUCIBLE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let (commit, branch, remote) = if reproducible {
+        ("<commit>", "<branch>", "<remote>")
+    } else {
+        (COMMIT, BRANCH, REMOTE)
+    };
     let mut lines = vec![
-        format!("cddlc {RELEASE} ({COMMIT})"),
-        format!("branch {BRANCH}, {REMOTE}"),
+        format!("cddlc {RELEASE} ({commit})"),
+        format!("branch {branch}, {remote}"),
     ];
     for p in inputs {
         lines.push(match std::fs::read(p) {
