@@ -246,6 +246,63 @@ runtime, and each language's toolchain.
 Across the build-test schemas, C++, C#, Python and PHP agree byte for byte on
 every type.
 
+## The cross-language matrix over test instances
+
+`scripts/interop-matrix.py` runs every language over a schema's stored test
+instances (above), then every language over what every other one wrote
+(dgtlrift/cddlc#166). `scripts/interop-matrix.sh` does it for every reference
+schema:
+
+```bash
+scripts/interop-matrix.sh [-o DIR] [--import DIR] [lang ...]
+# == records: ok (records.cddl on macos-arm64: 11 decoders, 11 encoders, 9075 ok, 0 failures: ...)
+scripts/interop-matrix.py target/instances/records --langs cpp,python,go [--work DIR] [--export DIR] [--import DIR]
+```
+
+1. **Encode:** each language decodes every valid instance and encodes it again
+   (`refapp batch`). The invalid instances must be rejected (`decode-error` or
+   `constraint-violation`).
+2. **Decode:** every language decodes the bytes each of the others wrote, and
+   encodes them again.
+
+Each (encoder, decoder, instance) gets a verdict:
+
+- `ok`: the bytes came back the same.
+- `equal-except-encoding`: the same value, encoded otherwise (integer or float width, length
+  form, key order). This passes, and the report counts it (≈).
+- `different`, with the first path where the values differ.
+- `decode-error` (or `constraint-violation`) or `crash`, with the decoder's error.
+- `skipped`: the decoder doesn't know the type, or the encoder wrote nothing.
+
+An invalid instance a language takes is `accepted`, and that is a failure.
+
+**Encoders and decoders are named `<language>@<platform>`** (`python@linux-x86_64`). The
+platform is named as `scripts/test-all.sh` names it, or as `--platform` (or `CDDLC_PLATFORM`)
+gives it. `--export DIR` writes each language's encodings to `DIR/<language>@<platform>.json`.
+Another machine's `--import DIR` adds them as rows: its languages' bytes, decoded by this
+machine's languages. They're compared only when made from the same instances (the schema's
+SHA-256 and the seeds); a set made from others is listed as not compared.
+
+**The report** is `matrix.md` and `matrix.json` in the work directory. Rows are encoders, with
+the instances first, and columns are this machine's decoders. A failing cell counts its
+failures. Each failure is listed with the type, the instance's seed, the bytes and the
+decoder's error (path, offset, found, expected), so it can be replayed with `refapp decode`.
+The last row counts the invalid instances each decoder rejected.
+
+**`--dcbor`** (`CDDLC_MATRIX_DCBOR=1` for the `.sh`) generates every library with `--dcbor`.
+Every language must then write the same bytes for each instance, and a decoder must give back
+the encoder's bytes exactly. `equal-except-encoding` becomes a failure (`not-canonical`).
+Encodings made with `--dcbor` are compared only with others made with it.
+
+`interop-matrix.sh` writes `DIR/summary.md`, one line per schema. Each schema's report is in
+`DIR/<schema>/`, its instances in `DIR/instances/<schema>/`, and its encodings in
+`DIR/encodings/<schema>/`. `CDDLC_INTEROP_SCHEMAS` picks schemas, as for
+`scripts/interop.sh`. `CDDLC_MATRIX_SEED` and `CDDLC_MATRIX_COUNT` (default 1 and 10) pick
+the seeds. Both scripts exit 0 when everything passes, 1 on a failure, and 2 on a usage error.
+
+`scripts/interop.sh` stays: it runs each language's own test framework over vectors in the
+generated packages. This matrix covers many more values, and decodes data each language wrote.
+
 ## Fuzzing any schema, including one kept outside the repository
 
 `scripts/schema-fuzz.py` tests cddlc and the generated code against any CDDL
