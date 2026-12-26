@@ -34,12 +34,12 @@ const NESTED: &str = "outer = [a: inner, n: uint]\ninner = [tag: 1, +item: opt]\
 fn a_nested_record_has_the_items_it_needs() {
     let g = generate(NESTED, Format::Cbor);
     assert!(
-        g.contains("original.a = [] { Inner v{}; v.item_count = 1; return v; }();"),
+        g.contains("Inner &v = *q; v.item_count = 1; return q;"),
         "{g}"
     );
     let g = generate(NESTED, Format::Json);
     assert!(
-        g.contains("original.a = [] { Inner v{}; v.item.resize(1); return v; }();"),
+        g.contains("Inner &v = *q; v.item.resize(1); return q;"),
         "{g}"
     );
 }

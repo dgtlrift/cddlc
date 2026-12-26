@@ -328,6 +328,14 @@ function R.from_lua_u(x)
   return R.from_lua(x)
 end
 
+--- As from_lua, an integer as a uint when `uint`, a string as bytes when
+--- `bytes`: a choice with `bstr` and no `tstr` (dgtlrift/cddlc#505).
+function R.from_lua_as(x, uint, bytes)
+  if uint and math.type(x) == "integer" then return R.uint(x) end
+  if bytes and type(x) == "string" then return R.bytes(x) end
+  return R.from_lua(x)
+end
+
 --- The first of `alts` (functions from an item to a value) that reads `item`:
 --- a choice of named types. Raises the last one's error if none does.
 function R.first_of(item, alts)

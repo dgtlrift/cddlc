@@ -3993,8 +3993,8 @@ fn emit_roundtrip_tests(module: &IrModule, opts: &CodegenOptions) -> String {
         match def {
             TypeDef::Struct(s) => emit_struct_roundtrip(&mut w, s, module, opts),
             TypeDef::Enum(e) => emit_enum_roundtrip(&mut w, e, module, opts),
-            TypeDef::Alias(a) => emit_alias_roundtrip(&mut w, a, opts),
-            TypeDef::Array(a) => emit_array_roundtrip(&mut w, a, opts),
+            TypeDef::Alias(a) => emit_alias_roundtrip(&mut w, a, module, opts),
+            TypeDef::Array(a) => emit_array_roundtrip(&mut w, a, module, opts),
             TypeDef::Map(m) => emit_map_roundtrip(&mut w, m, opts),
         }
         w.blank();
@@ -4016,12 +4016,7 @@ fn emit_struct_roundtrip(
     // needs an item).
     // Nor when a required member is an array or a map that needs items
     // (dgtlrift/cddlc#505).
-    if cddlc_codegen::default_is_encodable(s)
-        && !s
-            .fields
-            .iter()
-            .any(|f| f.occurrence.is_required() && names_counted(&f.ty, module))
-    {
+    if cddlc_codegen::default_is_encodable(s) && struct_default_ok(s, module, &mut Vec::new()) {
         w.line("#[test]");
         w.line(&format!("fn {test_name}_default() {{"));
         w.indent();
@@ -4038,8 +4033,24 @@ fn emit_struct_roundtrip(
         w.blank();
     }
 
-    // Tier 2: explicit values test
-    w.line("#[test]");
+    // Tier 2: explicit values test, when each member's value is valid: a
+    // `Default` holding an empty array or map that needs items isn't
+    // (dgtlrift/cddlc#505).
+    let explicit_ok = s
+        .fields
+        .iter()
+        .filter(|f| f.occurrence.is_required())
+        .all(|f| match &f.ty {
+            TypeRef::Named(n) if counted_value(&f.ty, module, opts).is_some() => {
+                counted_items_ok(n, module)
+            }
+            ty => default_ok(ty, module, &mut Vec::new()),
+        });
+    w.line(if explicit_ok {
+        "#[test]"
+    } else {
+        "#[cfg(any())]"
+    });
     w.line(&format!("fn {test_name}_explicit() {{"));
     w.indent();
     w.line(&format!("let original = {} {{", type_name));
@@ -4145,20 +4156,64 @@ fn is_map_struct(name: &str, module: &IrModule) -> bool {
     matches!(module.get(name), Some(TypeDef::Struct(s)) if s.encoding == cddlc_ir::StructEncoding::Map)
 }
 
-/// Whether `ty` names an array or a map that can't be empty, whose
-/// `Default` (empty) doesn't decode back (dgtlrift/cddlc#505).
-fn names_counted(ty: &TypeRef, module: &IrModule) -> bool {
+/// Whether `ty`'s `Default` decodes back: it holds no empty array or map
+/// that needs items, down through its required members, its default variant
+/// and its aliases (dgtlrift/cddlc#505).
+fn default_ok(ty: &TypeRef, module: &IrModule, seen: &mut Vec<String>) -> bool {
     match ty {
-        TypeRef::Named(n) => match module.get(n) {
-            Some(TypeDef::Array(a)) => !cddlc_codegen::may_be_empty(&a.occurrence),
-            Some(TypeDef::Map(m)) => !cddlc_codegen::may_be_empty(&m.occurrence),
-            Some(TypeDef::Alias(a)) if a.constraints.is_empty() && a.tagged.is_none() => {
-                names_counted(&a.ty, module)
+        TypeRef::Named(n) => {
+            if seen.iter().any(|s| s == n.as_str()) {
+                return true;
             }
-            _ => false,
+            seen.push(n.to_string());
+            let ok = match module.get(n) {
+                Some(TypeDef::Array(a)) => cddlc_codegen::may_be_empty(&a.occurrence),
+                Some(TypeDef::Map(m)) => cddlc_codegen::may_be_empty(&m.occurrence),
+                Some(TypeDef::Alias(a)) => default_ok(&a.ty, module, seen),
+                Some(TypeDef::Enum(e)) => {
+                    default_variant(e, module).is_none_or(|v| default_ok(&v.ty, module, seen))
+                }
+                Some(TypeDef::Struct(s)) => struct_default_ok(s, module, seen),
+                None => true,
+            };
+            seen.pop();
+            ok
+        }
+        TypeRef::Tagged(_, inner) => default_ok(inner, module, seen),
+        TypeRef::Choice(cs) => cs.first().is_none_or(|c| default_ok(c, module, seen)),
+        TypeRef::Primitive(_) => true,
+    }
+}
+
+/// [`default_ok`] for a struct: its required members' defaults, and no
+/// repeated member or computed key that needs an entry.
+fn struct_default_ok(s: &StructDef, module: &IrModule, seen: &mut Vec<String>) -> bool {
+    s.fields.iter().all(|f| {
+        if f.occurrence.is_repeated() {
+            cddlc_codegen::repeat_bounds(&f.occurrence).0 == 0
+        } else {
+            !f.occurrence.is_required() || default_ok(&f.ty, module, seen)
+        }
+    }) && s
+        .rest
+        .iter()
+        .chain(&s.more_rests)
+        .all(|r| cddlc_ir::member_bounds(&r.occurrence).0 == 0)
+}
+
+/// Whether [`counted_value`]'s items or entry, `Default`s, are valid.
+fn counted_items_ok(n: &str, module: &IrModule) -> bool {
+    match module.get(n) {
+        Some(TypeDef::Array(a)) => default_ok(&a.element, module, &mut Vec::new()),
+        Some(TypeDef::Map(m)) => {
+            default_ok(&m.key_ty, module, &mut Vec::new())
+                && default_ok(&m.val_ty, module, &mut Vec::new())
+        }
+        Some(TypeDef::Alias(a)) => match &a.ty {
+            TypeRef::Named(m) => counted_items_ok(m, module),
+            _ => true,
         },
-        TypeRef::Tagged(_, inner) => names_counted(inner, module),
-        _ => false,
+        _ => true,
     }
 }
 
@@ -4198,13 +4253,11 @@ fn emit_enum_roundtrip(
     let test_name = format!("roundtrip_{}", to_snake_case(&e.name));
     let mut used_tests = HashSet::from([format!("{test_name}_default")]);
 
-    // Its default is its first variant's, which an empty array or map that
-    // needs items isn't (dgtlrift/cddlc#505).
-    let default_ok = e
-        .variants
-        .first()
-        .is_none_or(|v| !names_counted(&v.ty, module));
-    w.line(if default_ok {
+    // Its default is its default variant's, which may hold an empty array or
+    // map that needs items (dgtlrift/cddlc#505).
+    let default_valid =
+        default_variant(e, module).is_none_or(|v| default_ok(&v.ty, module, &mut Vec::new()));
+    w.line(if default_valid {
         "#[test]"
     } else {
         "#[cfg(any())]"
@@ -4280,7 +4333,12 @@ fn emit_enum_roundtrip(
         let var_test = variant_test_name(&test_name, &v.name, &mut used_tests);
 
         w.blank();
-        w.line("#[test]");
+        // A map variant's `Default` may not be valid (dgtlrift/cddlc#505).
+        w.line(if default_ok(&v.ty, module, &mut Vec::new()) {
+            "#[test]"
+        } else {
+            "#[cfg(any())]"
+        });
         w.line(&format!("fn {var_test}() {{"));
         w.indent();
         w.line(&format!("let original = {construct};"));
@@ -4323,7 +4381,12 @@ fn variant_test_name(test_name: &str, variant: &str, used: &mut HashSet<String>)
     name
 }
 
-fn emit_alias_roundtrip(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOptions) {
+fn emit_alias_roundtrip(
+    w: &mut IndentWriter,
+    a: &AliasDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
     if a.constraints.is_empty() && a.tagged.is_none() {
         return; // simple alias — no interesting test to write
     }
@@ -4331,8 +4394,13 @@ fn emit_alias_roundtrip(w: &mut IndentWriter, a: &AliasDef, opts: &CodegenOption
     let type_name = to_pascal_case(&a.name);
     let test_name = format!("roundtrip_{}", to_snake_case(&a.name));
 
-    // Tier 1: default roundtrip (constrained newtype)
-    w.line("#[test]");
+    // Tier 1: default roundtrip (constrained newtype), when its `Default` is
+    // valid (dgtlrift/cddlc#505).
+    w.line(if default_ok(&a.ty, module, &mut Vec::new()) {
+        "#[test]"
+    } else {
+        "#[cfg(any())]"
+    });
     w.line(&format!("fn {test_name}_default() {{"));
     w.indent();
     w.line(&format!("let original = {}::default();", type_name));
@@ -4478,7 +4546,12 @@ fn emit_map_roundtrip(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
     w.line("}");
 }
 
-fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
+fn emit_array_roundtrip(
+    w: &mut IndentWriter,
+    a: &ArrayDef,
+    module: &IrModule,
+    opts: &CodegenOptions,
+) {
     // Arrays are type aliases — test via the element type directly
     let type_name = to_pascal_case(&a.name);
     let test_name = format!("roundtrip_{}", to_snake_case(&a.name));
@@ -4490,6 +4563,12 @@ fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOption
             primitive_default_expr(&a.element, opts)
         )
     });
+    // Its items' `Default` may not be valid (dgtlrift/cddlc#505).
+    let test_attr = if fewest.is_none() || default_ok(&a.element, module, &mut Vec::new()) {
+        "#[test]"
+    } else {
+        "#[cfg(any())]"
+    };
     if a.flat {
         // A repeated group goes through its own encode/decode functions.
         let snake = to_snake_case(&a.name);
@@ -4497,7 +4576,7 @@ fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOption
             w.line("#[allow(unexpected_cfgs)]");
             w.line("#[cfg(not(feature = \"no-std\"))]");
         }
-        w.line("#[test]");
+        w.line(test_attr);
         w.line(&format!("fn {test_name}_empty() {{"));
         w.indent();
         match &fewest {
@@ -4515,7 +4594,7 @@ fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOption
     if opts.no_std {
         // A heapless array goes through its own encode/decode functions.
         let snake = to_snake_case(&a.name);
-        w.line("#[test]");
+        w.line(test_attr);
         w.line(&format!("fn {test_name}_empty() {{"));
         w.indent();
         match &fewest {
@@ -4535,7 +4614,7 @@ fn emit_array_roundtrip(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOption
 
     w.line("#[allow(unexpected_cfgs)]");
     w.line("#[cfg(not(feature = \"no-std\"))]");
-    w.line("#[test]");
+    w.line(test_attr);
     w.line(&format!("fn {test_name}_empty() {{"));
     w.indent();
     match &fewest {

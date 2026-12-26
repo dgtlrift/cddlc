@@ -1363,10 +1363,13 @@ fn emit_c_fill_value(
             }
         }
     }
+    // Past a few levels only a type that holds itself stops: one that
+    // doesn't is filled in full (dgtlrift/cddlc#505).
+    let depth_ok = depth < 4 || !cddlc_codegen::reaches_itself(resolve_named(n, module), module);
     // An array or a map that can't be empty has its fewest items or
     // entries, each like the first (`[+ int]`; dgtlrift/cddlc#505).
     match module.get(resolve_named(n, module)) {
-        Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) && depth < 4 => {
+        Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) && depth_ok => {
             let min = cddlc_codegen::fill_count(&a.occurrence, 0);
             emit_c_fill_value(w, &format!("{var}.items[0]"), &a.element, module, depth + 1);
             w.line(&format!(
@@ -1375,7 +1378,7 @@ fn emit_c_fill_value(
             w.line(&format!("{var}.count = {min};"));
             return;
         }
-        Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) && depth < 4 => {
+        Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) && depth_ok => {
             emit_c_fill_value(
                 w,
                 &format!("{var}.entries[0].key"),
@@ -1413,7 +1416,7 @@ fn emit_c_fill_value(
     }
     // A record's required members pinned to a literal hold it, and its
     // choice and record members are filled the same way.
-    if let (Some(TypeDef::Struct(st)), true) = (module.get(resolve_named(n, module)), depth < 4) {
+    if let (Some(TypeDef::Struct(st)), true) = (module.get(resolve_named(n, module)), depth_ok) {
         for f in st.fields.iter() {
             // A repeated member that needs items has its fewest, each like
             // the first (RFC 8990's `divert-option = [O_DIVERT,
@@ -1451,7 +1454,7 @@ fn emit_c_fill_value(
         }
         return;
     }
-    if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth < 4) {
+    if let (Some(TypeDef::Enum(e)), true) = (module.get(resolve_named(n, module)), depth_ok) {
         // The first alternative that holds its value in place: a pointer one
         // has nothing to point at here.
         let Some(v) = e

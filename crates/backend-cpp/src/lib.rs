@@ -1798,7 +1798,7 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             }
             // Every variant holds a named value: the first, filled, in its
             // `Box` when it's one (RFC 8927's mapping values).
-            if depth < 4 {
+            if depth < 4 || !cddlc_codegen::reaches_itself(name, module) {
                 if let Some((v, n)) = e.variants.iter().find_map(|v| match &v.ty {
                     TypeRef::Named(n) => Some((v, n)),
                     _ => None,
@@ -1814,19 +1814,39 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             }
             return format!("{t}{{}}");
         }
-        Some(TypeDef::Struct(_)) if depth < 4 => {}
+        // Past a few levels only a type that holds itself stops
+        // (dgtlrift/cddlc#505).
+        Some(TypeDef::Struct(_)) if depth < 4 || !cddlc_codegen::reaches_itself(name, module) => {}
         // The fewest items it needs (`[+ int]`; dgtlrift/cddlc#505): a
         // vector in JSON, a struct of them in CBOR.
         Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
             let min = cddlc_codegen::fill_count(&a.occurrence, 0);
-            let set = if json {
+            let mut set = if json {
                 format!("v.resize({min});")
             } else if heap {
                 format!("v.items.resize({min});")
             } else {
                 format!("v.count = {min};")
             };
-            return format!("[] {{ {t} v{{}}; {set} return v; }}()");
+            // Each item filled: an `any` is the null item, and a record's
+            // own items are there (dgtlrift/cddlc#505).
+            let item = match &a.element {
+                TypeRef::Primitive(Primitive::Any) if !json => Some(CPP_NULL_ITEM.to_owned()),
+                TypeRef::Named(n) if depth < 4 || !cddlc_codegen::reaches_itself(n, module) => {
+                    let x = cpp_filled_at(n, module, depth + 1, json, heap);
+                    (x != format!("{}{{}}", to_pascal_case(n))).then_some(x)
+                }
+                _ => None,
+            };
+            if let Some(x) = item {
+                let range = if json { "v" } else { "v.items" };
+                set.push_str(&if json || heap {
+                    format!(" for (auto &e : {range}) e = {x};")
+                } else {
+                    format!(" for (std::size_t i = 0; i < {min}; i++) v.items[i] = {x};")
+                });
+            }
+            return cpp_built(&t, &set);
         }
         // One default entry (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
         Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) && !json => {
@@ -1835,7 +1855,28 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             } else {
                 "v.count = 1;"
             };
-            return format!("[] {{ {t} v{{}}; {set} return v; }}()");
+            return cpp_built(&t, &set);
+        }
+        // Its value filled: an alias is a struct of it (`COSE_Sign_Tagged =
+        // #6.98(COSE_Sign)`; dgtlrift/cddlc#505).
+        Some(TypeDef::Alias(a)) if !json => {
+            let inner = match &a.ty {
+                TypeRef::Named(n) => Some(n),
+                TypeRef::Tagged(_, i) => match &**i {
+                    TypeRef::Named(n) => Some(n),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(n) = inner.filter(|n| depth < 4 || !cddlc_codegen::reaches_itself(n, module))
+            else {
+                return format!("{t}{{}}");
+            };
+            let x = cpp_filled_at(n, module, depth + 1, json, heap);
+            if x == format!("{}{{}}", to_pascal_case(n)) {
+                return format!("{t}{{}}");
+            }
+            return cpp_built(&t, &format!("v.value = {x};"));
         }
         _ => return format!("{t}{{}}"),
     }
@@ -1880,14 +1921,16 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
             if let TypeRef::Named(n) = &f.ty {
                 let counted = matches!(module.get(n),
                     Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence));
+                let x = cpp_filled_at(n, module, depth + 1, json, heap);
+                // Any member that fills differently from its default too
+                // (dgtlrift/cddlc#505).
+                let differs = x != format!("{}{{}}", to_pascal_case(n));
                 if counted
                     || matches!(module.get(n), Some(TypeDef::Struct(_)))
                         && needs_items(n, module, 0)
+                    || differs
                 {
-                    sets.push(format!(
-                        "v.{m} = {};",
-                        cpp_filled_at(n, module, depth + 1, json, heap)
-                    ));
+                    sets.push(format!("v.{m} = {x};"));
                 }
             }
         }
@@ -1895,8 +1938,17 @@ fn cpp_filled_at(name: &str, module: &IrModule, depth: usize, json: bool, heap: 
     if sets.is_empty() {
         format!("{t}{{}}")
     } else {
-        format!("[] {{ {t} v{{}}; {} return v; }}()", sets.join(" "))
+        cpp_built(&t, &sets.join(" "))
     }
+}
+
+/// A test value of `t` that `body` fills in `v`: built once, on the heap, as
+/// a deep one (RFC 8727's `Indicator`) is too big for the stack.
+fn cpp_built(t: &str, body: &str) -> String {
+    format!(
+        "[]() -> const {t} & {{ static const std::unique_ptr<{t}> p = [] {{ \
+         auto q = std::make_unique<{t}>(); {t} &v = *q; {body} return q; }}(); return *p; }}()"
+    )
 }
 
 /// Whether `name` is an array or a map that can't be empty (dgtlrift/cddlc#505).
@@ -3736,7 +3788,8 @@ fn emit_tests(module: &IrModule, opts: &CodegenOptions) -> String {
 
     w.line(&format!("using namespace {ns};"));
     w.blank();
-    w.line("static uint8_t buf[1024];");
+    // Room for a value filled several levels deep (RFC 8727's `Indicator`).
+    w.line("static uint8_t buf[65536];");
     w.blank();
     // A recursive member's memory, from the heap here; any allocator (a pool,
     // an arena) works (dgtlrift/cddlc#156).
@@ -3928,7 +3981,8 @@ fn emit_cpp_type_test(
                                 TypeDef::Struct(_)
                                 | TypeDef::Enum(_)
                                 | TypeDef::Array(_)
-                                | TypeDef::Map(_),
+                                | TypeDef::Map(_)
+                                | TypeDef::Alias(_),
                             ) => cpp_filled(n, module, is_heap(_opts)),
                             _ => format!("{t}{{}}"),
                         },
@@ -3937,11 +3991,22 @@ fn emit_cpp_type_test(
                     format!("{type_name}::make_{k}({arg})")
                 })
                 .collect();
+            // One value at a time, on the heap: a list of them all is on the
+            // stack, too big for large variants (RFC 8727's `Observable`).
             w.line(&format!(
-                "for (const {type_name} &original : {{ {} }}) {{",
-                values.join(", ")
+                "for (std::size_t k_ = 0; k_ < {}; k_++) {{",
+                values.len()
             ));
             w.indent();
+            w.line(&heap_local(&type_name, "original"));
+            w.line("switch (k_) {");
+            for (i, v) in values.iter().enumerate() {
+                // In a function of its own, so one case's temporaries are off
+                // the stack before the next.
+                w.line(&format!("case {i}: [&] {{ original = {v}; }}(); break;"));
+            }
+            w.line("default: break;");
+            w.line("}");
             enum_loop = true;
         }
         TypeDef::Struct(s) => {
@@ -3968,15 +4033,18 @@ fn emit_cpp_type_test(
                 .filter(|f| f.occurrence.is_required() && !is_boxed(&s.name, &f.name))
             {
                 if let TypeRef::Named(n) = &f.ty {
-                    // An array or a map member too (dgtlrift/cddlc#505).
+                    // Any member that fills differently from its default too
+                    // (dgtlrift/cddlc#505).
+                    let x = cpp_filled(n, module, is_heap(_opts));
+                    let differs = x != format!("{}{{}}", to_pascal_case(n));
                     if counted(n, module)
                         || matches!(module.get(n), Some(TypeDef::Struct(_)))
                             && needs_items(n, module, 0)
+                        || differs
                     {
                         w.line(&format!(
-                            "original.{} = {};",
+                            "original.{} = {x};",
                             cddlc_codegen::cpp_ident(&f.name),
-                            cpp_filled(n, module, is_heap(_opts))
                         ));
                     }
                 }
@@ -4201,13 +4269,20 @@ fn emit_cpp_type_test(
             }
         }
         // The fewest items it needs (`[+ int]`; dgtlrift/cddlc#505).
+        // Each item filled as `cpp_filled` fills it.
         TypeDef::Array(a) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
             w.line(&heap_local(&type_name, "original"));
-            let min = cddlc_codegen::fill_count(&a.occurrence, 0);
-            if is_heap(_opts) {
-                w.line(&format!("original.items.resize({min});"));
-            } else {
-                w.line(&format!("original.count = {min};"));
+            w.line(&format!(
+                "original = {};",
+                cpp_filled(&a.name, module, is_heap(_opts))
+            ));
+        }
+        // An alias of a type that needs items has them (dgtlrift/cddlc#505).
+        TypeDef::Alias(_) => {
+            w.line(&heap_local(&type_name, "original"));
+            let x = cpp_filled(def.name(), module, is_heap(_opts));
+            if x != format!("{type_name}{{}}") {
+                w.line(&format!("original = {x};"));
             }
         }
         _ => {

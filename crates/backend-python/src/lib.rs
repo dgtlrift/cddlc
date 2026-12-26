@@ -3477,7 +3477,14 @@ fn py_value(
         TypeRef::Named(n) => {
             // An alias doesn't nest: it's its type's value even past the
             // limit (RFC 8990's `IPPROTO_TCP = 6`, dgtlrift/cddlc#438).
-            if depth > MAX_FIXTURE_DEPTH && !matches!(module.get(n), Some(TypeDef::Alias(_))) {
+            // Past the limit, a few levels more of the least value: its
+            // required members, and the items it needs, which stop unless
+            // the schema has no finite value (dgtlrift/cddlc#505).
+            // An alias keeps its explicit value: an `any`'s least is `null`,
+            // which an optional member reads back as absent.
+            let explicit = explicit
+                && (depth <= MAX_FIXTURE_DEPTH || matches!(module.get(n), Some(TypeDef::Alias(_))));
+            if depth > MAX_FIXTURE_DEPTH + 8 && !matches!(module.get(n), Some(TypeDef::Alias(_))) {
                 // An array or table is empty, not None: a required one must
                 // be there (dgtlrift/cddlc#245).
                 return match module.get(n) {
@@ -3486,18 +3493,31 @@ fn py_value(
                     Some(TypeDef::Struct(s)) if !cddlc_codegen::reaches_itself(n, module) => {
                         py_struct_value(s, module, opts, explicit, depth)
                     }
+                    // One that needs items and holds itself is left out, as
+                    // an optional member is (dgtlrift/cddlc#505).
+                    Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                        "None".into()
+                    }
+                    Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) => {
+                        "None".into()
+                    }
                     Some(TypeDef::Array(_) | TypeDef::Map(_)) => format!("{}()", to_pascal_case(n)),
                     // An enum takes a variant that doesn't nest further, if it
-                    // has one (`link = next / null`; dgtlrift/cddlc#224).
+                    // has one (`link = next / null`; dgtlrift/cddlc#224), not
+                    // `null` if it can: an optional member's `null` reads back
+                    // as absent (dgtlrift/cddlc#505).
                     Some(TypeDef::Enum(e)) => e
                         .variants
                         .iter()
-                        .find(|v| !matches!(v.ty, TypeRef::Named(_)))
+                        .find(|v| {
+                            !matches!(v.ty, TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null))
+                        })
                         .or_else(|| {
                             e.variants.iter().find(|v| {
                                 matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, module))
                             })
                         })
+                        .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                         .map(|v| py_variant_value(e, v, module, opts, depth))
                         .unwrap_or_else(|| "None".into()),
                     _ => "None".into(),
@@ -3520,10 +3540,23 @@ fn py_value(
                 ),
                 // Its first variant; where a named one would stop the nesting,
                 // one that doesn't nest, if it has one (dgtlrift/cddlc#224).
+                // Not `null` if another doesn't nest (dgtlrift/cddlc#505).
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .iter()
-                    .find(|v| depth < MAX_FIXTURE_DEPTH || !matches!(v.ty, TypeRef::Named(_)))
+                    .find(|v| {
+                        depth < MAX_FIXTURE_DEPTH
+                            || !matches!(
+                                v.ty,
+                                TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null)
+                            )
+                    })
+                    .or_else(|| {
+                        e.variants.iter().find(|v| {
+                            matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, module))
+                        })
+                    })
+                    .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                     .or(e.variants.first())
                     .map(|v| py_variant_value(e, v, module, opts, depth))
                     .unwrap_or_else(|| "None".into()),
@@ -3539,6 +3572,11 @@ fn py_value(
                         depth + 1,
                     );
                     let count = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    // No item where the nesting stops: left out, as an
+                    // optional member is (an `any`'s None is `null`).
+                    if item == "None" && count > 0 && matches!(a.element, TypeRef::Named(_)) {
+                        return "None".into();
+                    }
                     format!(
                         "{}(items=[{}])",
                         to_pascal_case(n),
@@ -3561,8 +3599,11 @@ fn py_map_value(
     explicit: bool,
     depth: usize,
 ) -> String {
-    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245).
-    if depth >= MAX_FIXTURE_DEPTH {
+    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245), if
+    // it may be (dgtlrift/cddlc#505).
+    if depth >= MAX_FIXTURE_DEPTH && cddlc_codegen::may_be_empty(&m.occurrence)
+        || depth > MAX_FIXTURE_DEPTH + 8
+    {
         return format!("{}()", to_pascal_case(&m.name));
     }
     let key = py_value(

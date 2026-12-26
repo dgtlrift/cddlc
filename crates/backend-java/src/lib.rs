@@ -3682,26 +3682,46 @@ fn java_value(
         },
         TypeRef::Named(n) => {
             let class = java_type_name(n);
+            // Past the limit, a few levels more of the least value: its
+            // required members, and the items it needs, which stop unless
+            // the schema has no finite value (dgtlrift/cddlc#505). An alias
+            // keeps its explicit value: an `any`'s least is `null`.
+            let explicit = explicit
+                && (depth <= MAX_FIXTURE_DEPTH
+                    || matches!(cx.module.get(n), Some(TypeDef::Alias(_))));
             match cx.module.get(n) {
                 // Where the nesting stops, an array or table is empty, not
-                // null: a required one must be there (dgtlrift/cddlc#245).
-                Some(TypeDef::Array(_)) if depth > MAX_FIXTURE_DEPTH => {
+                // null: a required one must be there (dgtlrift/cddlc#245);
+                // one that needs items has them, up to the cap.
+                Some(TypeDef::Array(a))
+                    if depth > MAX_FIXTURE_DEPTH
+                        && (cddlc_codegen::may_be_empty(&a.occurrence)
+                            || depth > MAX_FIXTURE_DEPTH + 8) =>
+                {
                     format!("new {class}(List.of())")
                 }
-                Some(TypeDef::Map(_)) if depth > MAX_FIXTURE_DEPTH => {
+                Some(TypeDef::Map(m))
+                    if depth > MAX_FIXTURE_DEPTH
+                        && (cddlc_codegen::may_be_empty(&m.occurrence)
+                            || depth > MAX_FIXTURE_DEPTH + 8) =>
+                {
                     format!("new {class}(Map.of())")
                 }
                 // An enum takes a variant that doesn't nest, if it has one
-                // (`link = next / null`; dgtlrift/cddlc#224).
+                // (`link = next / null`; dgtlrift/cddlc#224), not `null` if it
+                // can: an optional member's `null` reads back as absent.
                 Some(TypeDef::Enum(e)) if depth >= MAX_FIXTURE_DEPTH => e
                     .variants
                     .iter()
-                    .find(|v| !matches!(v.ty, TypeRef::Named(_)))
+                    .find(|v| {
+                        !matches!(v.ty, TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null))
+                    })
                     .or_else(|| {
                         e.variants.iter().find(|v| {
                             matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, cx.module))
                         })
                     })
+                    .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                     .map(|v| java_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "null".into()),
                 // An alias doesn't nest by itself, and a struct goes a few
@@ -3709,7 +3729,7 @@ fn java_value(
                 // stop the nesting (RFC 8727's `IDREFType`, `PostalAddress`).
                 // One that doesn't hold itself is built in full (dgtlrift/cddlc#445).
                 Some(TypeDef::Struct(_))
-                    if depth > MAX_FIXTURE_DEPTH + 3 && cddlc_codegen::reaches_itself(n, cx.module) =>
+                    if depth > MAX_FIXTURE_DEPTH + 8 && cddlc_codegen::reaches_itself(n, cx.module) =>
                 {
                     "null".into()
                 }
@@ -3725,7 +3745,6 @@ fn java_value(
                         depth + 1
                     )
                 ),
-                _ if depth > MAX_FIXTURE_DEPTH => "null".into(),
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .first()
@@ -3733,8 +3752,17 @@ fn java_value(
                     .unwrap_or_else(|| "null".into()),
                 // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
                 Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
-                    let item = java_value(cx, &a.element, &Occurrence::Required, &[], explicit, depth + 1);
+                    let mut item = java_value(cx, &a.element, &Occurrence::Required, &[], explicit, depth + 1);
                     let count = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    // No item where the nesting stops: left out, as an
+                    // optional member is.
+                    if item == "null" && matches!(a.element, TypeRef::Named(_)) {
+                        return "null".into();
+                    }
+                    // An `any`'s default is null, which `List.of` refuses.
+                    if item == "null" {
+                        item = java_value(cx, &a.element, &Occurrence::Required, &[], true, depth + 1);
+                    }
                     format!("new {class}(List.of({}))", vec![item; count].join(", "))
                 }
                 Some(TypeDef::Array(_)) => format!("new {class}(List.of())"),
@@ -3747,8 +3775,11 @@ fn java_value(
 
 /// A table with one entry.
 fn java_table_value(cx: &Cx, m: &MapDef, explicit: bool, depth: usize) -> String {
-    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245).
-    if depth >= MAX_FIXTURE_DEPTH {
+    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245), if
+    // it may be (dgtlrift/cddlc#505).
+    if depth >= MAX_FIXTURE_DEPTH && cddlc_codegen::may_be_empty(&m.occurrence)
+        || depth > MAX_FIXTURE_DEPTH + 8
+    {
         return format!("new {}(Map.of())", java_type_name(&m.name));
     }
     let key = java_value(

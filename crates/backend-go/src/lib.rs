@@ -4636,7 +4636,14 @@ fn go_minimal(
     seen: &mut Vec<String>,
 ) -> Option<String> {
     if is_repeated(occ) {
-        return Some(format!("{}{{}}", go_field_type(ty, occ)));
+        // The items it needs (dgtlrift/cddlc#505).
+        let min = cddlc_codegen::repeat_bounds(occ).0 as usize;
+        let item = go_minimal_item(ty, module, seen);
+        return Some(format!(
+            "{}{{{}}}",
+            go_field_type(ty, occ),
+            vec![item; min].join(", ")
+        ));
     }
     if matches!(occ, Occurrence::Optional) {
         return None;
@@ -4649,6 +4656,17 @@ fn go_minimal(
         TypeRef::Named(n) => {
             let tn = go_type_name(n);
             match module.get(n) {
+                // The items or the entry it needs (`[+ int]`; dgtlrift/cddlc#505).
+                Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                    let min = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    let item = go_minimal_item(&a.element, module, seen);
+                    Some(format!("{tn}{{{}}}", vec![item; min].join(", ")))
+                }
+                Some(TypeDef::Map(m)) if !cddlc_codegen::may_be_empty(&m.occurrence) => {
+                    let key = go_minimal_item(&m.key_ty, module, seen);
+                    let val = go_minimal_item(&m.val_ty, module, seen);
+                    Some(format!("{tn}{{{key}: {val}}}"))
+                }
                 Some(TypeDef::Array(_) | TypeDef::Map(_)) => Some(format!("{tn}{{}}")),
                 // A variant that doesn't nest (dgtlrift/cddlc#224).
                 Some(TypeDef::Enum(e)) => e
@@ -4668,8 +4686,15 @@ fn go_minimal(
                             // `.regexp` holds a value it allows, which
                             // doesn't nest (webdriver-bidi's `type: "node"`,
                             // dgtlrift/cddlc#443).
-                            let constrained = matches!(f.ty, TypeRef::Primitive(_))
+                            // So does one of an alias of a primitive with
+                            // one (RFC 8727's `IDtype`; dgtlrift/cddlc#505).
+                            let alias_constrained = matches!(&f.ty, TypeRef::Named(n)
+                                if matches!(module.get(n), Some(TypeDef::Alias(a))
+                                    if matches!(a.ty, TypeRef::Primitive(_))
+                                        && !a.constraints.is_empty()));
+                            let constrained = (matches!(f.ty, TypeRef::Primitive(_))
                                 && !f.constraints.is_empty()
+                                || alias_constrained)
                                 && matches!(f.occurrence, Occurrence::Required);
                             let v = if constrained {
                                 go_value(
@@ -4698,6 +4723,32 @@ fn go_minimal(
                 _ => None,
             }
         }
+    }
+}
+
+/// One item of a [`go_minimal`] slice or map: its least value, or the zero
+/// value of a type that doesn't nest.
+fn go_minimal_item(ty: &TypeRef, module: &IrModule, seen: &mut Vec<String>) -> String {
+    if let Some(v) = go_minimal(ty, &Occurrence::Required, module, seen) {
+        return v;
+    }
+    match ty {
+        TypeRef::Named(n)
+            if matches!(
+                module.get(n),
+                Some(TypeDef::Struct(_) | TypeDef::Enum(_) | TypeDef::Array(_) | TypeDef::Map(_))
+            ) =>
+        {
+            format!("{}{{}}", go_type_name(n))
+        }
+        _ => go_value(
+            ty,
+            &Occurrence::Required,
+            &[],
+            module,
+            false,
+            MAX_FIXTURE_DEPTH,
+        ),
     }
 }
 
@@ -5074,21 +5125,40 @@ fn go_value(
                 // Its first variant; where a named one would stop the
                 // nesting, one that doesn't nest, if it has one
                 // (`link = next / null`; dgtlrift/cddlc#224).
+                // Not `null` if another doesn't nest: an optional member's
+                // `null` reads back as absent (dgtlrift/cddlc#505).
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .iter()
-                    .find(|v| depth + 1 < MAX_FIXTURE_DEPTH || !matches!(v.ty, TypeRef::Named(_)))
+                    .find(|v| {
+                        depth + 1 < MAX_FIXTURE_DEPTH
+                            || !matches!(
+                                v.ty,
+                                TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null)
+                            )
+                    })
+                    .or_else(|| {
+                        e.variants.iter().find(|v| {
+                            matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, module))
+                        })
+                    })
+                    .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                     .or(e.variants.first())
                     .map(|v| go_variant_value(e, v, module, depth))
                     .unwrap_or_else(|| format!("{tn}{{}}")),
                 // The items it needs (`[+ int]`; dgtlrift/cddlc#505).
                 Some(TypeDef::Array(a)) if !cddlc_codegen::may_be_empty(&a.occurrence) => {
+                    // An item of a choice of named types is an `any`, which
+                    // decodes to a Go map, in no fixed order: its least value
+                    // (RFC 8727's `iodef-Impact`).
+                    let any_item = matches!(&a.element, TypeRef::Choice(cs)
+                        if cs.iter().any(|c| matches!(c, TypeRef::Named(_))));
                     let item = go_value(
                         &a.element,
                         &Occurrence::Required,
                         &[],
                         module,
-                        explicit,
+                        explicit && !any_item,
                         depth + 1,
                     );
                     let n = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;

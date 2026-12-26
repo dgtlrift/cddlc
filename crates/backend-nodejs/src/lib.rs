@@ -5172,7 +5172,13 @@ fn shallow_struct_value(
     depth: usize,
     levels: usize,
 ) -> Option<String> {
-    if !s.more_rests.is_empty() || s.rest.is_some() || levels == 0 {
+    // A computed member that may be empty is an empty `Map` (RFC 9052's
+    // `header_map`, `* label => values`; dgtlrift/cddlc#505).
+    let rest_empty = s
+        .rest
+        .iter()
+        .all(|r| cddlc_ir::member_bounds(&r.occurrence).0 == 0);
+    if !s.more_rests.is_empty() || !rest_empty || levels == 0 {
         return None;
     }
     let mut members = Vec::new();
@@ -5218,6 +5224,9 @@ fn shallow_struct_value(
             }
         };
         members.push(format!("{}: {value}", to_snake_case(&f.name)));
+    }
+    if let Some(r) = &s.rest {
+        members.push(format!("{}: new Map()", to_snake_case(&r.name)));
     }
     Some(format!(
         "{{ {} }} as {}",

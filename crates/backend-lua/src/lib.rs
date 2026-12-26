@@ -408,9 +408,24 @@ fn to_raw(ty: &TypeRef, x: &str) -> String {
             "(function(x) if x == M.null then return R.null() end return {} end)({x})",
             to_raw(or_null(cs).unwrap(), "x")
         ),
+        // A Lua string is text or bytes: with `bstr` and no `tstr`, bytes
+        // (`bstr / int / nil`, RFC 9053's `nonce`; dgtlrift/cddlc#505).
+        TypeRef::Choice(cs) if bytes_only(cs) => {
+            format!("R.from_lua_as({x}, {}, true)", uint_only(cs))
+        }
         TypeRef::Choice(cs) if uint_only(cs) => format!("R.from_lua_u({x})"),
         TypeRef::Choice(_) => format!("R.from_lua({x})"),
     }
+}
+
+/// A choice of primitives with `bstr` and no `tstr` (or `any`): a Lua string
+/// there is a byte string.
+fn bytes_only(cs: &[TypeRef]) -> bool {
+    cs.iter().all(
+        |t| matches!(t, TypeRef::Primitive(p) if !matches!(p, Primitive::Tstr | Primitive::Any)),
+    ) && cs
+        .iter()
+        .any(|t| matches!(t, TypeRef::Primitive(Primitive::Bstr)))
 }
 
 /// A choice of primitives whose only integer is `uint` (`bool / uint`): a
@@ -2656,8 +2671,12 @@ fn table_specs(cx: &Cx, m: &MapDef) -> Vec<(String, Vec<String>)> {
 
 /// A table with one entry.
 fn lua_table_value(cx: &Cx, m: &MapDef, explicit: bool, depth: usize) -> String {
-    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245).
-    if depth >= MAX_FIXTURE_DEPTH {
+    // Empty where its entry would stop the nesting (dgtlrift/cddlc#245), if
+    // it may be (dgtlrift/cddlc#505).
+    if depth >= MAX_FIXTURE_DEPTH
+        && (cddlc_codegen::may_be_empty(&m.occurrence)
+            || cddlc_codegen::reaches_itself(&m.name, cx.module))
+    {
         return format!("M.{}.new({{}})", lua_type_name(&m.name));
     }
     let key = match scalar_choice_key(&m.key_ty, cx.module) {
@@ -2814,6 +2833,15 @@ fn lua_variant_value(cx: &Cx, e: &EnumDef, v: &EnumVariant, depth: usize) -> Str
 
 /// A valid test value: the literal a type is pinned to, a value inside its
 /// constraints, or a default/explicit value.
+/// Whether an array or a table may be empty (`*`, not `+`).
+fn container_may_be_empty(d: &TypeDef) -> bool {
+    match d {
+        TypeDef::Array(a) => cddlc_codegen::may_be_empty(&a.occurrence),
+        TypeDef::Map(m) => cddlc_codegen::may_be_empty(&m.occurrence),
+        _ => true,
+    }
+}
+
 fn lua_value(
     cx: &Cx,
     ty: &TypeRef,
@@ -2950,20 +2978,35 @@ fn lua_value(
             match cx.module.get(n) {
                 // Where the nesting stops, an array or table is empty, not
                 // nil: a required one must be there (dgtlrift/cddlc#245).
-                Some(TypeDef::Array(_) | TypeDef::Map(_)) if depth > MAX_FIXTURE_DEPTH => {
+                // One that can't be empty is built in full, or left out (an
+                // optional member's) if it holds itself (dgtlrift/cddlc#505).
+                Some(d @ (TypeDef::Array(_) | TypeDef::Map(_)))
+                    if depth > MAX_FIXTURE_DEPTH && container_may_be_empty(d) =>
+                {
                     format!("M.{t}.new({{}})")
+                }
+                Some(TypeDef::Array(_) | TypeDef::Map(_))
+                    if depth > MAX_FIXTURE_DEPTH
+                        && cddlc_codegen::reaches_itself(n, cx.module) =>
+                {
+                    "nil".into()
                 }
                 // An enum takes a variant that doesn't nest, if it has one
                 // (`link = next / null`; dgtlrift/cddlc#224).
+                // Not `null` if another doesn't nest: an optional member's
+                // `null` reads back as absent (dgtlrift/cddlc#505).
                 Some(TypeDef::Enum(e)) if depth >= MAX_FIXTURE_DEPTH => e
                     .variants
                     .iter()
-                    .find(|v| !matches!(v.ty, TypeRef::Named(_)))
+                    .find(|v| {
+                        !matches!(v.ty, TypeRef::Named(_) | TypeRef::Primitive(Primitive::Null))
+                    })
                     .or_else(|| {
                         e.variants.iter().find(|v| {
                             matches!(&v.ty, TypeRef::Named(m) if !cddlc_codegen::reaches_itself(m, cx.module))
                         })
                     })
+                    .or_else(|| e.variants.iter().find(|v| !matches!(v.ty, TypeRef::Named(_))))
                     .map(|v| lua_variant_value(cx, e, v, depth))
                     .unwrap_or_else(|| "nil".into()),
                 // An alias doesn't nest by itself, and a struct goes a few
@@ -2984,7 +3027,13 @@ fn lua_value(
                     explicit,
                     depth + 1,
                 ),
-                _ if depth > MAX_FIXTURE_DEPTH => "nil".into(),
+                // Not an array or a table that needs items (dgtlrift/cddlc#505).
+                Some(d)
+                    if depth > MAX_FIXTURE_DEPTH
+                        && !matches!(d, TypeDef::Array(_) | TypeDef::Map(_)) =>
+                {
+                    "nil".into()
+                }
                 Some(TypeDef::Enum(e)) => e
                     .variants
                     .first()
@@ -2995,6 +3044,11 @@ fn lua_value(
                     let item =
                         lua_value(cx, &a.element, &Occurrence::Required, &[], explicit, depth + 1);
                     let count = cddlc_codegen::fill_count(&a.occurrence, 0) as usize;
+                    // No item where the nesting stops: left out, as an
+                    // optional member is.
+                    if item == "nil" && count > 0 {
+                        return "nil".into();
+                    }
                     format!("M.{t}.new({{ {} }})", vec![item; count].join(", "))
                 }
                 Some(TypeDef::Map(m)) => lua_table_value(cx, m, explicit, depth),

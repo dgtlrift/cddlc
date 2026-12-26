@@ -2916,7 +2916,7 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, rec: &StructDef, opts: &C
     w.indent();
     w.line(&format!("public List<{elem_ty}> Items {{ get; }} = new();"));
     w.blank();
-    w.line(&format!("public static {type_name} Default => new();"));
+    emit_cs_items_default(w, &type_name, &a.element, &a.occurrence, opts);
     w.blank();
 
     if opts.is_json() {
@@ -3087,6 +3087,26 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, rec: &StructDef, opts: &C
     }
 }
 
+/// An array's `Default`: empty, or with the fewest items it needs, each its
+/// item type's `Default` (`[+ int]`; dgtlrift/cddlc#505).
+fn emit_cs_items_default(
+    w: &mut IndentWriter,
+    type_name: &str,
+    element: &TypeRef,
+    occ: &Occurrence,
+    opts: &CodegenOptions,
+) {
+    if cddlc_codegen::may_be_empty(occ) {
+        w.line(&format!("public static {type_name} Default => new();"));
+        return;
+    }
+    let min = cddlc_codegen::fill_count(occ, 0);
+    w.line(&format!(
+        "public static {type_name} Default {{ get {{ var v = new {type_name}(); for (var i = 0; i < {min}; i++) v.Items.Add({}); return v; }} }}",
+        cs_type_default(element, opts)
+    ));
+}
+
 fn emit_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
     emit_doc_comment(w, a.doc.as_deref());
     if a.deprecated {
@@ -3107,7 +3127,7 @@ fn emit_array(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
 
     w.line(&format!("public List<{elem_ty}> Items {{ get; }} = new();"));
     w.blank();
-    w.line(&format!("public static {type_name} Default => new();"));
+    emit_cs_items_default(w, &type_name, &a.element, &a.occurrence, opts);
     w.blank();
 
     if opts.is_json() {
@@ -3245,7 +3265,16 @@ fn emit_map(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
         cs_new_dictionary(&key_ty)
     ));
     w.blank();
-    w.line(&format!("public static {type_name} Default => new();"));
+    // With the entry it needs (`{ + tstr => tstr }`; dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&m.occurrence) {
+        w.line(&format!("public static {type_name} Default => new();"));
+    } else {
+        w.line(&format!(
+            "public static {type_name} Default {{ get {{ var v = new {type_name}(); v.Entries.Add({}, {}); return v; }} }}",
+            cs_type_default(&m.key_ty, opts),
+            cs_type_default(&m.val_ty, opts)
+        ));
+    }
     w.blank();
 
     if opts.is_json() {
@@ -4998,7 +5027,8 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
     w.line(&format!("public void {type_name}_Roundtrip_Empty()"));
     w.line("{");
     w.indent();
-    w.line(&format!("var original = new {type_name}();"));
+    // Its `Default`: the fewest items it needs (dgtlrift/cddlc#505).
+    w.line(&format!("var original = {type_name}.Default;"));
     if opts.is_json() {
         emit_roundtrip_assert_json(w, &type_name);
     } else {
@@ -5011,20 +5041,23 @@ fn emit_array_tests(w: &mut IndentWriter, a: &ArrayDef, opts: &CodegenOptions) {
 fn emit_map_tests(w: &mut IndentWriter, m: &MapDef, opts: &CodegenOptions) {
     let type_name = to_pascal_case(&m.name);
 
-    w.line("[Fact]");
-    w.line(&format!("public void {type_name}_Roundtrip_Empty()"));
-    w.line("{");
-    w.indent();
-    w.line(&format!("var original = new {type_name}();"));
-    if opts.is_json() {
-        emit_roundtrip_assert_json(w, &type_name);
-    } else {
-        emit_roundtrip_assert(w, &type_name);
+    // Not when it needs an entry (dgtlrift/cddlc#505).
+    if cddlc_codegen::may_be_empty(&m.occurrence) {
+        w.line("[Fact]");
+        w.line(&format!("public void {type_name}_Roundtrip_Empty()"));
+        w.line("{");
+        w.indent();
+        w.line(&format!("var original = new {type_name}();"));
+        if opts.is_json() {
+            emit_roundtrip_assert_json(w, &type_name);
+        } else {
+            emit_roundtrip_assert(w, &type_name);
+        }
+        w.line("Assert.Empty(decoded.Entries);");
+        w.dedent();
+        w.line("}");
+        w.blank();
     }
-    w.line("Assert.Empty(decoded.Entries);");
-    w.dedent();
-    w.line("}");
-    w.blank();
 
     w.line("[Fact]");
     w.line(&format!("public void {type_name}_Roundtrip_Entry()"));
