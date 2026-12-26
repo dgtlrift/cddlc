@@ -1699,7 +1699,7 @@ fn emit_struct_to_cbor(
         } else if f.occurrence.is_repeated() {
             let item_val = cbor_to_expr(&f.ty, "e", module, opts);
             w.line(&format!(
-                "{cbor_key}: CborList({fname}.map((e) => {item_val}).toList()),"
+                "{cbor_key}: CborList({fname}.map<CborValue>((e) => {item_val}).toList()),"
             ));
         } else {
             let val = cbor_to_expr(&f.ty, &fname, module, opts);
@@ -3114,7 +3114,9 @@ fn cbor_to_expr_tagged(
                         "CborList([for (final e in {field}) ...({item} as CborList)]{t})"
                     );
                 }
-                format!("CborList({field}.map((e) => {item}).toList(){t})")
+                // Typed: `{field}` is `dynamic` in a choice's variant, and an
+                // untyped map makes a `List<dynamic>` (dgtlrift/cddlc#501).
+                format!("CborList({field}.map<CborValue>((e) => {item}).toList(){t})")
             }
             Some(TypeDef::Map(m)) => {
                 let tags = match m.tagged {

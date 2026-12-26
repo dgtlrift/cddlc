@@ -39,7 +39,9 @@ fn the_member_and_the_parameter_differ() {
         "{s}"
     );
     assert!(
-        s.contains("CborString('tags'): CborList(tags.map((e) => CborString(e)).toList()),"),
+        s.contains(
+            "CborString('tags'): CborList(tags.map<CborValue>((e) => CborString(e)).toList()),"
+        ),
         "{s}"
     );
     assert!(s.contains("}, tags: tags$);"), "{s}");
