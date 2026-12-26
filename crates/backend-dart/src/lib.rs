@@ -261,7 +261,8 @@ CborValue _withTags(List<int> tags, CborValue v) {
       }
     }
   }
-  return cbor.decode([...head, ...cbor.encode(v)]);
+  final b = Uint8List.fromList([...head, ...cbor.encode(v)]);
+  return _retag(b, 0, cbor.decode(b)).$1;
 }"#;
 
 fn module_uses_tags(module: &IrModule) -> bool {
