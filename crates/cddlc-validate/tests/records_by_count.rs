@@ -1,5 +1,6 @@
-//! A record whose optional members aren't all at the end: an array of n items
-//! holds the first n - required optional members (dgtlrift/cddlc#134).
+//! A record whose optional members aren't all at the end (dgtlrift/cddlc#134):
+//! with one, the array's length says whether it's there; with more, the
+//! record is matched by type (dgtlrift/cddlc#521).
 
 use std::path::PathBuf;
 
@@ -48,8 +49,10 @@ fn the_first_optional_members_are_present() {
         "countersig",
         r#"["c", "b", "s", "a", "p", ["o"]]"#
     ));
-    // Five items hold `sign`, not `other`: the fifth item is `payload`, a tstr.
-    assert!(!check(&m, "countersig", r#"["c", "b", "a", "p", ["o"]]"#));
+    // `other` without `sign`: with two optional members the record is matched
+    // by type, so the array's fifth item can be `other` (dgtlrift/cddlc#521).
+    assert!(check(&m, "countersig", r#"["c", "b", "a", "p", ["o"]]"#));
+    assert!(!check(&m, "countersig", r#"["c", "b", "a", ["o"]]"#));
 }
 
 #[test]

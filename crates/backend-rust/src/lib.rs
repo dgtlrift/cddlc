@@ -5943,11 +5943,18 @@ fn emit_record_json_matched(
             Some(wr) => (wr.clone(), ".0"),
             None => (inner.clone(), ""),
         };
-        let checks: Vec<String> = f
-            .constraints
-            .iter()
-            .filter_map(|c| constraint_to_rust_check(c, &checked_value(&f.ty, "val", Some(module))))
-            .collect();
+        // A literal member is a marker type, whose `Deserialize` takes only
+        // its literal: nothing more to check (rfc9171's `version: 7`).
+        let checks: Vec<String> = if field_literal(f).is_some() {
+            Vec::new()
+        } else {
+            f.constraints
+                .iter()
+                .filter_map(|c| {
+                    constraint_to_rust_check(c, &checked_value(&f.ty, "val", Some(module)))
+                })
+                .collect()
+        };
         let ok = match checks.as_slice() {
             [] => "let _ = val; true".to_owned(),
             [one] => one.clone(),

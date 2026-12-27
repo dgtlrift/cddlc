@@ -898,18 +898,18 @@ starts passing fails the test.
   two. Each repetition must have the same members, so a group with optional or repeated
   members, or with choices, is rejected as unsupported, as is a repeated group among other
   array members (`[id: uint, * (a: uint, b: tstr)]`).
-- **Optional members of a record** can come anywhere, as in COSE's `Sig_structure`
-  (`[context, body_protected, ? sign_protected, external_aad, payload]`). The array's length
-  says which are present: with R required members, an array of N items holds the first N − R
-  optional members, in order. An optional member can be set only if every optional member
-  before it is set.
+- **An optional member of a record** can come anywhere, as in COSE's `Sig_structure`
+  (`[context, body_protected, ? sign_protected, external_aad, payload]`). With one
+  optional member, the array's length says whether it's there. A record with more than
+  one is matched by type (below), as the length alone doesn't say which are present
+  (#521).
 - **A repeated member of a record** (`[primary, * extension, payload]`, RFC 9171's `bundle`)
   holds its items inline, where it stands, as a list. When every other member is required,
   the array's length says how many items it has; its bounds (`+`, `n*m`) are checked when
   encoding and decoding.
-- **Records matched by type** (#134): a record with a repeated member beside an optional
-  one or another repeated one (`[type, ? initiator, * option]`, RFC 8990) can't be read
-  by length alone. Its items are matched to members as CDDL matches a group: in order,
+- **Records matched by type** (#134, #521): a record with a repeated member beside an
+  optional one or another repeated one (`[type, ? initiator, * option]`, RFC 8990), or
+  with more than one optional member, can't be read by length alone. Its items are matched to members as CDDL matches a group: in order,
   each member taking as many items as fit it (an item fits when it decodes as the
   member's type and meets its controls), backing off when the members after it can't
   match the rest. `[? a: tstr, b: tstr, * c: uint]` reads `["x", 1]` as no `a`, `b` "x"
