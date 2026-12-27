@@ -209,8 +209,10 @@ fn run_validate(args: &ValidateArgs) -> Result<bool, Box<dyn std::error::Error>>
     if type_name.is_empty() {
         return Err("schema defines no rules to validate against".into());
     }
-    if args.json.is_empty() && args.cbor.is_empty() {
-        return Err("no data files given — pass --json FILE and/or --cbor FILE".into());
+    if args.json.is_empty() && args.cbor.is_empty() && args.edn.is_empty() && args.csv.is_empty() {
+        return Err(
+            "no data files given — pass --json FILE, --cbor FILE, --edn FILE or --csv FILE".into(),
+        );
     }
 
     let mut all_ok = true;
@@ -228,6 +230,30 @@ fn run_validate(args: &ValidateArgs) -> Result<bool, Box<dyn std::error::Error>>
             // cddlc's own decoder keeps undefined, float widths and duplicate
             // keys, which validation needs (dgtlrift/cddlc#91).
             Ok(cddlc_validate::cbor::decode(bytes)?)
+        });
+        all_ok &= ok;
+    }
+
+    // Diagnostic notation describes CBOR, so it's checked as CBOR: a tagged
+    // type needs its tag (dgtlrift/cddlc#114).
+    for path in &args.edn {
+        let ok = validate_one(path, type_name, ir, cddlc_validate::Source::Cbor, |bytes| {
+            Ok(cddlc_validate::edn::parse(std::str::from_utf8(bytes)?)?)
+        });
+        all_ok &= ok;
+    }
+
+    // CSV has no tags or byte strings: checked as JSON is.
+    let csv_opts = cddlc_validate::csv::CsvOptions {
+        header: args.csv_header,
+        numbers: args.csv_numbers,
+    };
+    for path in &args.csv {
+        let ok = validate_one(path, type_name, ir, cddlc_validate::Source::Json, |bytes| {
+            Ok(cddlc_validate::csv::parse(
+                std::str::from_utf8(bytes)?,
+                csv_opts,
+            )?)
         });
         all_ok &= ok;
     }

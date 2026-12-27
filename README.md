@@ -194,11 +194,13 @@ schema that `cddlc validate` accepts is valid against its JSON Schema
 cddlc generate my_schema.cddl --lang python --format json --output generated/
 ```
 
-### Validate JSON or CBOR data against a schema
+### Validate JSON, CBOR, diagnostic notation or CSV against a schema
 
 ```bash
 cddlc validate --cddl my_schema.cddl --json instance.json
 cddlc validate --cddl my_schema.cddl --cbor instance.cbor
+cddlc validate --cddl my_schema.cddl --edn instance.edn     # {1: h'01', 2: "x"}
+cddlc validate --cddl my_schema.cddl --csv table.csv --csv-header --csv-numbers
 cddlc validate --cddl my_schema.cddl --type sensor-reading --json a.json --json b.json
 ```
 
@@ -210,6 +212,22 @@ any file fails to validate. `--type` selects which schema rule to validate
 against; it defaults to the schema's root type (the first rule declared in
 the file, per RFC 8610). See [Known Gaps](#known-gaps-and-future-enhancements)
 for current validator limitations.
+
+A text string never matches `bstr` in CBOR, and an integer never matches a float type there: those
+stand-ins (base64url text for bytes, an integer for a float) are for JSON, which has neither.
+
+`--edn` (or `--diag`) reads CBOR diagnostic notation (RFC 8949 §8, draft-ietf-cbor-edn-literals)
+and checks it as CBOR: a tagged type needs its tag, and a float with an encoding indicator (`1.5_2`)
+has that width, while one without matches any float type. It reads integers in every base, floats
+(hexadecimal too), `h''`, `b64''`, `b32''`, `h32''` and `''` byte strings, strings side by side
+or streamed (`(_ ...)`), indefinite-length arrays and maps, tags, `simple(N)`, embedded CBOR
+(`<<...>>`) and `/ ... /` and `#` comments. A decode error gives its line and column.
+
+`--csv` reads a CSV file (RFC 4180, a line ending in LF or CRLF) into the data model of
+draft-bormann-cbor-cddl-csv: an array of rows, each an array of fields, each field text, so
+`[?header, *record]` describes it. `--csv-header` leaves the first row out (anweiss/cddl's flag of
+that name), and `--csv-numbers` makes an unquoted field that's a JSON number (`42`, `-1.5e3`) that
+number, the translation the draft leaves to the application. CSV is checked as JSON is.
 
 ### Print an example value
 
@@ -323,6 +341,10 @@ Options:
       --type <NAME>          Type to validate against [default: schema's root rule]
       --json <FILE>          JSON document to validate (repeatable)
       --cbor <FILE>          CBOR document to validate (repeatable)
+      --edn <FILE>           CBOR diagnostic notation to validate, as CBOR (repeatable; alias --diag)
+      --csv <FILE>           CSV file to validate: rows of text fields (repeatable)
+      --csv-header           The CSV files' first row is a header: leave it out
+      --csv-numbers          An unquoted CSV field that's a JSON number is that number
       --include-dir <DIR>    Additional search path for @import (repeatable)
       --debug-parse          Print rich parse diagnostics (also: CDDLC_TRACE=1)
   -v, --verbose               Verbose output
@@ -976,7 +998,11 @@ starts passing fails the test.
   collapses these prelude names to `Primitive::Any` during lowering, before the name
   reaches the validator. Explicit tags written directly in a schema (`#6.0(tstr)`) are
   unaffected. See `crates/cddlc-validate/src/lib.rs` for detail.
-- No **CSV** validation (JSON and CBOR only).
+- **CSV** fields are text, or with `--csv-numbers` JSON numbers: there's no per-column
+  translation (to `bstr`, a tag, a date), which draft-bormann-cbor-cddl-csv leaves to the
+  application.
+- **EDN** application extensions other than `h`, `b64`, `b32` and `h32` (`dt'...'`, `ip'...'`)
+  are refused, not translated.
 
 ### Tooling gaps
 
