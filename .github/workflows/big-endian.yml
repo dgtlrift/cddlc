@@ -1,0 +1,123 @@
+name: Big-endian
+
+# Byte order (dgtlrift/cddlc#496): every other runner is little-endian, so
+# the C and C++ runtimes' byte handling (compat/endian.h, float16, integer
+# packing) and cddlc's own (the interop vectors it encodes) never run
+# big-endian anywhere else. Here they run on s390x, under QEMU user-mode
+# emulation on an x86_64 runner:
+#
+# - c-cpp: the C and C++ build tests and interop vectors, cross-compiled
+#   (ci/s390x-linux-gnu.cmake, through CMAKE_TOOLCHAIN_FILE) and run under
+#   qemu-s390x by CTest.
+# - snapshot: cddlc itself built for s390x, its snapshot (scripts/snapshot.sh)
+#   compared with an x86_64 build's.
+#
+# Emulation is slow, so this isn't a required check yet: it runs weekly, by
+# hand, and on PRs that touch what it tests. Make it required once it's
+# stable.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * 1'
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - 'crates/backend-c/**'
+      - 'crates/backend-cpp/**'
+      - 'crates/backend-interop/**'
+      - 'crates/backend-buildtest/**'
+      - 'crates/cddlc-codegen/**'
+      - 'crates/cddlc-ir/**'
+      - 'ci/s390x-linux-gnu.cmake'
+      - 'ci/byte-order.c'
+      - 'scripts/interop.sh'
+      - 'scripts/snapshot.sh'
+      - '.github/workflows/big-endian.yml'
+
+concurrency:
+  group: big-endian-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  c-cpp:
+    name: big-endian ${{ matrix.lang }} (s390x)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - lang: c
+          tests: test_build_c test_build_c_json test_build_c_dcbor
+        - lang: cpp
+          tests: test_build_cpp test_build_cpp_json test_build_cpp_dcbor
+    env:
+      CDDLC_REQUIRE_TOOLS: 1
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cross toolchain and QEMU
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-s390x-linux-gnu g++-s390x-linux-gnu qemu-user
+    - name: Runs big-endian
+      run: |
+        s390x-linux-gnu-gcc -O2 -o "$RUNNER_TEMP/byte-order" ci/byte-order.c
+        qemu-s390x -L /usr/s390x-linux-gnu "$RUNNER_TEMP/byte-order"
+    - name: Build
+      run: cargo build
+    - name: Build tests
+      # Only here: cargo build's own CMake runs, if any, stay native.
+      env:
+        CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/ci/s390x-linux-gnu.cmake
+      run: cargo test -p backend-buildtest --test build_validation -- --ignored --exact --nocapture ${{ matrix.tests }}
+    - name: Interop vectors
+      # Only here: cargo build's own CMake runs, if any, stay native.
+      env:
+        CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/ci/s390x-linux-gnu.cmake
+      run: scripts/interop.sh ${{ matrix.lang }}
+
+  snapshot:
+    name: big-endian snapshot (s390x)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cross toolchain and QEMU
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-s390x-linux-gnu qemu-user
+        rustup target add s390x-unknown-linux-gnu
+    - name: Build, for x86_64 and s390x
+      env:
+        CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER: s390x-linux-gnu-gcc
+      run: |
+        cargo build --bin cddlc
+        cargo build --bin cddlc --target s390x-unknown-linux-gnu
+        # snapshot.sh runs the binary it's given: this one runs the s390x
+        # build under QEMU.
+        cat > "$RUNNER_TEMP/cddlc-s390x" <<EOF
+        #!/bin/sh
+        exec qemu-s390x -L /usr/s390x-linux-gnu "$GITHUB_WORKSPACE/target/s390x-unknown-linux-gnu/debug/cddlc" "\$@"
+        EOF
+        chmod +x "$RUNNER_TEMP/cddlc-s390x"
+        file target/s390x-unknown-linux-gnu/debug/cddlc
+        "$RUNNER_TEMP/cddlc-s390x" --version
+    - name: Snapshot, x86_64
+      run: scripts/snapshot.sh "$RUNNER_TEMP/snapshot-x86_64"
+    - name: Snapshot, s390x
+      run: scripts/snapshot.sh -c "$RUNNER_TEMP/cddlc-s390x" "$RUNNER_TEMP/snapshot-s390x"
+    - name: Same bytes
+      run: scripts/snapshot.sh --compare "$RUNNER_TEMP/snapshot-x86_64" "$RUNNER_TEMP/snapshot-s390x"
+    - if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: snapshot-s390x
+        path: |
+          ${{ runner.temp }}/snapshot-*/manifest.txt
+          ${{ runner.temp }}/snapshot-*/tree.tar.gz
+        retention-days: 7
