@@ -674,10 +674,32 @@ cargo test -p backend-buildtest --test build_validation test_build_rust -- --ign
 `scripts/interop.sh <lang>` runs the interop vectors for every reference schema through that
 language's harness, as CI does after the build tests.
 
-`scripts/test-all.sh` runs everything: the workspace tests, every language's build tests and
-interop, with the languages in parallel (`-j N` at once, half the CPUs by default; about 25
-minutes on 8 CPUs, against about 40 one at a time). `scripts/test-all.sh -j 2 rust go` runs just
-those groups; `--no-interop` skips interop. Each run writes its own directory,
+`scripts/test-all.sh` runs what a pull request's checks run on Linux, with the languages in
+parallel (`-j N` at once, half the CPUs by default):
+
+- formatting, spelling, line endings and the workspace tests;
+- the library with only some backends, and the scripts' own tests;
+- every crate packaged;
+- the generated code's formatting;
+- each language's build tests in every format, dCBOR included;
+- the corpus build tests and interop;
+- the CoAP reference applications, their load test and the S3 pipeline.
+
+`scripts/tests/test_ci_parity.py`, which CI runs, fails when a workflow gains a step that
+`test-all.sh` doesn't run. So a run that passes here passes the PR's Linux checks.
+
+- **`--ci`:** a missing toolchain or tool fails its step, as in CI. Without `--ci` the step
+  is skipped, and the summary lists it as skipped, not passed.
+- **`scripts/ci-tools.sh`:** installs the tools CI installs for itself (typos, black,
+  cbor2, pytest and prettier, at CI's versions) under `target/ci-tools`, without root.
+  `test-all.sh` uses them from there. It also lists the toolchains still missing.
+- **`--skip GROUP/STEP`:** leaves out a step this machine can't run, such as
+  `java/coap-s3` without versitygw. The summary names it.
+- **What it can't replace:** `platforms.yml`'s macOS and Windows jobs need those machines
+  (`CDDLC_TEST_PLATFORMS`, below).
+
+`scripts/test-all.sh -j 2 rust go` runs just those groups. `--no-interop` leaves out interop
+and CoAP. `--list` prints each group's steps. Each run writes its own directory,
 `target/test-all/<time>-<pid>/`: a log per step under each group's directory, and
 `summary.txt`. Each group gets its own temporary directory, so nothing two groups write is
 shared, and the Java group runs its Maven builds one at a time. It runs on Linux and macOS:

@@ -2,13 +2,36 @@
 # Run the workspace tests, every language's build tests and interop, with the
 # languages in parallel.
 #
-# Usage: scripts/test-all.sh [-j N] [-o DIR] [--no-interop] [lang ...]
+# Usage: scripts/test-all.sh [-j N] [-o DIR] [--ci] [--skip GROUP/STEP] [--no-interop] [--list] [lang ...]
 #   -j N          groups run at once (default: half the CPUs, at least 1)
 #   -o DIR        where this run's logs go (default: target/test-all/<time>-<pid>)
+#   --ci          as the PR's checks do: a missing toolchain or tool fails its
+#                 step instead of being skipped (CDDLC_REQUIRE_TOOLS=1)
+#   --skip G/S    leave out a step this machine can't run (java/coap-s3): it's
+#                 listed in the summary as skipped, never as passed; repeatable
 #   --no-interop  build tests only
+#   --list        print each group's steps, and run nothing
 #   lang ...      only these groups: rust nodejs java dart cpp csharp c
-#                 workspace python go lua php swift schema-fuzz (default: all, longest
-#                 first; schema-fuzz only when CDDLC_EXTERNAL_SCHEMAS is set)
+#                 workspace package format python go lua php swift schema-fuzz
+#                 (default: all, longest first; schema-fuzz only when
+#                 CDDLC_EXTERNAL_SCHEMAS is set)
+#
+# The steps are the PR checks' Linux steps (.github/workflows/rust.yml and
+# platforms.yml), so a run that passes here with --ci passes there:
+#   workspace  rustfmt's check, typos, no CRLF line ends, `cargo test --workspace`, the library
+#              with only some backends, the scripts' unit tests, the snapshot
+#   package    every crate packaged, and a build.rs that uses cddlc
+#   format     the generated code's formatting (scripts/check-generated-format.sh;
+#              black, prettier and typos: $PYTHON, $PRETTIER)
+#   <lang>     its build tests in every format (dCBOR too), the corpus build
+#              tests, interop; java also the CoAP reference applications, their
+#              load test and the S3 pipeline (versitygw)
+# scripts/tests/test_ci_parity.py checks that the list stays the workflows'.
+# scripts/ci-tools.sh installs the tools CI installs (typos, black, cbor2,
+# pytest, prettier, at CI's versions) in target/ci-tools, whose env.sh this
+# reads when it's there.
+# What only macOS and Windows runners do (platforms.yml) needs those machines:
+# CDDLC_TEST_PLATFORMS, below.
 #
 # Each group runs its steps in order; groups run in parallel. Nothing two
 # groups write is shared:
@@ -97,6 +120,9 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.."
 root="$(pwd)"
+# The PR checks' tools, from scripts/ci-tools.sh.
+# shellcheck disable=SC1091
+[[ -f "$root/target/ci-tools/env.sh" ]] && . "$root/target/ci-tools/env.sh"
 
 # nproc is GNU; macOS and the BSDs have sysctl.
 cpus="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
@@ -104,12 +130,17 @@ jobs=$(( cpus / 2 ))
 (( jobs < 1 )) && jobs=1
 out=""
 interop=1
+list=0
+skip_steps=" "
 want=()
 while (( $# )); do
     case "$1" in
         -j) jobs="${2:?-j needs a number}"; shift 2 ;;
         -o) out="${2:?-o needs a directory}"; shift 2 ;;
         --no-interop) interop=0; shift ;;
+        --ci) export CDDLC_REQUIRE_TOOLS=1; shift ;;
+        --list) list=1; shift ;;
+        --skip) skip_steps+="${2:?--skip needs GROUP/STEP} "; shift 2 ;;
         -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
         -*) echo "unknown option $1" >&2; exit 2 ;;
         *) want+=("$1"); shift ;;
@@ -118,13 +149,22 @@ done
 
 # Longest first, so the long groups don't start last (a full run on 8 CPUs:
 # Rust ~20 min of steps, Node ~17, Java ~16, Dart ~11, C++ ~8, C# ~8).
-all=(rust nodejs java dart cpp csharp c workspace python go lua php swift)
+all=(rust nodejs java dart cpp csharp c workspace python go lua php swift package format)
 # Fuzzing external schemas: part of a full run only when there are some.
 [[ -n "${CDDLC_EXTERNAL_SCHEMAS:-}" ]] && all+=(schema-fuzz)
 (( ${#want[@]} )) || want=("${all[@]}")
 for g in "${want[@]}"; do
     [[ " ${all[*]} schema-fuzz " == *" $g "* ]] || { echo "unknown group $g (one of: ${all[*]} schema-fuzz)" >&2; exit 2; }
 done
+
+# --list: the steps, as the groups below run them, and nothing else.
+if (( list )); then
+    eval "$(sed -n '/^steps_of() {/,/^}/p' "$0")"
+    for g in "${want[@]}"; do
+        while read -r kind arg; do echo "$g $kind${arg:+ $arg}"; done < <(steps_of "$g")
+    done
+    exit 0
+fi
 
 out="${out:-$root/target/test-all/$(date +%Y%m%d-%H%M%S)-$$}"
 mkdir -p "$out"
@@ -211,7 +251,8 @@ prep="$out/prep.log"
 echo "test-all: building ..."
 if ! { cargo build -q --bins \
         && cargo test -q --workspace --no-run \
-        && cargo test -q -p backend-buildtest --test build_validation --no-run; } >"$prep" 2>&1; then
+        && cargo test -q -p backend-buildtest --test build_validation --no-run \
+        && cargo test -q -p backend-buildtest --test corpus_build --no-run; } >"$prep" 2>&1; then
     echo "test-all: build failed, see $prep"
     tail -20 "$prep"
     exit 1
@@ -221,6 +262,13 @@ buildtests="$(cargo test -q -p backend-buildtest --test build_validation --no-ru
     | grep -o '"executable":"[^"]*build_validation[^"]*"' | tail -1 | sed 's/.*"executable":"//; s/"$//; s/\\\\/\\/g')"
 if [[ ! -x "$buildtests" ]]; then
     echo "test-all: can't find the build_validation test binary" | tee -a "$prep"
+    exit 1
+fi
+# The corpus build tests' (dgtlrift/cddlc#143), the same way.
+corpustests="$(cargo test -q -p backend-buildtest --test corpus_build --no-run --message-format=json 2>/dev/null \
+    | grep -o '"executable":"[^"]*corpus_build[^"]*"' | tail -1 | sed 's/.*"executable":"//; s/"$//; s/\\\\/\\/g')"
+if [[ ! -x "$corpustests" ]]; then
+    echo "test-all: can't find the corpus_build test binary" | tee -a "$prep"
     exit 1
 fi
 # Windows (Git for Windows's bash) names it cddlc.exe (dgtlrift/cddlc#215).
@@ -237,19 +285,27 @@ cddlc="$root/target/debug/cddlc$exe"
 steps_of() {
     local i=$interop
     case "$1" in
-        workspace) echo "fmt"; echo "typos"; echo "workspace"; echo "snapshot" ;;
-        rust)    echo "build rust"; echo "build rust_json"; echo "build rust_no_std"; (( i )) && echo "interop rust" ;;
-        c)       echo "build c"; echo "build c_json"; (( i )) && echo "interop c" ;;
-        cpp)     echo "build cpp"; echo "build cpp_json"; (( i )) && echo "interop cpp" ;;
-        csharp)  echo "build csharp"; echo "build csharp_json"; (( i )) && echo "interop csharp" ;;
-        python)  echo "build python"; echo "build python_json"; (( i )) && echo "interop python" ;;
-        go)      echo "build go"; echo "build go_json"; (( i )) && echo "interop go" ;;
-        java)    echo "build java"; echo "build java_json"; echo "build java_ee"; echo "build java_ee_json"; (( i )) && echo "interop java" ;;
-        nodejs)  echo "build nodejs"; echo "build zod"; (( i )) && echo "interop nodejs" ;;
-        lua)     echo "build lua"; echo "build lua_json"; (( i )) && echo "interop lua" ;;
-        php)     echo "build php"; echo "build php_json" ;;
-        swift)   echo "build swift"; echo "build swift_json"; (( i )) && echo "interop swift" ;;
-        dart)    echo "build dart"; echo "build dart_json" ;;
+        workspace) echo "fmt"; echo "typos"; echo "eol"; echo "workspace"; echo "features"; echo "scripts"; echo "snapshot" ;;
+        package) echo "package"; echo "build-rs" ;;
+        format)  echo "format" ;;
+        rust)    echo "build rust"; echo "build rust_no_std"; echo "build rust_json"; echo "build rust_dcbor"
+                 echo "corpus rust"; (( i )) && echo "interop rust" ;;
+        c)       echo "build c"; echo "build c_json"; echo "build c_dcbor"; echo "corpus c"; (( i )) && echo "interop c" ;;
+        cpp)     echo "build cpp"; echo "build cpp_json"; echo "build cpp_dcbor"; echo "corpus cpp"; (( i )) && echo "interop cpp" ;;
+        csharp)  echo "build csharp"; echo "build csharp_json"; echo "build csharp_dcbor"; echo "corpus csharp"
+                 (( i )) && echo "interop csharp" ;;
+        python)  echo "build python"; echo "build python_json"; echo "build python_dcbor"; echo "corpus python"
+                 (( i )) && echo "interop python" ;;
+        go)      echo "build go"; echo "build go_json"; echo "build go_dcbor"; echo "corpus go"; (( i )) && echo "interop go" ;;
+        java)    echo "build java"; echo "build java_json"; echo "build java_ee"; echo "build java_ee_json"; echo "build java_dcbor"
+                 echo "corpus java"; (( i )) && echo "interop java"
+                 (( i )) && { echo "coap loopback,local"; echo "coap load"; echo "coap s3"; } ;;
+        nodejs)  echo "build nodejs"; echo "build zod"; echo "build nodejs_dcbor"; echo "corpus nodejs"; echo "corpus zod"
+                 (( i )) && echo "interop nodejs" ;;
+        lua)     echo "build lua"; echo "build lua_json"; echo "build lua_dcbor"; echo "corpus lua"; (( i )) && echo "interop lua" ;;
+        php)     echo "build php"; echo "build php_json"; echo "build php_dcbor"; echo "corpus php"; (( i )) && echo "interop php" ;;
+        swift)   echo "build swift"; echo "build swift_json"; echo "build swift_dcbor"; echo "corpus swift"; (( i )) && echo "interop swift" ;;
+        dart)    echo "build dart"; echo "build dart_json"; echo "build dart_dcbor"; echo "corpus dart" ;;
         schema-fuzz)
             echo "scripts"
             if [[ -n "${CDDLC_EXTERNAL_SCHEMAS:-}" ]]; then
@@ -263,7 +319,7 @@ steps_of() {
 
 # A step's name, and its log's: `build rust` is build-rust.
 step_name() {
-    if [[ "$1" == fuzz ]]; then echo "fuzz-$(basename "$2" .cddl)"; else echo "${1}${2:+-$2}"; fi
+    if [[ "$1" == fuzz ]]; then echo "fuzz-$(basename "$2" .cddl)"; else echo "${1}${2:+-${2//,/-}}"; fi
 }
 
 # Runs one group's steps in order, in its own directory and TMPDIR.
@@ -276,12 +332,34 @@ run_group() {
         name="$(step_name "$kind" "$arg")"
         log="$dir/$name.log"
         start=$(date +%s)
-        case "$kind" in
+        if [[ "$skip_steps" == *" $g/$name "* ]]; then
+            echo "$g/$name: skipped (--skip)" >"$log"
+            echo "$name 0 0 skipped" >>"$dir/status"
+            printf 'test-all: %-8s %-22s %s\n' "$g" "$name" "skipped (--skip)"
+            continue
+        fi
+        # A step reads nothing: stdin is this loop's list of steps (run.sh would take it).
+        { case "$kind" in
             fmt)       cargo fmt --all --check >"$log" 2>&1 ;;
             # Reported, not failed, without typos, as a missing toolchain is.
             typos)     if command -v typos >/dev/null 2>&1; then typos >"$log" 2>&1
-                       else echo "typos: skipped, not installed (cargo install typos-cli)" >"$log"; fi ;;
+                       else echo "typos: skipped, not installed (cargo install typos-cli)" >"$log"
+                           [[ -z "${CDDLC_REQUIRE_TOOLS:-}" ]]; fi ;;
             workspace) TMPDIR="$tmp" cargo test -q --workspace --no-fail-fast >"$log" 2>&1 ;;
+            # No file checked in with CRLF line ends (platforms.yml).
+            eol)       git ls-files --eol | awk '$2 == "w/crlf" { print; bad = 1 } END { exit bad }' >"$log" 2>&1 ;;
+            # One Cargo feature per backend (dgtlrift/cddlc#333).
+            features)  { cargo check -q -p cddlc --lib --no-default-features \
+                           && cargo test -q -p cddlc --no-default-features --features rust --test features; } >"$log" 2>&1 ;;
+            # Every crate can be published (dgtlrift/cddlc#111).
+            package)   cargo package -q --workspace --exclude backend-buildtest >"$log" 2>&1 ;;
+            build-rs)  TMPDIR="$tmp" cargo test -q -p cddlc --test library build_rs_end_to_end -- --ignored >"$log" 2>&1 ;;
+            format)    if ! { command -v typos && command -v gofmt && "${PYTHON:-python3}" -m black --version \
+                                && "${PRETTIER:-prettier}" --version; } >"$log" 2>&1; then
+                           echo "format: skipped, needs gofmt, typos, black (\$PYTHON -m black) and prettier (\$PRETTIER)" >>"$log"
+                           [[ -n "${CDDLC_REQUIRE_TOOLS:-}" ]] && false
+                       else TMPDIR="$tmp" PRETTIER="${PRETTIER:-prettier}" PYTHON="${PYTHON:-python3}" \
+                           scripts/check-generated-format.sh >>"$log" 2>&1; fi ;;
             # The list, and the files packed (~10 MB), in the run's logs.
             snapshot)  { scripts/snapshot.sh -c "$cddlc" "$tmp/snapshot" \
                            && mkdir -p "$dir/snapshot" \
@@ -289,19 +367,35 @@ run_group() {
             # The scripts' own unit tests (scripts/tests).
             scripts)   "${CDDLC_PYTHON:-python3}" -m unittest discover -s scripts/tests >"$log" 2>&1 ;;
             build)     (cd crates/backend-buildtest && TMPDIR="$tmp" "$buildtests" --ignored --exact "test_build_$arg") >"$log" 2>&1 ;;
+            corpus)    (cd crates/backend-buildtest && TMPDIR="$tmp" "$corpustests" --ignored --exact "corpus_$arg") >"$log" 2>&1 ;;
+            # The CoAP reference applications (examples/coap/README.md), as the Java job runs them.
+            coap)      case "$arg" in
+                           load) TMPDIR="$tmp" examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 \
+                                     -o "$dir/coap-load" java python go c rust >"$log" 2>&1 ;;
+                           s3)   if command -v versitygw >/dev/null 2>&1; then
+                                     TMPDIR="$tmp" examples/coap/run.sh --no-build -s s3 --load-seconds 3 --max-errors 1 \
+                                         -o "$dir/coap-s3" java >"$log" 2>&1
+                                 else echo "coap s3: skipped, versitygw not installed" >"$log"
+                                     [[ -z "${CDDLC_REQUIRE_TOOLS:-}" ]]; fi ;;
+                           *)    TMPDIR="$tmp" examples/coap/run.sh -s "$arg" -o "$dir/coap-$name" java python go c rust >"$log" 2>&1 ;;
+                       esac ;;
             interop)   TMPDIR="$tmp" scripts/interop.sh "$arg" "$cddlc" >"$log" 2>&1 ;;
             fuzz)      TMPDIR="$tmp" "${CDDLC_PYTHON:-python3}" scripts/schema-fuzz.py --cddl "$arg" \
                            --cddlc "$cddlc" --work "$tmp/$name" --count "${CDDLC_FUZZ_COUNT:-30}" \
                            ${CDDLC_FUZZ_SEED:+--seed "$CDDLC_FUZZ_SEED"} >"$log" 2>&1 ;;
-        esac
+        esac; } </dev/null
         rc=$?
         # The report outlives the group's TMPDIR.
         if [[ "$kind" == fuzz ]]; then
             cp "$tmp/$name/report.md" "$dir/$name.report.md" 2>/dev/null
             cp "$tmp/$name/report.json" "$dir/$name.report.json" 2>/dev/null
         fi
-        echo "$name $rc $(( $(date +%s) - start ))" >>"$dir/status"
-        printf 'test-all: %-8s %-22s %s (%ss)\n' "$g" "$name" "$( (( rc == 0 )) && echo ok || echo "FAIL ($rc)")" "$(( $(date +%s) - start ))"
+        # Passed, but with something left out for a missing toolchain or tool:
+        # what the PR's checks would fail (--ci fails it here too).
+        skipped=""
+        (( rc == 0 )) && grep -qE '(^|[ :])(SKIP \(|skipped)' "$log" 2>/dev/null && skipped=skipped
+        echo "$name $rc $(( $(date +%s) - start )) $skipped" >>"$dir/status"
+        printf 'test-all: %-8s %-22s %s (%ss)\n' "$g" "$name" "$( (( rc == 0 )) && echo "ok${skipped:+ (some skipped)}" || echo "FAIL ($rc)")" "$(( $(date +%s) - start ))"
     done < <(steps_of "$g")
 }
 
@@ -311,7 +405,7 @@ run_group() {
 weight() {
     case "$1" in
         rust) echo 20 ;; nodejs) echo 17 ;; java) echo 16 ;; dart) echo 11 ;;
-        cpp) echo 8 ;; csharp) echo 8 ;; c) echo 5 ;; *) echo 1 ;;
+        cpp) echo 8 ;; csharp) echo 8 ;; c) echo 5 ;; package) echo 6 ;; format) echo 4 ;; *) echo 1 ;;
     esac
 }
 
@@ -529,17 +623,28 @@ for p in ${platform_pids[@]+"${platform_pids[@]}"}; do wait "$p"; done
 # ── Summary ───────────────────────────────────────────────────────────────────
 
 failed=0
+skips=()
 summary="$out/summary.txt"
 {
     echo
     printf '%-10s %-22s %-6s %-7s %s\n' group step result seconds where
 } >"$summary"
 for g in "${want[@]}"; do
-    while read -r name rc secs; do
-        if (( rc == 0 )); then res=ok; else res=FAIL; failed=1; fi
+    while read -r name rc secs skip; do
+        if (( rc != 0 )); then res=FAIL; failed=1
+        elif [[ -n "$skip" ]]; then res=SKIP; skips+=("$g/$name: $out/$g/$name.log")
+        else res=ok; fi
         where=local; [[ -s "$out/$g/host" ]] && where="$(cat "$out/$g/host")"
         printf '%-10s %-22s %-6s %-7s %s\n' "$g" "$name" "$res" "$secs" "$where" >>"$summary"
     done <"$out/$g/status"
+    # A step the group never got to is no pass.
+    while read -r kind arg; do
+        name="$(step_name "$kind" "$arg")"
+        if ! awk -v n="$name" '$1 == n { f = 1 } END { exit !f }' "$out/$g/status" 2>/dev/null; then
+            printf '%-10s %-22s %-6s %-7s %s\n' "$g" "$name" "NONE" "-" "never ran" >>"$summary"
+            failed=1
+        fi
+    done < <(steps_of "$g")
 done
 
 # Each step against each platform (dgtlrift/cddlc#216): this machine (with any
@@ -636,6 +741,14 @@ if (( ${#platforms[@]} )); then
     } >>"$summary"
 fi
 
+if (( ${#skips[@]} )); then
+    {
+        echo
+        echo "not checked here, but run by the PR's checks, which may fail them:"
+        printf '  %s\n' "${skips[@]}"
+        echo "  (left out with --skip, or a toolchain missing; --ci fails the latter)"
+    } >>"$summary"
+fi
 {
     echo
     echo "wall time: $(( $(date +%s) - started ))s; logs: $out/<group>/<step>.log"
