@@ -16,6 +16,12 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 # A `run:` (its text contains the key) and the test-all step that does the
 # same, as `group kind arg` from `test-all.sh --list`; or None and why not.
 RUNS = [
+    # big-endian.yml, first, as its steps also contain the keys below.
+    ("s390x-linux-gnu-gcc -O2 -o", "big-endian byte-order", {"big-endian.yml"}),
+    ("--target s390x-unknown-linux-gnu", "big-endian be-snapshot", {"big-endian.yml"}),
+    ("scripts/snapshot.sh", "big-endian be-snapshot", {"big-endian.yml"}),
+    ("--test build_validation", None, {"big-endian.yml"}),  # BigEndian, below
+    ("scripts/interop.sh ${{ matrix.lang }}", None, {"big-endian.yml"}),  # BigEndian, below
     ("cargo fmt --all --check", "workspace fmt"),
     ("git ls-files --eol", "workspace eol"),
     ("cargo test --verbose", "workspace workspace"),
@@ -78,6 +84,9 @@ def runs(text):
 
 
 def listed(*groups):
+    # big-endian runs only when named.
+    groups = groups or ("rust", "nodejs", "java", "dart", "cpp", "csharp", "c", "workspace", "python",
+                        "go", "lua", "php", "swift", "package", "format", "big-endian")
     out = subprocess.run(["bash", str(ROOT / "scripts" / "test-all.sh"), "--list", *groups],
                          capture_output=True, text=True, check=True, cwd=ROOT).stdout
     return set(out.splitlines())
@@ -127,6 +136,7 @@ class BuildTests(unittest.TestCase):
                 if lang != "dart":
                     self.assertIn(f"{lang} interop {lang}", steps)
 
+
     def test_the_other_platforms_build_tests_are_linuxs_too(self):
         # platforms.yml runs a subset of the same tests on macOS and Windows.
         plat = (WORKFLOWS / "platforms.yml").read_text()
@@ -135,6 +145,21 @@ class BuildTests(unittest.TestCase):
             for t in tests.split():
                 with self.subTest(lang=lang, test=t):
                     self.assertIn(f"{lang} build {t.removeprefix('test_build_')}", steps)
+
+
+@unittest.skipIf(os.name == "nt", "checked on Linux")
+class BigEndian(unittest.TestCase):
+    def test_each_cross_built_language_runs_its_build_and_interop_tests(self):
+        be = (WORKFLOWS / "big-endian.yml").read_text()
+        entries = re.findall(r"- lang: (\w+)\n\s+tests: ([^\n]+)", be)
+        self.assertEqual({lang for lang, _ in entries}, {"c", "cpp"})
+        self.assertIn("CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/ci/s390x-linux-gnu.cmake", be)
+        steps = listed("big-endian")
+        for lang, tests in entries:
+            with self.subTest(lang=lang):
+                for t in tests.split():
+                    self.assertIn(f"big-endian be-build {t.removeprefix('test_build_')}", steps)
+                self.assertIn(f"big-endian be-interop {lang}", steps)
 
 
 if __name__ == "__main__":

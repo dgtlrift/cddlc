@@ -12,8 +12,9 @@
 #   --no-interop  build tests only
 #   --list        print each group's steps, and run nothing
 #   lang ...      only these groups: rust nodejs java dart cpp csharp c
-#                 workspace package format python go lua php swift schema-fuzz
-#                 (default: all, longest first; schema-fuzz only when
+#                 workspace package format python go lua php swift big-endian
+#                 schema-fuzz (default: all, longest first; big-endian and
+#                 schema-fuzz only when named, schema-fuzz also when
 #                 CDDLC_EXTERNAL_SCHEMAS is set)
 #
 # The steps are the PR checks' Linux steps (.github/workflows/rust.yml and
@@ -26,6 +27,12 @@
 #   <lang>     its build tests in every format (dCBOR too), the corpus build
 #              tests, interop; java also the CoAP reference applications, their
 #              load test and the S3 pipeline (versitygw)
+#   big-endian big-endian.yml: C and C++ cross-compiled for s390x and run under
+#              QEMU, and cddlc's snapshot on s390x against x86_64's. CI runs it
+#              only on PRs that touch the C/C++ backends or what they use, and
+#              it isn't required. It needs gcc-s390x-linux-gnu,
+#              g++-s390x-linux-gnu, qemu-user (apt, root) and the Rust target
+#              s390x-unknown-linux-gnu (rustup).
 # scripts/tests/test_ci_parity.py checks that the list stays the workflows'.
 # scripts/ci-tools.sh installs the tools CI installs (typos, black, cbor2,
 # pytest, prettier, at CI's versions) in target/ci-tools, whose env.sh this
@@ -154,7 +161,7 @@ all=(rust nodejs java dart cpp csharp c workspace python go lua php swift packag
 [[ -n "${CDDLC_EXTERNAL_SCHEMAS:-}" ]] && all+=(schema-fuzz)
 (( ${#want[@]} )) || want=("${all[@]}")
 for g in "${want[@]}"; do
-    [[ " ${all[*]} schema-fuzz " == *" $g "* ]] || { echo "unknown group $g (one of: ${all[*]} schema-fuzz)" >&2; exit 2; }
+    [[ " ${all[*]} big-endian schema-fuzz " == *" $g "* ]] || { echo "unknown group $g (one of: ${all[*]} big-endian schema-fuzz)" >&2; exit 2; }
 done
 
 # --list: the steps, as the groups below run them, and nothing else.
@@ -305,6 +312,11 @@ steps_of() {
         lua)     echo "build lua"; echo "build lua_json"; echo "build lua_dcbor"; echo "corpus lua"; (( i )) && echo "interop lua" ;;
         php)     echo "build php"; echo "build php_json"; echo "build php_dcbor"; echo "corpus php"; (( i )) && echo "interop php" ;;
         swift)   echo "build swift"; echo "build swift_json"; echo "build swift_dcbor"; echo "corpus swift"; (( i )) && echo "interop swift" ;;
+        big-endian)
+                 echo "byte-order"
+                 for t in c c_json c_dcbor cpp cpp_json cpp_dcbor; do echo "be-build $t"; done
+                 (( i )) && { echo "be-interop c"; echo "be-interop cpp"; }
+                 echo "be-snapshot" ;;
         dart)    echo "build dart"; echo "build dart_json"; echo "build dart_dcbor"; echo "corpus dart" ;;
         schema-fuzz)
             echo "scripts"
@@ -320,6 +332,22 @@ steps_of() {
 # A step's name, and its log's: `build rust` is build-rust.
 step_name() {
     if [[ "$1" == fuzz ]]; then echo "fuzz-$(basename "$2" .cddl)"; else echo "${1}${2:+-${2//,/-}}"; fi
+}
+
+# Whether the s390x cross toolchain and QEMU are here (and, for be-snapshot,
+# the Rust target): if not, says what's missing.
+be_tools() {
+    local t
+    for t in s390x-linux-gnu-gcc s390x-linux-gnu-g++ qemu-s390x; do
+        command -v "$t" >/dev/null 2>&1 || {
+            echo "big-endian: skipped, $t not installed (apt install gcc-s390x-linux-gnu g++-s390x-linux-gnu qemu-user)"
+            return 1; }
+    done
+    if [[ "$1" == be-snapshot ]] && ! rustup target list --installed 2>/dev/null | grep -qx s390x-unknown-linux-gnu; then
+        echo "big-endian: skipped, no Rust target s390x-unknown-linux-gnu (rustup target add s390x-unknown-linux-gnu)"
+        return 1
+    fi
+    return 0
 }
 
 # Runs one group's steps in order, in its own directory and TMPDIR.
@@ -367,6 +395,28 @@ run_group() {
             # The scripts' own unit tests (scripts/tests).
             scripts)   "${CDDLC_PYTHON:-python3}" -m unittest discover -s scripts/tests >"$log" 2>&1 ;;
             build)     (cd crates/backend-buildtest && TMPDIR="$tmp" "$buildtests" --ignored --exact "test_build_$arg") >"$log" 2>&1 ;;
+            # big-endian.yml: s390x under QEMU (dgtlrift/cddlc#496). Without the
+            # cross toolchain, skipped, or failed under CDDLC_REQUIRE_TOOLS.
+            byte-order|be-build|be-interop|be-snapshot)
+                       if ! be_tools "$kind" >"$log"; then
+                           [[ -z "${CDDLC_REQUIRE_TOOLS:-}" ]]
+                       else case "$kind" in
+                           byte-order) s390x-linux-gnu-gcc -O2 -o "$tmp/byte-order" ci/byte-order.c \
+                                           && qemu-s390x -L /usr/s390x-linux-gnu "$tmp/byte-order" ;;
+                           be-build)   (cd crates/backend-buildtest && TMPDIR="$tmp" \
+                                           CMAKE_TOOLCHAIN_FILE="$root/ci/s390x-linux-gnu.cmake" \
+                                           "$buildtests" --ignored --exact "test_build_$arg") ;;
+                           be-interop) TMPDIR="$tmp" CMAKE_TOOLCHAIN_FILE="$root/ci/s390x-linux-gnu.cmake" \
+                                           scripts/interop.sh "$arg" "$cddlc" ;;
+                           be-snapshot) CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER=s390x-linux-gnu-gcc \
+                                           cargo build -q --bin cddlc --target s390x-unknown-linux-gnu \
+                                        && printf '#!/bin/sh\nexec qemu-s390x -L /usr/s390x-linux-gnu "%s" "$@"\n' \
+                                           "$root/target/s390x-unknown-linux-gnu/debug/cddlc" >"$tmp/cddlc-s390x" \
+                                        && chmod +x "$tmp/cddlc-s390x" \
+                                        && scripts/snapshot.sh -c "$cddlc" "$tmp/snapshot-x86_64" \
+                                        && scripts/snapshot.sh -c "$tmp/cddlc-s390x" "$tmp/snapshot-s390x" \
+                                        && scripts/snapshot.sh --compare "$tmp/snapshot-x86_64" "$tmp/snapshot-s390x" ;;
+                       esac >>"$log" 2>&1; fi ;;
             corpus)    (cd crates/backend-buildtest && TMPDIR="$tmp" "$corpustests" --ignored --exact "corpus_$arg") >"$log" 2>&1 ;;
             # The CoAP reference applications (examples/coap/README.md), as the Java job runs them.
             coap)      case "$arg" in
