@@ -346,6 +346,13 @@ any number of clients one after another.
 - **Checks.** Every response is checked with the generated codec. A wrong code,
   or a payload that doesn't decode, is an error; no answer within
   `--timeout-ms` is a timeout. Latency counts only the requests that passed.
+- **Setup.** What runs before a phase's clock starts gets up to 3 tries, each
+  on a new session, and each failed try is logged as a `SETUP` line on stderr.
+  This covers a client's connection, first GET and Observe registration (Go),
+  and the one untimed POST of `readings-large` before `/block`, so a GET before
+  any client's POST gets it (C, Python). A DTLS handshake on a busy machine
+  sometimes stalls past `--timeout-ms` (#526). Setup that fails every try fails
+  the phase. Where an app doesn't retry yet, its first try's outcome stands.
 
 | Phase (`<transport>/…`) | Feature | What it does | Passes when |
 |---|---|---|---|
