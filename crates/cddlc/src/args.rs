@@ -253,6 +253,25 @@ pub struct ValidateArgs {
     #[arg(long = "cbor", value_name = "FILE")]
     pub cbor: Vec<PathBuf>,
 
+    /// CBOR diagnostic notation (EDN, RFC 8949 §8) document(s) to validate,
+    /// checked as CBOR (repeatable)
+    #[arg(long = "edn", visible_alias = "diag", value_name = "FILE")]
+    pub edn: Vec<PathBuf>,
+
+    /// CSV file(s) to validate (repeatable): an array of rows, each an array
+    /// of text fields (draft-bormann-cbor-cddl-csv)
+    #[arg(long = "csv", value_name = "FILE")]
+    pub csv: Vec<PathBuf>,
+
+    /// The CSV files' first row is a header: leave it out of the value
+    #[arg(long)]
+    pub csv_header: bool,
+
+    /// In the CSV files, an unquoted field that's a JSON number is that number
+    /// (otherwise every field is text)
+    #[arg(long)]
+    pub csv_numbers: bool,
+
     /// Additional search paths for imported .cddl files (repeatable)
     #[arg(long, value_name = "DIR")]
     pub include_dir: Vec<PathBuf>,

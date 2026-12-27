@@ -10,6 +10,8 @@
 //! its tag), so `biguint` and `bignint` also accept a plain integer.
 
 pub mod cbor;
+pub mod csv;
+pub mod edn;
 pub mod engine;
 pub mod error;
 mod regexp_text;

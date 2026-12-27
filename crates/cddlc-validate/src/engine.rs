@@ -691,13 +691,25 @@ impl<'m> Ctx<'m> {
             (Primitive::Float, Value::SizedFloat(..)) => true,
             (Primitive::Uint, Value::Uint(_)) => true,
             (Primitive::Int, Value::Uint(_) | Value::Int(_)) => true,
+            // A float of no known width (JSON, or diagnostic notation without
+            // an encoding indicator) is any float.
             (
                 Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float,
-                Value::Float(_) | Value::Uint(_) | Value::Int(_),
+                Value::Float(_),
             ) => true,
+            // JSON has one number type: an integer can stand for a float. In
+            // CBOR an integer is its own major type (dgtlrift/cddlc#114).
+            (
+                Primitive::Float16 | Primitive::Float32 | Primitive::Float64 | Primitive::Float,
+                Value::Uint(_) | Value::Int(_),
+            ) => !self.require_tags,
             (Primitive::Tstr, Value::Text(_)) => true,
             (Primitive::Bstr, Value::Bytes(_)) => true,
-            (Primitive::Bstr, Value::Text(s)) => decode_base64url(s).is_some(),
+            // JSON has no byte strings: base64url text stands for one. CBOR
+            // does, so there a text string is never a `bstr`.
+            (Primitive::Bstr, Value::Text(s)) => {
+                !self.require_tags && decode_base64url(s).is_some()
+            }
             _ => false,
         };
         if !ok {
