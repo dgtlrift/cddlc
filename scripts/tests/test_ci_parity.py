@@ -4,6 +4,7 @@ request starts is either a test-all step or named below with why it isn't,
 and each build-tests matrix entry's build and corpus tests are its language's
 steps. A step added to CI fails this until test-all.sh runs it too."""
 
+import os
 import re
 import subprocess
 import unittest
@@ -82,6 +83,9 @@ def listed(*groups):
     return set(out.splitlines())
 
 
+# On Windows, `bash` from Python can be WSL's, which can't open the script's
+# path; the workflows are the same everywhere, and Linux CI checks them.
+@unittest.skipIf(os.name == "nt", "checked on Linux")
 class Runs(unittest.TestCase):
     def test_every_run_is_a_step_or_says_why_not(self):
         steps = listed()
@@ -101,6 +105,7 @@ class Runs(unittest.TestCase):
         self.assertIn("workspace typos", listed("workspace"))
 
 
+@unittest.skipIf(os.name == "nt", "checked on Linux")
 class BuildTests(unittest.TestCase):
     def matrix(self):
         rust = (WORKFLOWS / "rust.yml").read_text()

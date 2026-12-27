@@ -32,8 +32,10 @@ class Variants(unittest.TestCase):
         with mock.patch.object(rm, "run", fake_run):
             with self.assertRaises(SystemExit) as e:
                 rm.build("java-ee", Path("/s/iot.cddl"), Path("/w"), "cddlc", "python3")
-        self.assertEqual(calls[0], ["cddlc", "generate", "/s/iot.cddl", "-l", "java", "--interop",
-                                    "--interop-langs", "java", "-o", "/w/java-ee", "--java-flavor", "ee"])
+        # The paths as this OS writes them (`\\s\\iot.cddl` on Windows).
+        self.assertEqual(calls[0], ["cddlc", "generate", str(Path("/s/iot.cddl")), "-l", "java", "--interop",
+                                    "--interop-langs", "java", "-o", str(Path("/w/java-ee")),
+                                    "--java-flavor", "ee"])
         self.assertIn("java-ee: generate failed", str(e.exception))
 
     def test_the_defaults_include_java_ee(self):
