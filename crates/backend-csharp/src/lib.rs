@@ -513,7 +513,7 @@ fn emit_struct(w: &mut IndentWriter, module: &IrModule, s: &StructDef, opts: &Co
     if !s.more_rests.is_empty() && !opts.is_json() {
         emit_wire_order(w, s, &wire_order_names(module, s));
     }
-    w.line(&format!("public static {type_name} Default => new();"));
+    emit_cs_struct_default(w, s, &type_name, &to_pascal_case(&module.name), opts);
     w.blank();
 
     if record && !opts.is_json() {
@@ -3110,6 +3110,42 @@ fn emit_flat_array(w: &mut IndentWriter, a: &ArrayDef, rec: &StructDef, opts: &C
     }
 }
 
+/// A class's `Default`: `new()`, with the fewest items each repeated member
+/// needs (`+locator-option` in RFC 8990's `response-message`), each its item
+/// type's `Default`, so a value nesting it is valid too (dgtlrift/cddlc#438).
+fn emit_cs_struct_default(
+    w: &mut IndentWriter,
+    s: &StructDef,
+    type_name: &str,
+    ns: &str,
+    opts: &CodegenOptions,
+) {
+    let fills: Vec<String> = s
+        .fields
+        .iter()
+        .filter(|f| !matches!(f.occurrence, Occurrence::Required | Occurrence::Optional))
+        .filter(|f| !cddlc_codegen::may_be_empty(&f.occurrence))
+        .map(|f| {
+            format!(
+                "for (var i = 0; i < {}; i++) v.{}.Add({});",
+                cddlc_codegen::fill_count(&f.occurrence, 0),
+                to_pascal_case(&f.name),
+                // Qualified: a member can share its item type's name and
+                // hide it (`LocatorOption` holds `LocatorOption`s).
+                qualified(cs_type_default(&f.ty, opts), &f.ty, ns)
+            )
+        })
+        .collect();
+    if fills.is_empty() {
+        w.line(&format!("public static {type_name} Default => new();"));
+    } else {
+        w.line(&format!(
+            "public static {type_name} Default {{ get {{ var v = new {type_name}(); {} return v; }} }}",
+            fills.join(" ")
+        ));
+    }
+}
+
 /// An array's `Default`: empty, or with the fewest items it needs, each its
 /// item type's `Default` (`[+ int]`; dgtlrift/cddlc#505).
 fn emit_cs_items_default(
@@ -3655,8 +3691,12 @@ fn cs_is_value_type(ty: &TypeRef, opts: &CodegenOptions) -> bool {
 }
 
 /// The expression for a present optional member's value.
+///
+/// JSON's `any` is a `JsonElement`, a struct too: a missing one is a
+/// `JsonElement?` (RFC 8990's `[M_INVALID, session-id, ?any]`,
+/// dgtlrift/cddlc#438).
 fn cs_present_expr(ty: &TypeRef, expr: &str, opts: &CodegenOptions) -> String {
-    if cs_is_value_type(ty, opts) {
+    if cs_is_value_type(ty, opts) || cs_typeref(ty, opts) == "JsonElement" {
         format!("{expr}.Value")
     } else {
         expr.to_owned()
