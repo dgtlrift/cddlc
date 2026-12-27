@@ -12,7 +12,7 @@
 //! step for step, so that they agree on which member holds which item, and on
 //! where a mismatch is reported.
 
-use crate::types::{Occurrence, StructDef, StructEncoding};
+use crate::types::{FieldDef, Occurrence, StructDef, StructEncoding};
 
 /// How many items a member takes: at least `min`, at most `max` when bounded.
 /// A required member takes one, an optional one zero or one.
@@ -26,24 +26,23 @@ pub fn member_bounds(occ: &Occurrence) -> (u64, Option<u64>) {
     }
 }
 
-/// Whether a record needs matching by type: it repeats a member beside an
-/// optional or another repeated one, so the array's length alone doesn't say
-/// which items are whose. Every other record is read by counting.
+/// Whether a record needs matching by type, as its array's length alone
+/// doesn't say which items are whose: it repeats a member beside an optional
+/// or another repeated one, or it has more than one optional member
+/// (`[a, ? b, c, ? d]` with three items: `b` or `d`; dgtlrift/cddlc#521).
+/// Every other record is read by counting.
 pub fn record_backtracks(s: &StructDef) -> bool {
-    if s.encoding != StructEncoding::Array {
-        return false;
-    }
-    let repeated = s
-        .fields
-        .iter()
-        .filter(|f| f.occurrence.is_repeated())
-        .count();
-    let optional = s
-        .fields
+    s.encoding == StructEncoding::Array && fields_backtrack(&s.fields)
+}
+
+/// [`record_backtracks`] for a record's members.
+pub fn fields_backtrack(fields: &[FieldDef]) -> bool {
+    let repeated = fields.iter().filter(|f| f.occurrence.is_repeated()).count();
+    let optional = fields
         .iter()
         .filter(|f| matches!(f.occurrence, Occurrence::Optional))
         .count();
-    repeated > 1 || (repeated == 1 && optional > 0)
+    repeated > 1 || (repeated == 1 && optional > 0) || optional > 1
 }
 
 /// Assigns `n` items to members with these bounds, in order: `Ok` with how

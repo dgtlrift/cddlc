@@ -1403,13 +1403,8 @@ fn abnf_grammar(src: &str) -> Result<std::rc::Rc<cddlc_ir::abnf::Grammar>, Strin
     })
 }
 
-/// Whether a record's items are matched to its members by type: it repeats a
-/// member beside an optional or another repeated one (dgtlrift/cddlc#134).
+/// Whether a record's items are matched to its members by type: as the
+/// generated decoders decide it (`cddlc_ir::fields_backtrack`).
 fn backtracks(fields: &[FieldDef]) -> bool {
-    let repeated = fields.iter().filter(|f| f.occurrence.is_repeated()).count();
-    let optional = fields
-        .iter()
-        .filter(|f| matches!(f.occurrence, Occurrence::Optional))
-        .count();
-    repeated > 1 || (repeated == 1 && optional > 0)
+    cddlc_ir::fields_backtrack(fields)
 }
