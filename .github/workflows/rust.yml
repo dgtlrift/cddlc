@@ -34,6 +34,11 @@ jobs:
       run: |
         cargo check -p cddlc --lib --no-default-features
         cargo test -p cddlc --no-default-features --features rust --test features
+    # The scripts' own unit tests (scripts/tests), one of which checks that
+    # scripts/test-all.sh runs every step these workflows run, so a local run
+    # passes only if this would (test_ci_parity.py).
+    - name: The scripts' unit tests
+      run: python3 -m unittest discover -s scripts/tests
 
   # Spelling, in the code, docs and messages (crate-ci/typos, pinned;
   # _typos.toml says what it skips; dgtlrift/cddlc#334). The generated code's
