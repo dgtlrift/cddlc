@@ -14,6 +14,8 @@ extend-exclude = [
 [default.extend-words]
 # COSE, CBOR Object Signing and Encryption (RFC 9052).
 cose = "cose"
+# EDN, CBOR's Extended Diagnostic Notation (`validate --edn`, dgtlrift/cddlc#114).
+edn = "edn"
 # `lits`: literals, a variable in the Node.js backend.
 lits = "lits"
 # `2nd` and `m2nd` (a member key starting with a digit), and the `nd` of C's
