@@ -196,10 +196,12 @@ endif()
 
 include(FetchContent)
 # Pinned: nanocbor master changed its byte-order setup without a release
-# (dgtlrift/cddlc#20). Update deliberately.
+# (dgtlrift/cddlc#20). Update deliberately. This commit has the fix for
+# decoding integers on big-endian targets (bergzand/NanoCBOR#114,
+# dgtlrift/cddlc#496).
 FetchContent_Declare(nanocbor
     GIT_REPOSITORY https://github.com/bergzand/NanoCBOR.git
-    GIT_TAG        a9eaf98fef10a0aefccd07e027d63f00e368054f
+    GIT_TAG        e8553d821075deb0f1d87807f29736a464ae6497
 )
 set(NANOCBOR_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(nanocbor)

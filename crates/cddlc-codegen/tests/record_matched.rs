@@ -35,10 +35,21 @@ fn two_repeated_members_are_matched() {
 }
 
 #[test]
+fn two_optional_members_are_matched() {
+    // Which one three items hold, only their types say (dgtlrift/cddlc#521).
+    for src in [
+        "r = [a: uint, ? b: tstr, ? c: tstr]",
+        "r = [a: uint, ? b: bstr, c: tstr, ? d: tstr]",
+    ] {
+        assert!(record_backtracks(&record(src, "r")), "{src}");
+    }
+}
+
+#[test]
 fn records_the_length_says_are_not_matched() {
     for src in [
         "r = [a: uint, * b: uint, c: tstr]",
-        "r = [a: uint, ? b: tstr, ? c: tstr]",
+        "r = [a: uint, ? b: tstr, c: tstr]",
         "r = [a: uint, b: tstr]",
         "r = { a: uint, * b: tstr }",
     ] {

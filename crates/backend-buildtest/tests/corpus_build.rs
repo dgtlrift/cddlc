@@ -28,11 +28,7 @@ use cases::{Case, Expect, CASES, INT_KEYED_OTHERS};
 /// name (as printed), the issue that tracks it, and the languages and formats
 /// it fails in. A listed one that starts building fails the test, so the list
 /// stays current.
-const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[
-    ("rfc8727", 437, &["csharp cbor", "csharp json"]),
-    ("rfc8990", 438, &["csharp cbor", "csharp json"]),
-    ("rfc8990-cleaned", 438, &["csharp cbor", "csharp json"]),
-];
+const KNOWN_FAILURES: &[(&str, u32, &[&str])] = &[];
 
 /// Cases built with a smaller `--max-array` in some languages, and the issue
 /// that would let them build at the default. C's and C++'s static arrays are

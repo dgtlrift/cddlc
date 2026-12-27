@@ -456,6 +456,33 @@ impl<'m> LowerCtx<'m> {
             // Array → ArrayDef or StructDef (tuple-style)
             Type2::Array(group) => self.lower_array_type(name, &group.node.choices, meta),
 
+            // A tag inside a tag (`#6.55801(#6.1668547250('BOR'))`, RFC 9277):
+            // the rule's one tag slot holds the outer tag, so the inner one is
+            // a rule of its own, which this one aliases (dgtlrift/cddlc#519).
+            Type2::Tagged { .. } | Type2::TaggedBy { .. } if meta.tag.is_some() => {
+                let mut inst: SmolStr = format!("{name}-inner").into();
+                while self.output.contains_key(&inst) || self.known_rules.contains(&inst) {
+                    inst = format!("{inst}-type").into();
+                }
+                self.known_rules.insert(inst.clone());
+                let inner_meta = PragmaMeta {
+                    tag: None,
+                    doc: None,
+                    deprecated: false,
+                    ..meta.clone()
+                };
+                let def = self.lower_type_rule(&inst, ty, &inner_meta)?;
+                self.output.insert(inst.clone(), def);
+                Ok(TypeDef::Alias(AliasDef {
+                    name: name.into(),
+                    ty: TypeRef::Named(inst),
+                    constraints: Vec::new(),
+                    tagged: meta.tag,
+                    doc: meta.doc.clone(),
+                    deprecated: meta.deprecated,
+                }))
+            }
+
             // Tagged type: #6.NN(inner)
             Type2::Tagged { tag, inner } => {
                 let cbor_tag = CborTag(*tag);

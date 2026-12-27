@@ -1514,9 +1514,14 @@ pub fn rust_reserved_renames(
 /// Names a C# rule's class can't take: the members of the `JsonConverter`
 /// it gets, inside which the class is named (`Write`, dgtlrift/cddlc#191),
 /// and the members every generated class has, as a class can't have a member
-/// of its own name (`items = [* any]` and its `Items`).
+/// of its own name (`items = [* any]` and its `Items`), and the namespaces
+/// the generated code names (RFC 8727's `System` hid `System.Text`,
+/// dgtlrift/cddlc#437).
 #[rustfmt::skip]
 const RESERVED_CSHARP_TYPES: &[&str] = &[
+    "Microsoft",
+    "System",
+    "Xunit",
     "CanConvert",
     "HandleNull",
     "Read",
