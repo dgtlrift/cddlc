@@ -12,6 +12,7 @@ languages, transports and machines.
 | Python | [`python/`](python/) | [aiocoap](https://aiocoap.readthedocs.io/) 0.4.17 (`pip install aiocoap`) | udp, tcp, tls |
 | Go | [`go/`](go/) | [go-coap](https://github.com/plgd-dev/go-coap) 3.9 and [pion/dtls](https://github.com/pion/dtls) 3.1 (`github.com/plgd-dev/go-coap/v3`) | udp, tcp, dtls, tls |
 | C | [`c/`](c/) | [libcoap](https://libcoap.net/) 4.3.5b with OpenSSL (built by `build.sh`; apt `libcoap3-dev`) | udp, tcp, dtls, tls |
+| C++ | [`cpp/`](cpp/) | [libcoap](https://libcoap.net/) 4.3.5b with OpenSSL, through a small RAII layer (as for C) | udp, tcp, dtls, tls |
 | Rust | [`rust/`](rust/) | [coap-rs](https://github.com/Covertness/coap-rs) 0.29 client, a coap-lite server, webrtc-dtls 0.8 | udp, dtls |
 
 The other languages follow (dgtlrift/cddlc#196 to #207); #195 records each
@@ -20,13 +21,16 @@ one's library choice.
 Every pair of these apps passes the scenario over every transport both
 support, on one machine and across two:
 
-| Server ↓ / client → | Java | Python | Go | C | Rust |
-|---|---|---|---|---|---|
-| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
-| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp |
-| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
-| **C** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
-| **Rust** | udp, dtls | udp | udp, dtls | udp, dtls | udp, dtls |
+| Server ↓ / client → | Java | Python | Go | C | C++ | Rust |
+|---|---|---|---|---|---|---|
+| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
+| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp |
+| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
+| **C** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
+| **C++** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
+| **Rust** | udp, dtls | udp | udp, dtls | udp, dtls | udp, dtls | udp, dtls |
+
+The C++ app's pairs have run on one machine so far, not yet across two.
 
 ## Running them
 

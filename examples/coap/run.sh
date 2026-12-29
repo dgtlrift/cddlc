@@ -41,7 +41,7 @@
 #                 CDDLC_COAP_MCAST_IF); without one, that phase is SKIP.
 #                 Multicast reaches every host on the link: 50 requests a
 #                 second, to an administratively scoped group (239.255.56.83).
-#   LANG...       the apps to run (default: every app this script knows: java python go c rust)
+#   LANG...       the apps to run (default: every app this script knows: java python go c cpp rust)
 #
 # Environment:
 #   CDDLC                  the cddlc the builds run (default: target/debug/cddlc,
@@ -68,7 +68,7 @@ set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-all_langs=(java python go c rust)
+all_langs=(java python go c cpp rust)
 
 scenarios="loopback,local,remote"
 transports="udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"
@@ -175,6 +175,24 @@ stage_c() {
 remote_needs_c() { echo "$c_tools"; }
 remote_setup_c() { echo "./build.sh app"; }
 remote_c() { echo "env COAP_FIXTURES=fixtures build/coap-device"; }
+
+# C++: libcoap with OpenSSL, as for C, through a small RAII layer. A host
+# builds it from the generated code sent to it (./build.sh app), and builds
+# libcoap too if it hasn't one. It has no load test yet (no can_load_cpp), but
+# serves the other apps' load tests.
+cpp_tools='for t in c++ cmake pkg-config curl; do command -v $t >/dev/null || echo $t; done; [ -e /usr/include/openssl/ssl.h ] || pkg-config --exists openssl || echo "OpenSSL headers (libssl-dev)"'
+needs_cpp() { bash -c "$cpp_tools"; }
+build_cpp() { CDDLC="$CDDLC" "$here/cpp/build.sh"; }
+app_cpp() { APP=("$here/cpp/build/coap-device"); }
+stage_cpp() {
+    tar -C "$here/cpp" --exclude=./build/cmake --exclude=./build/libcoap --exclude=./build/coap-device -cf - . \
+        | tar -C "$1" -xf -
+    mkdir -p "$1/fixtures"
+    cp "$here"/schema/fixtures/*.cbor "$1/fixtures/"
+}
+remote_needs_cpp() { echo "$cpp_tools"; }
+remote_setup_cpp() { echo "./build.sh app"; }
+remote_cpp() { echo "env COAP_FIXTURES=fixtures build/coap-device"; }
 
 # Rust: coap-rs and webrtc-dtls; cddlc generates the types in build.rs. A host
 # gets the binary built here when it's the same platform (building there
