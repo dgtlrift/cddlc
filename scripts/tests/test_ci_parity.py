@@ -36,7 +36,7 @@ RUNS = [
     ("--test build_validation", None, {"rust.yml", "platforms.yml"}),
     ("--test corpus_build", None, {"rust.yml"}),
     ("scripts/interop.sh ${{ matrix.lang }}", None, {"rust.yml"}),
-    ("examples/coap/run.sh -s loopback,local java python go c rust", "java coap loopback,local"),
+    ("examples/coap/run.sh -s loopback,local java python go c cpp rust", "java coap loopback,local"),
     ("examples/coap/run.sh --no-build -s load", "java coap load"),
     ("versitygw", "java coap s3"),
     # test-all builds before its groups start.

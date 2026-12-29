@@ -255,7 +255,7 @@ jobs:
         cache: false
     - name: CoAP reference applications
       if: matrix.lang == 'java'
-      run: examples/coap/run.sh -s loopback,local java python go c rust
+      run: examples/coap/run.sh -s loopback,local java python go c cpp rust
     - name: CoAP load test
       # Each app's load test against every app's server, 2 s per transport:
       # that it holds up and every response decodes, not how fast (shared
@@ -265,7 +265,7 @@ jobs:
       # printed no result.
       if: matrix.lang == 'java'
       run: |
-        examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 -o "$RUNNER_TEMP/load-run" java python go c rust \
+        examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 -o "$RUNNER_TEMP/load-run" java python go c cpp rust \
           || { grep -h 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv"
                # load.tsv: scenario, server, client, phase (transport/feature).
                grep 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv" | awk -F'\t' '{ split($4, p, "[/ ]"); print $2, $3, p[1] }' | sort -u |

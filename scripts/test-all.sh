@@ -421,13 +421,13 @@ run_group() {
             # The CoAP reference applications (examples/coap/README.md), as the Java job runs them.
             coap)      case "$arg" in
                            load) TMPDIR="$tmp" examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 \
-                                     -o "$dir/coap-load" java python go c rust >"$log" 2>&1 ;;
+                                     -o "$dir/coap-load" java python go c cpp rust >"$log" 2>&1 ;;
                            s3)   if command -v versitygw >/dev/null 2>&1; then
                                      TMPDIR="$tmp" examples/coap/run.sh --no-build -s s3 --load-seconds 3 --max-errors 1 \
                                          -o "$dir/coap-s3" java >"$log" 2>&1
                                  else echo "coap s3: skipped, versitygw not installed" >"$log"
                                      [[ -z "${CDDLC_REQUIRE_TOOLS:-}" ]]; fi ;;
-                           *)    TMPDIR="$tmp" examples/coap/run.sh -s "$arg" -o "$dir/coap-$name" java python go c rust >"$log" 2>&1 ;;
+                           *)    TMPDIR="$tmp" examples/coap/run.sh -s "$arg" -o "$dir/coap-$name" java python go c cpp rust >"$log" 2>&1 ;;
                        esac ;;
             interop)   TMPDIR="$tmp" scripts/interop.sh "$arg" "$cddlc" >"$log" 2>&1 ;;
             fuzz)      TMPDIR="$tmp" "${CDDLC_PYTHON:-python3}" scripts/schema-fuzz.py --cddl "$arg" \
