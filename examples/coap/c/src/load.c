@@ -33,6 +33,8 @@ static const char *const OP_NAMES[] = {"GET_CONFIG", "PUT_CONFIG", "POST_READING
                                        "GET_READINGS", "POST_LARGE", "GET_LARGE"};
 static const op_t MIX[] = {GET_CONFIG, PUT_CONFIG, POST_READINGS, GET_READINGS};
 static const op_t BLOCK[] = {POST_LARGE, GET_LARGE};
+/* Tries at the block phase's setup POST, each on a new session (dgtlrift/cddlc#526). */
+#define SETUP_TRIES 3
 
 /* What one client saw. Only its thread touches it until the phase ends:
  * notifications arrive in that thread's coap_io_process. */
@@ -371,19 +373,29 @@ bool load_run(const load_args_t *a, const transport_t *t) {
     }
     if (has(a, "block")) {
         snprintf(label, sizeof label, "%s/block", t->id);
-        /* The large pack first, so a GET before any client's POST gets it. */
-        coap_context_t *ctx = new_context();
+        /* The large pack first, so a GET before any client's POST gets it.
+         * It's setup, not load: a lost exchange on a busy machine gets
+         * another try, on a new session, up to SETUP_TRIES in all
+         * (dgtlrift/cddlc#526). */
         char why[256] = "";
-        client_t *c = ctx ? client_open(ctx, a->uri, a->pki, a->timeout_ms, why, sizeof why) : NULL;
         reply_t r = {.code = "error"};
-        if (c) client_post(c, "/3303/0", &b.large, SENML_CBOR, &r);
-        client_close(c);
-        if (ctx) coap_free_context(ctx);
+        for (int n = 0; n < SETUP_TRIES && strcmp(r.code, "2.04"); n++) {
+            snprintf(r.code, sizeof r.code, "error");
+            why[0] = 0;
+            coap_context_t *ctx = new_context();
+            client_t *c = ctx ? client_open(ctx, a->uri, a->pki, a->timeout_ms, why, sizeof why) : NULL;
+            if (c) client_post(c, "/3303/0", &b.large, SENML_CBOR, &r);
+            client_close(c);
+            if (ctx) coap_free_context(ctx);
+            if (strcmp(r.code, "2.04"))
+                fprintf(stderr, "SETUP %s, try %d of %d: the large pack's POST got %s\n", label, n + 1, SETUP_TRIES,
+                        why[0] ? why : r.code);
+        }
         if (!strcmp(r.code, "2.04")) {
             ok = mix(&b, label, BLOCK, 2, false, false, NULL, NULL) && ok;
         } else {
-            printf("LOAD %s first_error=\"the large pack's first POST: expected 2.04, got %s\" result=FAIL\n", label,
-                   why[0] ? why : r.code);
+            printf("LOAD %s first_error=\"the large pack's first POST (%d tries): expected 2.04, got %s\" result=FAIL\n",
+                   label, SETUP_TRIES, why[0] ? why : r.code);
             fflush(stdout);
             ok = false;
         }

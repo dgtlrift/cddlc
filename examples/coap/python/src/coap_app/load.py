@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Optional
@@ -46,6 +47,8 @@ GET_CONFIG, PUT_CONFIG, POST_READINGS, GET_READINGS, POST_LARGE, GET_LARGE = (
 )
 MIX = [GET_CONFIG, PUT_CONFIG, POST_READINGS, GET_READINGS]
 BLOCK = [POST_LARGE, GET_LARGE]
+# Tries at the block phase's setup POST, each on a new session (dgtlrift/cddlc#526).
+SETUP_TRIES = 3
 
 
 @dataclass
@@ -133,12 +136,20 @@ class LoadTest:
             out.append(await self.mix(t.id + "/observe", MIX, False, True, max_error_rate))
         if "block" in self.features:
             # The large pack first, so a GET before any client's POST gets it.
-            async with self.client() as c:
-                r = await c.post("/3303/0", self.large, SENML_CBOR)
+            # It's setup, not load: a lost exchange on a busy machine gets
+            # another try, on a new session, up to SETUP_TRIES in all
+            # (dgtlrift/cddlc#526).
+            for n in range(1, SETUP_TRIES + 1):
+                async with self.client() as c:
+                    r = await c.post("/3303/0", self.large, SENML_CBOR)
+                if r.code == "2.04":
+                    break
+                print(f"SETUP {t.id}/block, try {n} of {SETUP_TRIES}: the large pack's POST got {r.code}",
+                      file=sys.stderr)
             if r.code == "2.04":
                 out.append(await self.mix(t.id + "/block", BLOCK, False, False, max_error_rate))
             else:
-                why = f"the large pack's first POST: expected 2.04, got {r.code}"
+                why = f"the large pack's first POST ({SETUP_TRIES} tries): expected 2.04, got {r.code}"
                 out.append(Result(f'LOAD {t.id}/block first_error="{why}"', False))
         if "dedup" in self.features:
             out.append(

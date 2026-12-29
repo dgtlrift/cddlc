@@ -178,6 +178,42 @@ func (l *loadTest) run(t Transport, maxErrorRate float64) []loadResult {
 	return out
 }
 
+// setupTries is how many times a client tries its setup, each on a new
+// session (dgtlrift/cddlc#526).
+const setupTries = 3
+
+// setup dials client i and makes its untimed first GET; observing, it
+// registers too, and returns the deregistration.
+func (l *loadTest) setup(dial func(int) (*Client, error), i int, t *tally, observe bool) (*Client, func(), error) {
+	c, err := dial(i)
+	if err != nil {
+		return nil, nil, err
+	}
+	non := c.non
+	c.non = false
+	_, err = c.Get("/config", int(cbor))
+	c.non = non
+	if err != nil {
+		c.Close()
+		return nil, nil, err
+	}
+	if !observe {
+		return c, nil, nil
+	}
+	obs, err := c.cc.Observe(context.Background(), "/3303/0", func(n *pool.Message) {
+		notification(t, replyOf(n))
+	})
+	if err != nil {
+		c.Close()
+		return nil, nil, err
+	}
+	return c, func() {
+		ctx, stop := c.ctx()
+		defer stop()
+		_ = obs.Cancel(ctx)
+	}, nil
+}
+
 // mix runs the clients, each sending ops in turn: closed loop, or at --rate.
 func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), observe bool, maxErrorRate float64) loadResult {
 	tallies := make([]*tally, l.clients)
@@ -201,38 +237,26 @@ func (l *loadTest) mix(label string, ops []op, dial func(int) (*Client, error), 
 				setupMu.Unlock()
 				ready.Done()
 			}
-			c, err := dial(i)
+			// Connect (and handshake) before the clock starts: a GET, untimed,
+			// and confirmable whatever the phase, so a lost datagram is sent
+			// again; and, observing, the registration. It's setup, not load: a
+			// handshake that stalls on a busy machine gets another try, on a
+			// new session, up to setupTries in all, each one logged
+			// (dgtlrift/cddlc#526).
+			var c *Client
+			var cancel func()
+			var err error
+			for try := 1; try <= setupTries; try++ {
+				if c, cancel, err = l.setup(dial, i, t, observe); err == nil {
+					break
+				}
+				fmt.Fprintf(os.Stderr, "SETUP %s client %d, try %d of %d: %v\n", label, i, try, setupTries, err)
+			}
 			if err != nil {
 				fail(err)
 				return
 			}
 			defer func() { c.Close() }()
-			// Connect (and handshake) before the clock starts: a GET, untimed,
-			// and confirmable whatever the phase, so a lost datagram is sent
-			// again.
-			non := c.non
-			c.non = false
-			_, err = c.Get("/config", int(cbor))
-			c.non = non
-			if err != nil {
-				fail(err)
-				return
-			}
-			var cancel func()
-			if observe {
-				obs, err := c.cc.Observe(context.Background(), "/3303/0", func(n *pool.Message) {
-					notification(t, replyOf(n))
-				})
-				if err != nil {
-					fail(err)
-					return
-				}
-				cancel = func() {
-					ctx, stop := c.ctx()
-					defer stop()
-					_ = obs.Cancel(ctx)
-				}
-			}
 			ready.Done()
 			<-start
 			// A connection the server closes is dialled again, and counted:
