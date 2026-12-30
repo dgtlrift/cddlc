@@ -425,14 +425,17 @@ which side lacks it and why.
     RFC 8613 §8.2 says the server "MUST stop processing" it and only "MAY"
     answer 4.00.
 
-| | Java (Californium) | Python (aiocoap) | Go (go-coap) | C (libcoap) | Rust |
-|---|---|---|---|---|---|
-| **Load test (client)** | all seven | — | — | — | — |
-| **Server** | all seven | all seven | all seven | con, non, observe, block, multicast | all seven |
+| | Java (Californium) | Python (aiocoap) | Go (go-coap) | C (libcoap) | C++ (libcoap) | Rust |
+|---|---|---|---|---|---|---|
+| **Load test (client)** | all seven | all seven | all seven | all seven | con, non, observe, block | all seven |
+| **Server** | all seven | all seven | all seven | con, non, observe, block, multicast | con, non, observe, block | all seven |
 
-Load tests so far: Java (Californium). The C server's two gaps come from
-libcoap, and each says why (`capabilities`):
-- **`dedup`:** libcoap 4.3.5b runs the handler again for a duplicate CON
-  request, which develop has fixed (obgm/libcoap#1993).
-- **`oscore`:** libcoap's server has one Sender ID for all its recipients,
-  where the contract gives each client its own.
+The gaps, as each app's `capabilities` says:
+- **`dedup` and `oscore` on a libcoap server** (C, C++) come from libcoap:
+  - `dedup`: libcoap 4.3.5b runs the handler again for a duplicate CON
+    request, which develop has fixed (obgm/libcoap#1993).
+  - `oscore`: libcoap's server has one Sender ID for all its recipients,
+    where the contract gives each client its own.
+- **The C++ app** has no `dedup`, `multicast` or `oscore` phase in its load
+  test yet, and doesn't serve multicast yet (dgtlrift/cddlc#198). The C app
+  shows all of them on libcoap.

@@ -38,7 +38,8 @@ coap_response_t Client::on_response(coap_session_t *session, const coap_pdu_t *,
     if (!c) return COAP_RESPONSE_OK;
     coap_bin_const_t tok = coap_pdu_get_token(received);
     if (same(tok, c->obs_token_)) {
-        c->notes_.push_back(reply_of(received));
+        if (c->on_note_) c->on_note_(reply_of(received));
+        else c->notes_.push_back(reply_of(received));
     } else if (same(tok, c->token_)) {
         c->reply_ = reply_of(received);
     }
@@ -135,7 +136,7 @@ void Client::run_until(unsigned ms, const std::function<bool()> &done) {
 Reply Client::request(coap_pdu_code_t code, const std::string &path, const Bytes *body, int format, int accept,
                       bool observe) {
     Reply none{"error", -1, {}};
-    coap_pdu_t *pdu = coap_new_pdu(COAP_MESSAGE_CON, code, session_.get());
+    coap_pdu_t *pdu = coap_new_pdu(non_ && !observe ? COAP_MESSAGE_NON : COAP_MESSAGE_CON, code, session_.get());
     if (!pdu) return none;
     uint64_t t = token_base_ ^ tokens_++;
     Bytes tok(8);
@@ -225,6 +226,29 @@ std::vector<Reply> Client::observe(const std::string &path, std::size_t count, u
     notes_.clear();
     if (out.size() > count) out.resize(count);
     return out;
+}
+
+void Client::poll(unsigned ms) {
+    bool failed = failed_;
+    failed_ = false;
+    run_until(ms, [] { return false; });
+    failed_ = failed;
+}
+
+bool Client::observe_start(const std::string &path, std::function<void(const Reply &)> on) {
+    on_note_ = std::move(on);
+    if (request(COAP_REQUEST_CODE_GET, path, nullptr, -1, -1, true).code == "sent") return true;
+    on_note_ = nullptr;
+    return false;
+}
+
+void Client::observe_stop() {
+    // Deregister (RFC 7641 §3.6), then let it go out.
+    coap_binary_t tok = {obs_token_.size(), obs_token_.data()};
+    coap_cancel_observe(session_.get(), &tok, COAP_MESSAGE_CON);
+    poll(100);
+    obs_token_.clear();
+    on_note_ = nullptr;
 }
 
 } // namespace app

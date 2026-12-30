@@ -145,10 +145,9 @@ context for both, so one thread runs both ends.
   in the URI, so the client's `check_name` callback does, with OpenSSL's
   `X509_check_ip_asc` and `X509_check_host`.
 
-## The load test
+## The server's side of the load test
 
-The C++ server serves the other apps' load tests. `capabilities` lists the
-phases it supports:
+`capabilities` lists what the server supports:
 
 | Phase | C++ server |
 |---|---|
@@ -159,7 +158,30 @@ phases it supports:
 | multicast | **no:** not in the C++ app yet (the C app shows how: `coap_join_mcast_group_intf`) |
 | oscore | **no:** libcoap's server has one Sender ID for all its recipients |
 
-The app has no `load` command of its own yet, so `../run.sh` doesn't run it
-as a load-test client (dgtlrift/cddlc#198).
-
 `COAP_LOG_LEVEL=7 ./build/coap-device server …` shows libcoap's debug log.
+
+## The client's side: `load`
+
+`coap-device load --uri URI` is the contract's load test, in
+[`src/load.cpp`](src/load.cpp). It runs the mix (confirmable), `/non`,
+`/observe` and `/block`, with the same output and checks as the other apps'
+load tests. `/dedup`, `/multicast` and `/oscore` aren't in it yet: each is a
+SKIP line. The C app's [`load_phases.c`](../c/src/load_phases.c) and
+[`load.c`](../c/src/load.c) show them on libcoap.
+
+- **Threads.** The client in [`src/client.cpp`](src/client.cpp) is
+  synchronous, so each load client is a `std::thread` with its own libcoap
+  context and session. libcoap is built thread-safe, and contexts aren't
+  shared. Two barriers (a small one of its own, since C++17 has no
+  `std::barrier`) start the clock once every client has done its setup.
+- **Setup.** A client's setup is its session, an untimed GET and, for
+  `/observe`, the registration. It gets up to 3 tries, each on a new session,
+  with a `SETUP` line on stderr for each failed try (dgtlrift/cddlc#526). So
+  does the one POST of the large pack before `/block`.
+- `/non` sends its requests as `COAP_MESSAGE_NON`.
+- `/observe` registers on the client's own session (`Client::observe_start`).
+  Each notification comes back through the response handler, by its token,
+  while that client's requests go on, and each must decode as a pack.
+- Over TCP and TLS, `/observe`'s latency jumps to about 40 ms at p90, as in
+  the C app: the delayed ACK meeting Nagle's algorithm, since libcoap 4.3.5b
+  doesn't set `TCP_NODELAY`.

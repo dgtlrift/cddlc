@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -178,6 +179,16 @@ class Client {
     std::vector<Reply> observe(const std::string &path, std::size_t count, unsigned wait_ms,
                                const std::function<void()> &between);
 
+    // For the load test:
+    // requests go non-confirmable (the non phase);
+    void set_non(bool non) { non_ = non; }
+    // the session's I/O runs for ms, and notifications come in meanwhile;
+    void poll(unsigned ms);
+    // path is observed until observe_stop(), and on() gets the registration's
+    // response and each notification, from within this client's calls.
+    bool observe_start(const std::string &path, std::function<void(const Reply &)> on);
+    void observe_stop();
+
   private:
     Client(coap_context_t *ctx, unsigned timeout_ms);
     static coap_response_t on_response(coap_session_t *, const coap_pdu_t *, const coap_pdu_t *, coap_mid_t);
@@ -201,7 +212,28 @@ class Client {
     // The observation: its token and the notifications so far.
     Bytes obs_token_;
     std::vector<Reply> notes_;
+    // Or, for observe_start, a callback per notification.
+    std::function<void(const Reply &)> on_note_;
+    bool non_ = false;
 };
+
+// ── Load test ────────────────────────────────────────────────────────────────
+
+struct LoadArgs {
+    std::string uri;
+    const Pki *pki = nullptr;
+    unsigned timeout_ms = 10000;
+    int clients = 8;
+    double seconds = 10, rate = 0;
+    double max_errors = 0.01; // the highest error rate a phase passes with, a fraction
+    std::set<std::string> features;
+};
+
+// The load-test features: con, non, observe, dedup, block, multicast, oscore.
+const std::vector<std::string> &load_features();
+// Every phase asked for against a.uri over t, a line each; true when every
+// phase passes.
+bool load_run(const LoadArgs &a, const Transport &t);
 
 // ── Scenario ─────────────────────────────────────────────────────────────────
 
