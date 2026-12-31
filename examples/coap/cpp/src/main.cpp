@@ -15,12 +15,13 @@ using namespace app;
 static const char USAGE[] =
     "usage:\n"
     "  coap-device server     [--host H] [--port P] [--transports LIST] [--pki DIR] [--node NAME] [--tick-ms N] [--detach]\n"
+    "                         [--mcast GROUP:PORT --mcast-if IFACE]\n"
     "  coap-device client     --uri URI [--pki DIR] [--node NAME] COMMAND\n"
     "      get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover\n"
     "  coap-device scenario   --uri URI [--pki DIR] [--node NAME]\n"
     "  coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]\n"
     "  coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R]\n"
-    "                         [--max-errors PCT] [--features LIST]\n"
+    "                         [--max-errors PCT] [--features LIST] [--mcast GROUP:PORT --mcast-if IFACE]\n"
     "  coap-device transports\n"
     "  coap-device capabilities\n"
     "\n"
@@ -40,15 +41,15 @@ static const char CAPABILITIES[] =
     "server observe yes\n"
     "server dedup no libcoap 4.3.5b runs the handler again for a duplicate CON request (RFC 7252 §4.5); fixed on develop (obgm/libcoap#1993)\n"
     "server block yes\n"
-    "server multicast no the C++ app doesn't join a multicast group yet\n"
+    "server multicast yes\n"
     "server oscore no libcoap's server has one Sender ID for all its recipients (coap_new_oscore_recipient); the contract gives each client its own server Sender ID (RFC 8613 §3.3)\n"
     "client con yes\n"
     "client non yes\n"
     "client observe yes\n"
-    "client dedup no not in the C++ load test yet\n"
+    "client dedup yes\n"
     "client block yes\n"
-    "client multicast no not in the C++ load test yet\n"
-    "client oscore no not in the C++ load test yet\n";
+    "client multicast yes\n"
+    "client oscore yes\n";
 
 namespace {
 
@@ -67,6 +68,7 @@ struct Args {
     int clients = 8;
     double seconds = 10, rate = 0, max_errors = 1;
     std::string features = "con";
+    std::string mcast, mcast_if;
     std::vector<std::string> rest;
     Pki pki;
 };
@@ -102,6 +104,8 @@ bool parse(int argc, char **argv, Args &a) {
             else if (s == "--timeout-ms") a.timeout_ms = static_cast<unsigned>(std::atoi(v));
             else if (s == "--clients") a.clients = std::max(1, std::atoi(v));
             else if (s == "--features") a.features = v;
+            else if (s == "--mcast") a.mcast = v;
+            else if (s == "--mcast-if") a.mcast_if = v;
             else if (s == "--seconds" || s == "--rate" || s == "--max-errors") {
                 char *end;
                 double d = std::strtod(v, &end);
@@ -155,10 +159,11 @@ int cmd_server(const Args &a) {
         if (const char *why = skip_reason(*t, a.pki)) std::printf("SKIP %s: %s\n", t->id, why);
         else serve.push_back(t);
     }
+    if (!a.mcast.empty() && a.mcast_if.empty()) return usage("--mcast needs --mcast-if IFACE");
     Server server; // declared before the context, so it outlives it
     Context ctx = new_context();
     std::vector<std::string> uris;
-    if (!ctx || !server.start(ctx.get(), a.host, a.port, serve, a.pki, uris, a.tick_ms)) return 1;
+    if (!ctx || !server.start(ctx.get(), a.host, a.port, serve, a.pki, uris, a.tick_ms, a.mcast, a.mcast_if)) return 1;
     for (const std::string &u : uris) std::printf("LISTEN %s\n", u.c_str());
     std::printf("READY\n");
     std::fflush(stdout);
@@ -291,6 +296,9 @@ int cmd_load(const Args &a) {
     l.seconds = a.seconds;
     l.rate = a.rate;
     l.max_errors = a.max_errors / 100;
+    l.mcast = a.mcast;
+    l.mcast_if = a.mcast_if;
+    l.pki_dir = a.pki_dir;
     std::string list = a.features;
     std::replace(list.begin(), list.end(), ' ', ',');
     std::stringstream ss(list);

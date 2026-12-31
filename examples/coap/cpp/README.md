@@ -155,7 +155,7 @@ context for both, so one thread runs both ends.
 | con, non, observe | yes |
 | block | yes: 512-byte blocks |
 | dedup | **no:** libcoap 4.3.5b runs the handler again for a duplicate CON request; develop has fixed it (obgm/libcoap#1993) |
-| multicast | **no:** not in the C++ app yet (the C app shows how: `coap_join_mcast_group_intf`) |
+| multicast | yes: `--mcast GROUP:PORT --mcast-if IFACE` adds a UDP endpoint on the group's port and calls `coap_join_mcast_group_intf`; the resources carry `COAP_RESOURCE_FLAGS_HAS_MCAST_SUPPORT`, without which libcoap doesn't answer a multicast request |
 | oscore | **no:** libcoap's server has one Sender ID for all its recipients |
 
 `COAP_LOG_LEVEL=7 ./build/coap-device server …` shows libcoap's debug log.
@@ -163,11 +163,30 @@ context for both, so one thread runs both ends.
 ## The client's side: `load`
 
 `coap-device load --uri URI` is the contract's load test, in
-[`src/load.cpp`](src/load.cpp). It runs the mix (confirmable), `/non`,
-`/observe` and `/block`, with the same output and checks as the other apps'
-load tests. `/dedup`, `/multicast` and `/oscore` aren't in it yet: each is a
-SKIP line. The C app's [`load_phases.c`](../c/src/load_phases.c) and
-[`load.c`](../c/src/load.c) show them on libcoap.
+[`src/load.cpp`](src/load.cpp). It runs all seven phases, with the same
+output and checks as the other apps' load tests: the mix (confirmable),
+`/non`, `/observe` and `/block`, then `/dedup` and `/multicast`
+([`src/load_phases.cpp`](src/load_phases.cpp)) and `/oscore`. The last three
+run over UDP.
+
+- **`/dedup` and `/multicast`** send their own datagrams from a plain
+  socket (a small `Socket` class that closes it), since libcoap gives every
+  message of a session a new Message ID and sends one copy. A small encoder
+  and decoder there cover what they send and read. `/multicast` sets
+  `IP_MULTICAST_IF` to `--mcast-if`'s IPv4 address, from `getifaddrs`, with
+  TTL 1.
+- **`/oscore`** opens each client with `coap_new_client_session_oscore`
+  (`Client::open` with an OSCORE configuration).
+  - Client `i`'s configuration (`OscoreConf::client`) is libcoap's text
+    format: the master secret and salt, Sender ID `i`, and the server's
+    `server_id_base + i` as its Recipient ID.
+  - `start_seq_num` comes from the clock, as in the other apps; a retried
+    setup starts 5,000 further on.
+  - First, a client with a wrong key (a Sender ID of its own) must be
+    refused: a 4.xx, or no answer.
+- **Tokens are the client's own:** a random 8-byte base per client, then a
+  count, as in the C app. libcoap 4.3.5b's own tokens count from 1 in every
+  session, and Californium finds a response's OSCORE context by token.
 
 - **Threads.** The client in [`src/client.cpp`](src/client.cpp) is
   synchronous, so each load client is a `std::thread` with its own libcoap
