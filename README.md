@@ -163,7 +163,7 @@ standard module or a package the code imports (`re.cddl`, `json.cddl`, `cbor2.cd
 your own from.
 
 [`examples/coap`](examples/coap) has CoAP reference applications: a device service and client
-per language (Java, Python, Go, C, C++ and Rust so far) exchanging SenML and a configuration map over UDP, TCP, DTLS and TLS,
+per language (Java, Python, Go, C, C++, C# and Rust so far) exchanging SenML and a configuration map over UDP, TCP, DTLS and TLS,
 with mutual authentication. `examples/coap/run.sh` runs them in one process, between processes,
 and with other machines (`CDDLC_TEST_HOSTS`).
 

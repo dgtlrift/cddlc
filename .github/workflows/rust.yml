@@ -183,7 +183,7 @@ jobs:
         restore-keys: |
           deps-${{ runner.os }}-${{ matrix.lang }}-
 
-    - if: matrix.lang == 'csharp'
+    - if: matrix.lang == 'csharp' || matrix.lang == 'java'
       uses: actions/setup-dotnet@v6
       with:
         dotnet-version: '8.0.x'
@@ -243,7 +243,7 @@ jobs:
     # The CoAP reference applications (examples/coap/README.md): each one's
     # server and client in one process, then every server with every client,
     # over UDP, TCP, DTLS and TLS with mutual authentication. In the Java job,
-    # which also sets up Python and Go for it; C builds libcoap from source.
+    # which also sets up Python, Go and .NET for it; C builds libcoap from source.
     - if: matrix.lang == 'java'
       uses: actions/setup-python@v7
       with:
@@ -255,7 +255,7 @@ jobs:
         cache: false
     - name: CoAP reference applications
       if: matrix.lang == 'java'
-      run: examples/coap/run.sh -s loopback,local java python go c cpp rust
+      run: examples/coap/run.sh -s loopback,local java python go c cpp csharp rust
     - name: CoAP load test
       # Each app's load test against every app's server, 2 s per transport:
       # that it holds up and every response decodes, not how fast (shared
@@ -265,7 +265,7 @@ jobs:
       # printed no result.
       if: matrix.lang == 'java'
       run: |
-        examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 -o "$RUNNER_TEMP/load-run" java python go c cpp rust \
+        examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 -o "$RUNNER_TEMP/load-run" java python go c cpp csharp rust \
           || { # The step's shell is bash -e: a grep that finds nothing
                # mustn't end it before the logs below are printed.
                grep -h 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv" || true
