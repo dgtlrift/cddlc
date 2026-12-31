@@ -126,6 +126,7 @@ can_load_go() { :; }
 can_load_python() { :; }
 can_load_rust() { :; }
 can_load_c() { :; }
+can_load_cpp() { :; }
 stage_java() { cp "$here/java/target/coap-device.jar" "$1/"; }
 remote_needs_java() { echo "command -v java >/dev/null || echo 'java (17 or later)'"; }
 remote_java() { echo "java -jar coap-device.jar"; }
@@ -178,8 +179,7 @@ remote_c() { echo "env COAP_FIXTURES=fixtures build/coap-device"; }
 
 # C++: libcoap with OpenSSL, as for C, through a small RAII layer. A host
 # builds it from the generated code sent to it (./build.sh app), and builds
-# libcoap too if it hasn't one. It has no load test yet (no can_load_cpp), but
-# serves the other apps' load tests.
+# libcoap too if it hasn't one.
 cpp_tools='for t in c++ cmake pkg-config curl; do command -v $t >/dev/null || echo $t; done; [ -e /usr/include/openssl/ssl.h ] || pkg-config --exists openssl || echo "OpenSSL headers (libssl-dev)"'
 needs_cpp() { bash -c "$cpp_tools"; }
 build_cpp() { CDDLC="$CDDLC" "$here/cpp/build.sh"; }

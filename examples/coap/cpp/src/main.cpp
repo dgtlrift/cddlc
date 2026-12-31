@@ -1,4 +1,5 @@
 // The contract's command line (examples/coap/README.md).
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,8 @@ static const char USAGE[] =
     "      get-readings | post-readings | get-config | put-config [FIXTURE] | observe [--count N] | discover\n"
     "  coap-device scenario   --uri URI [--pki DIR] [--node NAME]\n"
     "  coap-device loopback   [--transports LIST] [--pki DIR] [--node NAME]\n"
+    "  coap-device load       --uri URI [--pki DIR] [--node NAME] [--clients N] [--seconds S] [--rate R]\n"
+    "                         [--max-errors PCT] [--features LIST]\n"
     "  coap-device transports\n"
     "  coap-device capabilities\n"
     "\n"
@@ -39,13 +42,13 @@ static const char CAPABILITIES[] =
     "server block yes\n"
     "server multicast no the C++ app doesn't join a multicast group yet\n"
     "server oscore no libcoap's server has one Sender ID for all its recipients (coap_new_oscore_recipient); the contract gives each client its own server Sender ID (RFC 8613 §3.3)\n"
-    "client con no the C++ app has no load test yet\n"
-    "client non no the C++ app has no load test yet\n"
-    "client observe no the C++ app has no load test yet\n"
-    "client dedup no the C++ app has no load test yet\n"
-    "client block no the C++ app has no load test yet\n"
-    "client multicast no the C++ app has no load test yet\n"
-    "client oscore no the C++ app has no load test yet\n";
+    "client con yes\n"
+    "client non yes\n"
+    "client observe yes\n"
+    "client dedup no not in the C++ load test yet\n"
+    "client block yes\n"
+    "client multicast no not in the C++ load test yet\n"
+    "client oscore no not in the C++ load test yet\n";
 
 namespace {
 
@@ -61,6 +64,9 @@ struct Args {
     unsigned tick_ms = 0;
     unsigned timeout_ms = 10000;
     bool detach = false;
+    int clients = 8;
+    double seconds = 10, rate = 0, max_errors = 1;
+    std::string features = "con";
     std::vector<std::string> rest;
     Pki pki;
 };
@@ -94,6 +100,17 @@ bool parse(int argc, char **argv, Args &a) {
             else if (s == "--count") a.count = std::atoi(v);
             else if (s == "--tick-ms") a.tick_ms = static_cast<unsigned>(std::atoi(v));
             else if (s == "--timeout-ms") a.timeout_ms = static_cast<unsigned>(std::atoi(v));
+            else if (s == "--clients") a.clients = std::max(1, std::atoi(v));
+            else if (s == "--features") a.features = v;
+            else if (s == "--seconds" || s == "--rate" || s == "--max-errors") {
+                char *end;
+                double d = std::strtod(v, &end);
+                if (*end || !(d >= 0) || d > 1e9) {
+                    std::fprintf(stderr, "coap-device: %s: '%s' isn't a number\n", s.c_str(), v);
+                    return false;
+                }
+                (s == "--seconds" ? a.seconds : s == "--rate" ? a.rate : a.max_errors) = d;
+            }
             else {
                 std::fprintf(stderr, "coap-device: unknown option %s\n", s.c_str());
                 return false;
@@ -256,6 +273,40 @@ int cmd_loopback(const Args &a) {
     return ok ? 0 : 1;
 }
 
+// The load test against one server URI: a LOAD or SKIP line per phase; exit
+// 0 when every phase passes.
+int cmd_load(const Args &a) {
+    if (a.uri.empty()) return usage("load needs --uri");
+    const Transport *t = transport_by_scheme(a.uri);
+    if (!t) return usage("unknown URI scheme");
+    if (const char *skip = skip_reason(*t, a.pki)) {
+        std::printf("SKIP %s: %s\n", t->id, skip);
+        return 0;
+    }
+    LoadArgs l;
+    l.uri = a.uri;
+    l.pki = &a.pki;
+    l.timeout_ms = a.timeout_ms;
+    l.clients = a.clients;
+    l.seconds = a.seconds;
+    l.rate = a.rate;
+    l.max_errors = a.max_errors / 100;
+    std::string list = a.features;
+    std::replace(list.begin(), list.end(), ' ', ',');
+    std::stringstream ss(list);
+    for (std::string f; std::getline(ss, f, ',');) {
+        if (f.empty()) continue;
+        const std::vector<std::string> &all = load_features();
+        if (std::find(all.begin(), all.end(), f) == all.end()) {
+            std::fprintf(stderr, "coap-device: unknown feature '%s' (con, non, observe, dedup, block, multicast, oscore)\n",
+                         f.c_str());
+            return 2;
+        }
+        l.features.insert(f);
+    }
+    return load_run(l, *t) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -282,9 +333,6 @@ int main(int argc, char **argv) {
     if (a.command == "client") return cmd_client(a);
     if (a.command == "scenario") return cmd_scenario(a);
     if (a.command == "loopback") return cmd_loopback(a);
-    if (a.command == "load") {
-        std::fprintf(stderr, "coap-device: the C++ app has no load test yet\n");
-        return 2;
-    }
+    if (a.command == "load") return cmd_load(a);
     return usage("unknown command");
 }

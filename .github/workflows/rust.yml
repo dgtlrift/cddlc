@@ -266,7 +266,9 @@ jobs:
       if: matrix.lang == 'java'
       run: |
         examples/coap/run.sh --no-build -s load --load-seconds 2 --max-errors 1 -o "$RUNNER_TEMP/load-run" java python go c cpp rust \
-          || { grep -h 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv"
+          || { # The step's shell is bash -e: a grep that finds nothing
+               # mustn't end it before the logs below are printed.
+               grep -h 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv" || true
                # load.tsv: scenario, server, client, phase (transport/feature).
                grep 'result=FAIL' "$RUNNER_TEMP/load-run/load.tsv" | awk -F'\t' '{ split($4, p, "[/ ]"); print $2, $3, p[1] }' | sort -u |
                  while read -r sv cl t; do

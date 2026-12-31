@@ -29,8 +29,10 @@ else()
 endif()
 
 add_executable(coap-device
-    src/main.cpp src/server.cpp src/client.cpp src/scenario.cpp src/transport.cpp src/model.cpp)
-target_link_libraries(coap-device PRIVATE coap-device_cbor_cpp ${COAP_LIB} OpenSSL::Crypto)
+    src/main.cpp src/server.cpp src/client.cpp src/scenario.cpp src/transport.cpp src/model.cpp src/load.cpp)
+# The load test runs a thread per client.
+find_package(Threads REQUIRED)
+target_link_libraries(coap-device PRIVATE coap-device_cbor_cpp ${COAP_LIB} OpenSSL::Crypto Threads::Threads)
 target_compile_options(coap-device PRIVATE -Wall -Wextra)
 target_compile_definitions(coap-device PRIVATE
     COAP_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../schema/fixtures")
