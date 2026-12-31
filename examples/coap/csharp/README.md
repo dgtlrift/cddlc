@@ -142,6 +142,20 @@ each new notification from the request's `Respond` event.
   endpoint refuses the result ("Schema is incorrect for the end point"). The
   client sends the deregistration itself: a GET with Observe 1 and the same
   token (RFC 7641 §3.6).
+- **Block-wise POSTs over DTLS.** No POST larger than a block got past its
+  first block over DTLS, for two reasons:
+  - The DTLS channel doesn't report the local address a datagram came to,
+    so a request's `Destination` is null. The block-wise layer's Block1
+    check (`Request.IsMulticast`) throws on it, the executor drops the
+    exception, and the request is never answered.
+  - Its 2.31 Continue is made by `Response.CreateResponse`, which doesn't
+    copy the request's session, and the DTLS channel silently drops a
+    response that isn't on the session its request came in on.
+
+  `DeviceServer.KeepSessions` hooks the endpoint's `ReceivingRequest` and
+  `SendingResponse` events: it fills in the destination, keeps each peer's
+  session, and puts it into any response that has none. Over UDP neither
+  matters.
 - **Threads.** The library's threads keep a process running, so the app
   ends with `Environment.Exit`.
 

@@ -263,6 +263,11 @@ Running different stacks against each other shows where they differ:
   ("Cannot open the same address twice"), so the C# server binds by port.
   And `ProactiveCancel` sends an observation's deregistration without the
   URI's scheme, which the DTLS endpoint refuses; the C# client sends its own.
+- **Com.AugustCellars.CoAP, block-wise over DTLS.** The load test's `block`
+  phase found that a DTLS server answered no POST larger than a block. Its
+  DTLS channel gives a request no destination, which the block-wise layer's
+  Block1 path throws on, and its 2.31 Continue carries no session, which
+  the DTLS channel drops. The C# server sets both from the endpoint's events.
 - **Map member order.** The generated encoders write members in schema order,
   in every language, so the fixtures are in that order, and a value comes back
   byte for byte from any server.
@@ -436,10 +441,10 @@ which side lacks it and why.
     RFC 8613 §8.2 says the server "MUST stop processing" it and only "MAY"
     answer 4.00.
 
-| | Java (Californium) | Python (aiocoap) | Go (go-coap) | C (libcoap) | C++ (libcoap) | Rust |
-|---|---|---|---|---|---|---|
-| **Load test (client)** | all seven | all seven | all seven | all seven | all seven | all seven |
-| **Server** | all seven | all seven | all seven | con, non, observe, block, multicast | con, non, observe, block, multicast | all seven |
+| | Java (Californium) | Python (aiocoap) | Go (go-coap) | C (libcoap) | C++ (libcoap) | C# (Com.AugustCellars.CoAP) | Rust |
+|---|---|---|---|---|---|---|---|
+| **Load test (client)** | all seven | all seven | all seven | all seven | all seven | none yet | all seven |
+| **Server** | all seven | all seven | all seven | con, non, observe, block, multicast | con, non, observe, block, multicast | con, non, observe, dedup, block | all seven |
 
 The gaps, as each app's `capabilities` says:
 - **`dedup` and `oscore` on a libcoap server** (C, C++) come from libcoap:
@@ -447,3 +452,5 @@ The gaps, as each app's `capabilities` says:
     request, which develop has fixed (obgm/libcoap#1993).
   - `oscore`: libcoap's server has one Sender ID for all its recipients,
     where the contract gives each client its own.
+- **The C# app** (dgtlrift/cddlc#199) has no load-test client yet, and its
+  server doesn't yet join a multicast group or hold OSCORE contexts.

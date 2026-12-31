@@ -2,6 +2,7 @@
 // /config (GET, PUT) and /stats (GET), over UDP and DTLS. The library serves
 // /.well-known/core from the resources' attributes, and handles Observe:
 // Changed() sends each observer a notification, made by the GET handler.
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using Com.AugustCellars.CoAP;
@@ -167,6 +168,7 @@ public sealed class DeviceServer : IDisposable
             {
                 var dtls = new DTLSEndPoint(pki.ServerKeys(), new KeySet(), port, Config.Make());
                 dtls.TlsEventHandler += pki.Verifier(null);
+                KeepSessions(dtls);
                 ep = dtls;
             }
             else
@@ -186,6 +188,33 @@ public sealed class DeviceServer : IDisposable
             return null;
         }
         return s;
+    }
+
+    // Two things a DTLS endpoint needs for a block-wise POST. The DTLS
+    // channel sends a response only on the session its request came in on, and drops it silently when the response has none. The
+    // library's block-wise layer makes its 2.31 Continue (Block1) with
+    // Response.CreateResponse, which leaves the session out, so no block-wise
+    // POST over DTLS got past its first block. Each peer's session, kept from
+    // its requests, goes into any response that has none.
+    static void KeepSessions(CoAPEndPoint ep)
+    {
+        var sessions = new ConcurrentDictionary<EndPoint, ISession>();
+        ep.ReceivingRequest += (_, e) =>
+        {
+            var r = e.Message;
+            // The DTLS channel doesn't say which local address a datagram
+            // came to, so a request's Destination is null, and the block-wise
+            // layer's Block1 check (Request.IsMulticast) throws on it. The
+            // executor drops the exception, and the request goes unanswered.
+            r.Destination ??= ep.LocalEndPoint;
+            if (r.Source != null && r.Session != null) sessions[r.Source] = r.Session;
+        };
+        ep.SendingResponse += (_, e) =>
+        {
+            var r = e.Message;
+            if (r.Session == null && r.Destination != null && sessions.TryGetValue(r.Destination, out var session))
+                r.Session = session;
+        };
     }
 
     // A UDP port the system says is free. (A small race; fine for tests.)
