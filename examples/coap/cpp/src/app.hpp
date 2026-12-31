@@ -124,10 +124,12 @@ struct Pki {
 class Server {
   public:
     // Serves the contract's resources on ctx over each transport; one URI per
-    // transport in `uris`. tick_ms > 0 turns on the simulated sensor. ctx has
+    // transport in `uris`. tick_ms > 0 turns on the simulated sensor; mcast
+    // (GROUP:PORT, with mcast_if) also serves that multicast group. ctx has
     // to be freed before this Server goes: its resources point here.
     bool start(coap_context_t *ctx, const std::string &host, int base_port, const std::vector<const Transport *> &ts,
-               const Pki &pki, std::vector<std::string> &uris, unsigned tick_ms);
+               const Pki &pki, std::vector<std::string> &uris, unsigned tick_ms, const std::string &mcast = {},
+               const std::string &mcast_if = {});
     // Runs the simulated sensor when it's due; call from the event loop.
     void poll();
 
@@ -165,9 +167,12 @@ struct Reply {
 
 class Client {
   public:
-    // A session to uri's server on ctx, or nullptr with `why`.
+    // A session to uri's server on ctx, or nullptr with `why`. With oscore
+    // (UDP only), every request is OSCORE-protected; oscore is consumed, as
+    // by coap_new_client_session_oscore, whatever happens.
     static std::unique_ptr<Client> open(coap_context_t *ctx, const std::string &uri, const Pki &pki,
-                                        unsigned timeout_ms, std::string &why);
+                                        unsigned timeout_ms, std::string &why,
+                                        coap_oscore_conf_t *oscore = nullptr);
 
     Reply get(const std::string &path, int accept);
     Reply put(const std::string &path, const Bytes &body, int format);
@@ -227,6 +232,28 @@ struct LoadArgs {
     double seconds = 10, rate = 0;
     double max_errors = 0.01; // the highest error rate a phase passes with, a fraction
     std::set<std::string> features;
+    std::string mcast, mcast_if; // multicast: GROUP:PORT and the interface, or empty
+    const char *pki_dir = nullptr; // oscore: DIR/oscore.conf
+};
+
+// The phases beyond the mix (load_phases.cpp). Each prints its LOAD line;
+// true when it passes.
+bool dedup_phase(const LoadArgs &a, const std::string &label, const Bytes &readings);
+bool multicast_phase(const LoadArgs &a, const std::string &label);
+
+// DIR/oscore.conf (pki/make-pki.sh DIR oscore): the master secret and salt
+// (hex), server_id_base and the client count.
+struct OscoreConf {
+    std::string secret, salt;
+    int base = 0x80, clients = 64;
+
+    static std::optional<OscoreConf> read(const char *dir);
+    // Client id's configuration (1 to clients): Sender ID id, and the
+    // server's Sender ID toward it as its Recipient ID; sequence numbers from
+    // the clock, `skip` further on (a retry's context, so its first request
+    // isn't a replay of the last one's). wrong_key flips a bit of the master
+    // secret.
+    coap_oscore_conf_t *client(int id, bool wrong_key, uint64_t skip = 0) const;
 };
 
 // The load-test features: con, non, observe, dedup, block, multicast, oscore.

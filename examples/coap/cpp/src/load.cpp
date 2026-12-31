@@ -9,10 +9,12 @@
 //            POSTs making the notifications;
 //   block    a ~4 KB pack up (Block1) and down (Block2).
 //
+//   dedup, multicast: in load_phases.cpp;
+//   oscore   the mix, OSCORE-protected (RFC 8613), after a client with a
+//            wrong key is refused.
+//
 // A phase runs when its feature is asked for (--features): run.sh asks for
-// those both this client and the server under test have. dedup, multicast
-// and oscore aren't in the C++ load test yet (the C app's load_phases.c shows
-// them on libcoap).
+// those both this client and the server under test have.
 //
 // The client is synchronous (client.cpp), so each load client is a thread
 // with its own libcoap context and session.
@@ -97,6 +99,7 @@ struct Phase {
     const Bodies &b;
     const std::vector<Op> &ops;
     bool non, observe;
+    const OscoreConf *osc = nullptr; // the oscore phase: client i has Sender ID i+1
 };
 
 Reply send(Client &c, Op o, const Bodies &b) {
@@ -174,9 +177,12 @@ void run_loop(const Phase &p, Client &c, int i, double from, double until, Tally
 
 // Client i's setup: a session, an untimed GET (confirmable whatever the
 // phase, so a lost datagram is sent again) and, observing, the registration.
-// Nothing, with `why`, if it fails.
-std::unique_ptr<Client> setup(const Phase &p, coap_context_t *ctx, Tally &t, std::string &why) {
-    std::unique_ptr<Client> c = Client::open(ctx, p.a.uri, *p.a.pki, p.a.timeout_ms, why);
+// Nothing, with `why`, if it fails. A retry's OSCORE context starts 5,000
+// sequence numbers on, past what the last one used, so its first request
+// isn't taken for a replay.
+std::unique_ptr<Client> setup(const Phase &p, coap_context_t *ctx, int i, int attempt, Tally &t, std::string &why) {
+    coap_oscore_conf_t *osc = p.osc ? p.osc->client(i + 1, false, 5000u * static_cast<unsigned>(attempt - 1)) : nullptr;
+    std::unique_ptr<Client> c = Client::open(ctx, p.a.uri, *p.a.pki, p.a.timeout_ms, why, osc);
     if (!c) return nullptr;
     Reply r = c->get("/config", CBOR);
     if (r.code != "2.05") {
@@ -198,8 +204,8 @@ double pct(const std::vector<double> &sorted, double p) {
 }
 
 // One phase: the clients, each sending ops in turn. Prints its line; true
-// when it passes.
-bool mix(const Phase &p, const std::string &label) {
+// when it passes. note, when it's set, goes on the line and fails the phase.
+bool mix(const Phase &p, const std::string &label, const std::string &note = {}) {
     int n = p.a.clients;
     std::vector<Tally> tallies(static_cast<std::size_t>(n));
     std::vector<std::string> setup_errors(static_cast<std::size_t>(n));
@@ -217,7 +223,7 @@ bool mix(const Phase &p, const std::string &label) {
                 c.reset();
                 ctx = new_context();
                 why.clear();
-                if (ctx) c = setup(p, ctx.get(), t, why);
+                if (ctx) c = setup(p, ctx.get(), i, attempt, t, why);
                 else why = "can't make a libcoap context";
                 if (!c) {
                     std::fprintf(stderr, "SETUP %s client %d, try %d of %d: %s\n", label.c_str(), i, attempt,
@@ -275,9 +281,37 @@ bool mix(const Phase &p, const std::string &label) {
         std::replace(first_error.begin(), first_error.end(), '"', '\'');
         std::printf(" first_error=\"%s\"", first_error.c_str());
     }
+    if (!note.empty()) {
+        std::printf(" %s", note.c_str());
+        pass = false;
+    }
     std::printf(" result=%s\n", pass ? "PASS" : "FAIL");
     std::fflush(stdout);
     return pass;
+}
+
+// First, a client whose key is wrong must be refused: a 4.xx, or no answer
+// (RFC 8613 §8.2: a server that can't decrypt a request "MUST stop
+// processing" it and only "MAY" answer). Then the mix, every request and
+// response protected, client i with Sender ID i+1.
+bool oscore_phase(const LoadArgs &a, const Bodies &b, const std::string &label, const OscoreConf &osc) {
+    // A Sender ID of its own: a mix client's context, made in the same
+    // second, would start at the same sequence number, and the server could
+    // take it for a replay.
+    int bad_id = a.clients < osc.clients ? a.clients + 1 : a.clients;
+    std::string why, note;
+    Context ctx = new_context();
+    std::unique_ptr<Client> c = ctx ? Client::open(ctx.get(), a.uri, *a.pki, 3000, why, osc.client(bad_id, true))
+                                    : nullptr;
+    if (c) {
+        Reply r = c->get("/config", CBOR);
+        if (!(r.code[0] == '4' || r.code == "timeout" || r.code == "error")) {
+            note = "oscore_error=\"a request with a wrong OSCORE key got " + r.code + ", not 4.xx or no answer\"";
+        }
+    }
+    c.reset();
+    Phase p{a, b, MIX, false, false, &osc};
+    return mix(p, label, note);
 }
 
 void skip(const std::string &label, const char *why) {
@@ -338,10 +372,30 @@ bool load_run(const LoadArgs &a, const Transport &t) {
             ok = false;
         }
     }
-    const char *not_yet = "not in the C++ load test yet";
-    if (has("dedup")) skip(id + "/dedup", not_yet);
-    if (has("multicast")) skip(id + "/multicast", not_yet);
-    if (has("oscore")) skip(id + "/oscore", not_yet);
+    bool udp = id == "udp";
+    if (has("dedup")) {
+        if (udp) ok = dedup_phase(a, id + "/dedup", b.readings) && ok;
+        else skip(id + "/dedup", "the load test sends duplicates over UDP only");
+    }
+    if (has("multicast")) {
+        if (!udp) skip(id + "/multicast", "multicast is UDP only");
+        else if (a.mcast.empty()) skip(id + "/multicast", "no multicast group (--mcast GROUP:PORT --mcast-if IFACE)");
+        else ok = multicast_phase(a, id + "/multicast") && ok;
+    }
+    if (has("oscore")) {
+        std::string label = id + "/oscore";
+        std::optional<OscoreConf> osc = OscoreConf::read(a.pki_dir);
+        if (!udp) {
+            skip(label, "the load test uses OSCORE over UDP only");
+        } else if (!osc) {
+            skip(label, "no oscore.conf in --pki DIR (pki/make-pki.sh DIR oscore)");
+        } else if (a.clients > osc->clients) {
+            std::string why = "more clients than oscore.conf's " + std::to_string(osc->clients);
+            skip(label, why.c_str());
+        } else {
+            ok = oscore_phase(a, b, label, *osc) && ok;
+        }
+    }
     return ok;
 }
 

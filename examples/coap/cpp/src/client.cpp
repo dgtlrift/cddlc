@@ -79,7 +79,9 @@ Client::Client(coap_context_t *ctx, unsigned timeout_ms) : ctx_(ctx), timeout_ms
 }
 
 std::unique_ptr<Client> Client::open(coap_context_t *ctx, const std::string &uri, const Pki &pki,
-                                     unsigned timeout_ms, std::string &why) {
+                                     unsigned timeout_ms, std::string &why, coap_oscore_conf_t *oscore) {
+    // oscore is ours to free until libcoap takes it.
+    std::unique_ptr<coap_oscore_conf_t, int (*)(coap_oscore_conf_t *)> osc(oscore, coap_delete_oscore_conf);
     const Transport *t = transport_by_scheme(uri);
     if (!t) {
         why = "unknown URI scheme in " + uri;
@@ -114,7 +116,13 @@ std::unique_ptr<Client> Client::open(coap_context_t *ctx, const std::string &uri
 
     coap_register_response_handler(ctx, on_response);
     coap_register_nack_handler(ctx, on_nack);
-    if (t->secure) {
+    if (osc && t->proto != COAP_PROTO_UDP) {
+        why = std::string("OSCORE over ") + t->id + ": the load test uses it over UDP only";
+        return nullptr;
+    }
+    if (osc) {
+        c->session_.reset(coap_new_client_session_oscore(ctx, nullptr, &dst, t->proto, osc.release()));
+    } else if (t->secure) {
         coap_dtls_pki_t setup = pki.client(c->host_);
         c->session_.reset(coap_new_client_session_pki(ctx, nullptr, &dst, t->proto, &setup));
     } else {

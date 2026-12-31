@@ -203,10 +203,10 @@ static uint16_t free_port(const std::string &host, bool stream) {
 
 // A resource with its handlers, its link-format attributes (ct, title), and
 // this server as its user data.
-static coap_resource_t *add_resource(coap_context_t *ctx, Server *s, const char *path, const char *ct,
+static coap_resource_t *add_resource(coap_context_t *ctx, Server *s, int flags, const char *path, const char *ct,
                                      const char *title,
                                      std::initializer_list<std::pair<coap_request_t, coap_method_handler_t>> handlers) {
-    coap_resource_t *r = coap_resource_init(coap_make_str_const(path), 0);
+    coap_resource_t *r = coap_resource_init(coap_make_str_const(path), flags);
     coap_resource_set_userdata(r, s);
     for (auto [method, handler] : handlers) coap_register_request_handler(r, method, handler);
     coap_add_attr(r, coap_make_str_const("ct"), coap_make_str_const(ct), 0);
@@ -216,7 +216,8 @@ static coap_resource_t *add_resource(coap_context_t *ctx, Server *s, const char 
 }
 
 bool Server::start(coap_context_t *ctx, const std::string &host, int base_port, const std::vector<const Transport *> &ts,
-                   const Pki &pki, std::vector<std::string> &uris, unsigned tick_ms) {
+                   const Pki &pki, std::vector<std::string> &uris, unsigned tick_ms, const std::string &mcast,
+                   const std::string &mcast_if) {
     pack_ = initial_pack();
     std::optional<Bytes> config = fixture("config-default");
     if (!config) return false;
@@ -224,12 +225,15 @@ bool Server::start(coap_context_t *ctx, const std::string &host, int base_port, 
     tick_ms_ = tick_ms;
     next_tick_ms_ = now_ms() + tick_ms;
 
-    readings_ = add_resource(ctx, this, "3303/0", "112", "\"Temperature\"",
+    // COAP_RESOURCE_FLAGS_HAS_MCAST_SUPPORT: libcoap answers a request sent
+    // to a multicast group only for resources that say they take one.
+    int flags = mcast.empty() ? 0 : COAP_RESOURCE_FLAGS_HAS_MCAST_SUPPORT;
+    readings_ = add_resource(ctx, this, flags, "3303/0", "112", "\"Temperature\"",
                              {{COAP_REQUEST_GET, get_readings}, {COAP_REQUEST_POST, post_readings}});
     coap_resource_set_get_observable(readings_, 1);
-    add_resource(ctx, this, "config", "60", "\"Device configuration\"",
+    add_resource(ctx, this, flags, "config", "60", "\"Device configuration\"",
                  {{COAP_REQUEST_GET, get_config}, {COAP_REQUEST_PUT, put_config}});
-    add_resource(ctx, this, "stats", "60", "\"Requests processed\"", {{COAP_REQUEST_GET, get_stats}});
+    add_resource(ctx, this, flags, "stats", "60", "\"Requests processed\"", {{COAP_REQUEST_GET, get_stats}});
 
     if (pki.loaded) {
         coap_dtls_pki_t setup = pki.server();
@@ -249,6 +253,22 @@ bool Server::start(coap_context_t *ctx, const std::string &host, int base_port, 
         }
         bool v6 = host.find(':') != std::string::npos;
         uris.push_back(std::string(t->scheme) + "://" + (v6 ? "[" + host + "]" : host) + ":" + std::to_string(port));
+    }
+    if (!mcast.empty()) {
+        // The group (GROUP:PORT, --mcast): an endpoint on every address and
+        // the group's port, joined to the group on --mcast-if. Answers go out
+        // from the server's address (RFC 7252 §8.2).
+        std::size_t colon = mcast.rfind(':');
+        coap_address_t any;
+        if (colon == std::string::npos ||
+            !resolve("0.0.0.0", static_cast<uint16_t>(std::atoi(mcast.c_str() + colon + 1)), SOCK_DGRAM, any) ||
+            !coap_new_endpoint(ctx, &any, COAP_PROTO_UDP) ||
+            coap_join_mcast_group_intf(ctx, mcast.substr(0, colon).c_str(),
+                                       mcast_if.empty() ? nullptr : mcast_if.c_str()) != 0) {
+            std::fprintf(stderr, "coap-device: can't serve multicast group %s on %s\n", mcast.c_str(),
+                         mcast_if.empty() ? "?" : mcast_if.c_str());
+            return false;
+        }
     }
     return true;
 }
