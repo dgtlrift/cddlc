@@ -41,7 +41,7 @@
 #                 CDDLC_COAP_MCAST_IF); without one, that phase is SKIP.
 #                 Multicast reaches every host on the link: 50 requests a
 #                 second, to an administratively scoped group (239.255.56.83).
-#   LANG...       the apps to run (default: every app this script knows: java python go c cpp rust)
+#   LANG...       the apps to run (default: every app this script knows: java python go c cpp csharp rust)
 #
 # Environment:
 #   CDDLC                  the cddlc the builds run (default: target/debug/cddlc,
@@ -68,7 +68,7 @@ set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-all_langs=(java python go c cpp rust)
+all_langs=(java python go c cpp csharp rust)
 
 scenarios="loopback,local,remote"
 transports="udp,tcp,sctp,dtls,tls,dtls-sctp,dtls-group-sctp"
@@ -193,6 +193,21 @@ stage_cpp() {
 remote_needs_cpp() { echo "$cpp_tools"; }
 remote_setup_cpp() { echo "./build.sh app"; }
 remote_cpp() { echo "env COAP_FIXTURES=fixtures build/coap-device"; }
+
+# C#: Com.AugustCellars.CoAP on .NET 8. A host builds it from the generated
+# project sent to it (./build.sh app); NuGet fetches the library there.
+needs_csharp() { command -v dotnet >/dev/null || echo "dotnet (the .NET 8 SDK)"; }
+build_csharp() { CDDLC="$CDDLC" "$here/csharp/build.sh"; }
+app_csharp() { APP=("$here/csharp/coap-device"); }
+stage_csharp() {
+    tar -C "$here/csharp" --exclude=./build/app --exclude=./build/obj --exclude=./obj --exclude=./bin \
+        --exclude='./build/generated/*/src/obj' --exclude='./build/generated/*/src/bin' -cf - . | tar -C "$1" -xf -
+    mkdir -p "$1/fixtures"
+    cp "$here"/schema/fixtures/*.cbor "$1/fixtures/"
+}
+remote_needs_csharp() { echo "command -v dotnet >/dev/null || echo 'dotnet (the .NET 8 SDK)'"; }
+remote_setup_csharp() { echo "./build.sh app"; }
+remote_csharp() { echo "env COAP_FIXTURES=fixtures ./coap-device"; }
 
 # Rust: coap-rs and webrtc-dtls; cddlc generates the types in build.rs. A host
 # gets the binary built here when it's the same platform (building there

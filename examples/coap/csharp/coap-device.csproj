@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The C# CoAP reference application (./build.sh builds it). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>coap-device</AssemblyName>
+    <RootNamespace>CoapApp</RootNamespace>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Only src/: build/generated has its own project, referenced below. -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- Com.AugustCellars.CoAP targets netstandard2.0 and pulls in an older
+         BouncyCastle; NU1701/NU1608 are its package warnings, not this app's. -->
+    <NoWarn>$(NoWarn);NU1701;NU1608;NU1902;NU1903</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="build/generated/coap-device-cbor/src/coap-device-cbor.csproj" />
+    <PackageReference Include="Com.AugustCellars.CoAP" Version="1.10.0" />
+  </ItemGroup>
+</Project>

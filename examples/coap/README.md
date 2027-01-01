@@ -13,6 +13,7 @@ languages, transports and machines.
 | Go | [`go/`](go/) | [go-coap](https://github.com/plgd-dev/go-coap) 3.9 and [pion/dtls](https://github.com/pion/dtls) 3.1 (`github.com/plgd-dev/go-coap/v3`) | udp, tcp, dtls, tls |
 | C | [`c/`](c/) | [libcoap](https://libcoap.net/) 4.3.5b with OpenSSL (built by `build.sh`; apt `libcoap3-dev`) | udp, tcp, dtls, tls |
 | C++ | [`cpp/`](cpp/) | [libcoap](https://libcoap.net/) 4.3.5b with OpenSSL, through a small RAII layer (as for C) | udp, tcp, dtls, tls |
+| C# | [`csharp/`](csharp/) | [Com.AugustCellars.CoAP](https://www.nuget.org/packages/Com.AugustCellars.CoAP) 1.10 on .NET 8, DTLS from BouncyCastle | udp, dtls |
 | Rust | [`rust/`](rust/) | [coap-rs](https://github.com/Covertness/coap-rs) 0.29 client, a coap-lite server, webrtc-dtls 0.8 | udp, dtls |
 
 The other languages follow (dgtlrift/cddlc#196 to #207); #195 records each
@@ -21,16 +22,17 @@ one's library choice.
 Every pair of these apps passes the scenario over every transport both
 support, on one machine and across two:
 
-| Server ↓ / client → | Java | Python | Go | C | C++ | Rust |
-|---|---|---|---|---|---|---|
-| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
-| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp |
-| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
-| **C** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
-| **C++** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls |
-| **Rust** | udp, dtls | udp | udp, dtls | udp, dtls | udp, dtls | udp, dtls |
+| Server ↓ / client → | Java | Python | Go | C | C++ | C# | Rust |
+|---|---|---|---|---|---|---|---|
+| **Java** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls | udp, dtls |
+| **Python** | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp, tcp, tls | udp | udp |
+| **Go** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls | udp, dtls |
+| **C** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls | udp, dtls |
+| **C++** | udp, tcp, dtls, tls | udp, tcp, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, tcp, dtls, tls | udp, dtls | udp, dtls |
+| **C#** | udp, dtls | udp | udp, dtls | udp, dtls | udp, dtls | udp, dtls | udp, dtls |
+| **Rust** | udp, dtls | udp | udp, dtls | udp, dtls | udp, dtls | udp, dtls | udp, dtls |
 
-The C++ app's pairs have run on one machine so far, not yet across two.
+The C++ and C# apps' pairs have run on one machine so far, not yet across two.
 
 ## Running them
 
@@ -252,6 +254,20 @@ Running different stacks against each other shows where they differ:
   handler twice in 4.3.5b (`2.01`, then `2.04`, for one PUT), against RFC 7252
   §4.5's "process ... only once". It's fixed on develop (obgm/libcoap#1993,
   where in 4.3.5b only a response cache helped).
+- **Com.AugustCellars.CoAP checks no certificate.** Its DTLS raises a
+  `TlsEvent` for the peer's certificate and goes on only if the app accepts
+  it, so the C# app checks the chain and the subjectAltName itself. Its
+  server also signs only with a key whose COSE algorithm is set (ES256).
+- **Com.AugustCellars.CoAP 1.10, two endpoint bugs.** The UDP channel takes
+  a second endpoint on the same address, on another port, for the first
+  ("Cannot open the same address twice"), so the C# server binds by port.
+  And `ProactiveCancel` sends an observation's deregistration without the
+  URI's scheme, which the DTLS endpoint refuses; the C# client sends its own.
+- **Com.AugustCellars.CoAP, block-wise over DTLS.** The load test's `block`
+  phase found that a DTLS server answered no POST larger than a block. Its
+  DTLS channel gives a request no destination, which the block-wise layer's
+  Block1 path throws on, and its 2.31 Continue carries no session, which
+  the DTLS channel drops. The C# server sets both from the endpoint's events.
 - **Map member order.** The generated encoders write members in schema order,
   in every language, so the fixtures are in that order, and a value comes back
   byte for byte from any server.
@@ -425,10 +441,10 @@ which side lacks it and why.
     RFC 8613 §8.2 says the server "MUST stop processing" it and only "MAY"
     answer 4.00.
 
-| | Java (Californium) | Python (aiocoap) | Go (go-coap) | C (libcoap) | C++ (libcoap) | Rust |
-|---|---|---|---|---|---|---|
-| **Load test (client)** | all seven | all seven | all seven | all seven | all seven | all seven |
-| **Server** | all seven | all seven | all seven | con, non, observe, block, multicast | con, non, observe, block, multicast | all seven |
+| | Java (Californium) | Python (aiocoap) | Go (go-coap) | C (libcoap) | C++ (libcoap) | C# (Com.AugustCellars.CoAP) | Rust |
+|---|---|---|---|---|---|---|---|
+| **Load test (client)** | all seven | all seven | all seven | all seven | all seven | none yet | all seven |
+| **Server** | all seven | all seven | all seven | con, non, observe, block, multicast | con, non, observe, block, multicast | con, non, observe, dedup, block | all seven |
 
 The gaps, as each app's `capabilities` says:
 - **`dedup` and `oscore` on a libcoap server** (C, C++) come from libcoap:
@@ -436,3 +452,5 @@ The gaps, as each app's `capabilities` says:
     request, which develop has fixed (obgm/libcoap#1993).
   - `oscore`: libcoap's server has one Sender ID for all its recipients,
     where the contract gives each client its own.
+- **The C# app** (dgtlrift/cddlc#199) has no load-test client yet, and its
+  server doesn't yet join a multicast group or hold OSCORE contexts.
