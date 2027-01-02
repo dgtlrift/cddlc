@@ -839,11 +839,25 @@ pub fn build_swift(work_dir: &Path, files: &[GeneratedFile], schema_name: &str) 
         .unwrap_or_else(|| work_dir.to_path_buf());
 
     let t0 = std::time::Instant::now();
-    let build = run_cmd(
-        Command::new("swift")
-            .args(["build", "--build-tests", "-Xswiftc", "-warnings-as-errors"])
-            .current_dir(&pkg_dir),
-    );
+    // `swift build` itself sometimes crashes (see
+    // [`toolchain::toolchain_crashed`]): run it again, up to twice.
+    let mut attempt = 0;
+    let build = loop {
+        let build = run_cmd(
+            Command::new("swift")
+                .args(["build", "--build-tests", "-Xswiftc", "-warnings-as-errors"])
+                .current_dir(&pkg_dir),
+        );
+        let crashed = toolchain::toolchain_crashed(
+            build.status.code(),
+            &String::from_utf8_lossy(&build.stderr),
+        );
+        if !crashed || attempt == 2 {
+            break build;
+        }
+        attempt += 1;
+        eprint!("swift build crashed (signal); running it again ... ");
+    };
     if !build.status.success() {
         let (stdout, stderr) = format_output(&build);
         return BuildOutcome::Failed {
