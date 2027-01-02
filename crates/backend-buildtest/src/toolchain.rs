@@ -718,6 +718,17 @@ pub fn check(lang: Lang) -> Result<(), String> {
     })
 }
 
+// ── Toolchain crashes ─────────────────────────────────────────────────────────
+
+/// A build tool that crashed rather than failed: killed by a signal
+/// (`code` is `None`) and printing the Swift runtime's crash report. Swift
+/// 6.4's `swift build` on Ubuntu 26.04 sometimes dies in libdispatch's event
+/// loop (`_dispatch_event_loop_drain`) before it compiles anything, whatever
+/// the package. A compile error exits with a code, so it never matches.
+pub fn toolchain_crashed(code: Option<i32>, stderr: &str) -> bool {
+    code.is_none() && (stderr.contains("*** Program crashed") || stderr.contains("*** Signal "))
+}
+
 // ── Package registries ────────────────────────────────────────────────────────
 
 /// Output that shows a build failed because a package registry or download

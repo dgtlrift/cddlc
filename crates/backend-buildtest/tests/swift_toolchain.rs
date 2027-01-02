@@ -45,3 +45,19 @@ fn every_host_has_an_install() {
         );
     }
 }
+
+#[test]
+fn a_crashed_swift_build_is_told_from_a_failed_one() {
+    use backend_buildtest::toolchain::toolchain_crashed;
+    let report = "*** Signal 11: Backtracing from 0x7f1bf176e960... done ***\n\n\
+                  *** Program crashed: Bad pointer dereference at 0x0000000000000006 ***";
+    assert!(toolchain_crashed(None, report));
+    // A compile error has an exit code, whatever it prints.
+    assert!(!toolchain_crashed(Some(1), report));
+    assert!(!toolchain_crashed(
+        Some(1),
+        "error: cannot find 'x' in scope"
+    ));
+    // Killed without Swift's crash report (a timeout's SIGKILL): not retried.
+    assert!(!toolchain_crashed(None, ""));
+}
