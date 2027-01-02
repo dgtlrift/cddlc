@@ -24,4 +24,21 @@ final class Configs {
     static Configuration standard() {
         return Configuration.createStandardWithoutFile();
     }
+
+    /**
+     * A server endpoint's settings: the defaults, with duplicate detection
+     * (RFC 7252 §4.5) bounded per peer. Californium's default deduplicator
+     * keeps every exchange, with its request and response, for
+     * EXCHANGE_LIFETIME (247 s) whatever the rate: at tens of thousands of
+     * requests a second that is gigabytes, the heap fills, and the server
+     * slows to a crawl in garbage collection. This one keeps the last
+     * {@link CoapConfig#DEFAULT_PEERS_MARK_AND_SWEEP_MESSAGES} (64) per peer
+     * for the same time, still far more than a client has outstanding
+     * (NSTART is 1).
+     */
+    static Configuration server() {
+        Configuration config = standard();
+        config.set(CoapConfig.DEDUPLICATOR, CoapConfig.DEDUPLICATOR_PEERS_MARK_AND_SWEEP);
+        return config;
+    }
 }

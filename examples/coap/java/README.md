@@ -127,6 +127,12 @@ every phase too (`capabilities`).
   and after, it reads `/stats` (`DeviceServer.Stats`, from atomic counters in
   the POST and PUT handlers). Californium's deduplicator keeps the second copy
   from reaching the handler.
+  - The server's endpoints use `PEERS_MARK_AND_SWEEP`, which keeps the last
+    64 exchanges per peer (`Configs.server()`). The default, `MARK_AND_SWEEP`,
+    keeps every exchange for 247 s, requests and responses included. Under the
+    fast load tests that reached 3 GB of live heap in three minutes, and on a
+    4-CPU CI runner the server slowed in garbage collection until the later
+    clients timed out.
 - **multicast.**
   - The server adds a `UdpMulticastConnector` (`--mcast`, `--mcast-if`) as a
     receiver of its unicast `UDPConnector`, which sends the answers.

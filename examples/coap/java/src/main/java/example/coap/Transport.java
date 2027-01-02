@@ -92,7 +92,7 @@ public enum Transport {
      */
     public CoapEndpoint serverEndpoint(InetSocketAddress address, Pki pki, OSCoreCtxDB oscore, Multicast multicast)
             throws Exception {
-        Configuration config = Configs.standard();
+        Configuration config = Configs.server();
         Connector connector = switch (this) {
             case UDP -> {
                 UDPConnector udp = new UDPConnector(address, config);
