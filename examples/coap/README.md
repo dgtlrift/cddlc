@@ -173,6 +173,11 @@ Running different stacks against each other shows where they differ:
   The Java app sends an empty CSM itself, from a Netty handler on Californium's
   connectors (`java/.../Csm.java`); Californium already ignores the CSM it
   receives.
+- **Californium's deduplicator grows without bound.** By default it keeps
+  every exchange for EXCHANGE_LIFETIME (247 s), whatever the rate. Under
+  load the Java server's heap filled, it slowed in garbage collection, and
+  the clients tested last against it timed out, on CI only. It now keeps the
+  last 64 exchanges per peer (`PEERS_MARK_AND_SWEEP`).
 - **aiocoap's DTLS has no certificates.** It uses tinydtls with pre-shared
   keys only, so the Python app can't do mutual DTLS with X.509, and reports
   `dtls` as SKIP.
